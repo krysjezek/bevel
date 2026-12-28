@@ -32,6 +32,20 @@ if "bpy" in locals():
         importlib.reload(presets)
     if "maketx" in locals():
         importlib.reload(maketx)
+    # BEVEL: F0 begin
+    if "bevel_engine" in locals():
+        importlib.reload(bevel_engine)
+    if "bevel_ui" in locals():
+        importlib.reload(bevel_ui)
+    # BEVEL: F0 end
+    # BEVEL: BV-B3-7 begin
+    if "bevel_temporal" in locals():
+        importlib.reload(bevel_temporal)
+    # BEVEL: BV-B3-7 end
+    # BEVEL: BV-LT02 begin
+    if "bevel_light_mixer" in locals():
+        importlib.reload(bevel_light_mixer)
+    # BEVEL: BV-LT02 end
 
 import bpy
 
@@ -71,7 +85,19 @@ class CyclesRender(bpy.types.RenderEngine):
         engine.reset(self, data, depsgraph)
 
     def render(self, depsgraph):
-        engine.render(self, depsgraph)
+        # BEVEL: BV-B3-3 begin
+        from . import bevel_engine
+        bevel_engine.temporal_render_hint(self, depsgraph.scene)
+        # BEVEL: BV-B3-3 end
+        # BEVEL: BV-B3-7 begin -- a save during a Render Temporal Animation run waits until the
+        # render job is in here (off outside such runs).
+        from .bevel_temporal import save_gate
+        entered = save_gate.engine_enter(not self.is_preview)
+        try:
+            engine.render(self, depsgraph)
+        finally:
+            save_gate.engine_leave(entered)
+        # BEVEL: BV-B3-7 end
 
     def render_frame_finish(self):
         engine.render_frame_finish(self)
@@ -137,6 +163,9 @@ def register():
     from . import properties
     from . import presets
     from .maketx import maketx_command
+    # BEVEL: F0 begin
+    from . import bevel_ui
+    # BEVEL: F0 end
     import atexit
 
     # Make sure we only registered the callback once.
@@ -146,6 +175,21 @@ def register():
     engine.init()
 
     properties.register()
+    # BEVEL: F0 begin
+    bevel_ui.register()
+    # BEVEL: F0 end
+    # BEVEL: BV-B3-3 begin
+    from . import bevel_engine
+    bevel_engine.register()
+    # BEVEL: BV-B3-3 end
+    # BEVEL: BV-B3-7 begin
+    from . import bevel_temporal
+    bevel_temporal.register()
+    # BEVEL: BV-B3-7 end
+    # BEVEL: BV-LT02 begin
+    from . import bevel_light_mixer
+    bevel_light_mixer.register()
+    # BEVEL: BV-LT02 end
     ui.register()
     operators.register()
     presets.register()
@@ -164,6 +208,9 @@ def unregister():
     from . import operators
     from . import properties
     from . import presets
+    # BEVEL: F0 begin
+    from . import bevel_ui
+    # BEVEL: F0 end
 
     bpy.app.handlers.version_update.remove(version_update.do_versions)
 
@@ -172,6 +219,21 @@ def unregister():
     cli_commands.clear()
 
     ui.unregister()
+    # BEVEL: F0 begin
+    bevel_ui.unregister()
+    # BEVEL: F0 end
+    # BEVEL: BV-B3-3 begin
+    from . import bevel_engine
+    bevel_engine.unregister()
+    # BEVEL: BV-B3-3 end
+    # BEVEL: BV-B3-7 begin
+    from . import bevel_temporal
+    bevel_temporal.unregister()
+    # BEVEL: BV-B3-7 end
+    # BEVEL: BV-LT02 begin
+    from . import bevel_light_mixer
+    bevel_light_mixer.unregister()
+    # BEVEL: BV-LT02 end
     operators.unregister()
     properties.unregister()
     presets.unregister()

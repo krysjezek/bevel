@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <span>
 
 #include "integrator/denoiser.h"
 #include "integrator/guiding.h"
@@ -13,6 +14,13 @@
 #include "integrator/work_balancer.h"
 
 #include "session/buffers.h"
+
+/* BEVEL: BV-B9-1 begin */
+#include "integrator/bevel_pipe_hygiene.h"
+/* BEVEL: BV-B9-1 end */
+/* BEVEL: BV-MG01 begin */
+#include "integrator/bevel_work_steal.h"
+/* BEVEL: BV-MG01 end */
 
 #include "util/guiding.h"  // IWYU pragma: keep
 #include "util/thread.h"
@@ -70,7 +78,8 @@ class PathTrace {
 
   void reset(const BufferParams &full_params,
              const BufferParams &big_tile_params,
-             bool reset_rendering);
+             bool reset_rendering,
+             bool camera_only_reset = false);
 
   void device_free();
 
@@ -101,6 +110,59 @@ class PathTrace {
   /* Set the parameters for guiding.
    * Use to setup the guiding structures before each rendering iteration. */
   void set_guiding_params(const GuidingParams &params, const bool reset);
+
+  /* BEVEL: BV-B1-4 begin */
+  /* GPU path-state pool factor (1 = stock) and frame facts for its sizing. Use before
+   * `alloc_work_memory()`. `reset`: a render reset (new frame or tile), the pool size is
+   * re-checked. `new_frame`: a frame reset (buffers reset). `tiled`: the frame is rendered in
+   * tiles. `full_frame_params`: the full frame. */
+  void bevel_set_path_pool(const int factor,
+                           const bool reset,
+                           const bool new_frame,
+                           const bool tiled,
+                           const BufferParams &full_frame_params);
+  /* Free enlarged GPU path-state pools while nothing path traces (before a full-frame denoise of a
+   * tiled render). */
+  void bevel_release_path_pool();
+  /* BEVEL: BV-B1-4 end */
+
+  /* BEVEL: BV-B9-1 begin */
+  /* Persistent Data VRAM hygiene (`integrator/bevel_pipe_hygiene.h`): frees the transient
+   * allowlist between frames, i.e. every work's render buffers, path states and wavefront scratch
+   * and the buffers of the big-tile denoise work. The denoiser, the big-tile denoise work object
+   * and `cpu_device_` are kept. Returns the device bytes freed by kind; the next frame
+   * re-allocates them. */
+  BevelPipeFreedBytes bevel_free_transient_device_memory();
+  /* The budget input of the next pool sizing on every work (`PathTraceWork::bevel_set_pipe_budget`). */
+  void bevel_set_pipe_budget(bool hygiene_active, size_t pending_realloc);
+  /* The device part of `state` (total, free, map_host_used, pool_bytes, next_buffers_bytes,
+   * denoiser_scratch), from the path-trace work with the least free VRAM. False when no work has a
+   * device memory query (CPU). */
+  bool bevel_vram_state(BevelVramState &state);
+  /* Measure the denoiser scratch (the free-VRAM drop across the first denoise of the denoiser's
+   * GPU) once. Set only while hygiene is active on a discrete-VRAM device; no query otherwise. */
+  void bevel_set_measure_denoiser_scratch(const bool measure)
+  {
+    bevel_measure_denoiser_scratch_ = measure;
+  }
+  size_t bevel_denoiser_scratch_bytes() const
+  {
+    return bevel_denoiser_scratch_state_.bytes;
+  }
+  /* Denoisers created by `set_denoiser_params` in this session (diagnostics: 1 is stock). */
+  int bevel_denoiser_create_count() const
+  {
+    return bevel_denoiser_create_count_;
+  }
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-B5-1 begin */
+  /* Device memory of the render buffers allocated now on the GPU works (the largest one), which
+   * the next reset replaces. 0 when none is allocated or every work is CPU. */
+  size_t bevel_device_buffer_bytes() const;
+  /* A GPU denoiser exists and has denoised in this session: its working memory is allocated. */
+  bool bevel_gpu_denoiser_resident() const;
+  /* BEVEL: BV-B5-1 end */
 
   /* Sets output driver for render buffer output. */
   void set_output_driver(unique_ptr<OutputDriver> driver);
@@ -134,6 +196,34 @@ class PathTrace {
    * buffers and will be copied to all devices of the path trace. */
   void copy_from_render_buffers(RenderBuffers *render_buffers);
 
+  /* BEVEL: BV-B3-5 begin */
+  /* Host copy of the final render buffers of the current layer and view, after their denoise: the
+   * full frame read from disk while it is being written, else the big tile of every device (the
+   * denoised passes from the denoising device when it holds them). `dst` is reset to the source
+   * parameters; `dst->params.samples` is the number of rendered samples. */
+  bool bevel_copy_final_buffers(RenderBuffers *dst);
+  /* BEVEL: BV-B3-5 end */
+
+  /* BEVEL: BV-B3-9 begin */
+  /* A denoiser for `params` with its kernels loaded, for full-buffer files processed without a
+   * render (temporal replay). An existing denoiser of the same kind is reused (stock
+   * `set_denoiser_params`) and kernels load once per denoiser. False, with `error`, when no
+   * denoiser can be created or its kernels fail to load. */
+  bool bevel_ensure_denoiser(const DenoiseParams &params, string *error);
+  /* BEVEL: BV-B3-9 end */
+
+  /* BEVEL: BV-B3-5 begin */
+  /* `process_full_buffer_from_disk` for a full frame already in host memory, on a CPU device
+   * (temporal replay): the same denoise and single-tile write, without the file round trip. */
+  void bevel_process_full_buffer(RenderBuffers &full_frame_buffers, DenoiseParams denoise_params);
+  /* BEVEL: BV-B3-5 end */
+  /* BEVEL: BV-B3-10 begin */
+  /* The denoise half of `bevel_process_full_buffer`: denoises the full frame in host memory in
+   * place with the current denoiser (`bevel_ensure_denoiser`). False when it did not denoise:
+   * denoising off in `denoise_params`, no denoiser, cancelled, or the denoiser failed. */
+  bool bevel_denoise_full_buffer(RenderBuffers &full_frame_buffers, DenoiseParams denoise_params);
+  /* BEVEL: BV-B3-10 end */
+
   /* Copy render buffers of the big tile from the device to host.
    * Return true if all copies are successful. */
   bool copy_render_tile_from_device();
@@ -154,11 +244,65 @@ class PathTrace {
   bool get_render_tile_pixels(const PassAccessor &pass_accessor,
                               const PassAccessor::Destination &destination);
 
+  /* BEVEL: BV-PASS-FAST begin */
+  struct BevelPassBatchItem {
+    PassAccessor::PassAccessInfo pass_access_info;
+    float exposure = 1.0f;
+    int num_samples = 0;
+    PassAccessor::Destination destination;
+  };
+
+  /* Batched multi-pass extraction grouping passes that share the same source `RenderBuffers *`
+   * into a single L2-tiled `PassAccessorCPU::bevel_get_render_tile_passes_batched()` sweep. */
+  void bevel_get_render_tile_passes(std::span<const BevelPassBatchItem> items,
+                                    std::span<uint8_t> ok_out);
+  /* BEVEL: BV-PASS-FAST end */
+
   /* Set pass data for baking. */
   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);
 
   /* Check whether denoiser was run and denoised passes are available. */
   bool has_denoised_result() const;
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+  /* True when the current big tile has a denoised result that was upscaled from a lower tracing
+   * resolution (`effective_big_tile_params != effective_denoised_big_tile_params`). */
+  bool bevel_has_upscaled_result() const;
+  /* Effective (traced) big-tile buffer parameters for the current tile (or full-frame params
+   * while full-frame processing is active). Used to safely read & upscale non-denoised AOV passes
+   * when the render was traced at a lower resolution than `big_tile_params_`. */
+  const BufferParams &get_effective_big_tile_params() const;
+  bool bevel_get_effective_render_tile_pixels(const PassAccessor &pass_accessor,
+                                              const PassAccessor::Destination &destination);
+  /* Enable/disable F12 Smart Upscale / OptiX 2x sharpness upgrade (pure AMD FidelityFX FSR 1.0
+   * RCAS sharpening). Defaults to true; overridden by `BEVEL_DISABLE_UPSCALE2X_SHARPEN=1`. */
+  void set_bevel_upscale2x_sharpen(const bool enabled)
+  {
+    bevel_upscale2x_sharpen_ = enabled;
+  }
+  bool get_bevel_upscale2x_sharpen() const
+  {
+    return bevel_upscale2x_sharpen_;
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
+
+  /* BEVEL: BV-MG01 begin */
+  /* Enable/disable Bevel Multi-GPU Adaptive Work-Stealing. Off by default (Stock Cycles
+   * behavior). */
+  void set_bevel_multi_work_steal(bool enabled);
+  bool get_bevel_multi_work_steal() const
+  {
+    return bevel_multi_work_steal_;
+  }
+  /* BEVEL: BV-MG01 end */
+
+  /* BEVEL: BV-DN05 begin */
+  /* Invalidate MetalFX temporal history on non-camera scene resets. */
+  void bevel_notify_metalfx_reset()
+  {
+    ++bevel_metalfx_reset_gen_;
+  }
+  /* BEVEL: BV-DN05 end */
 
   /* Get size and offset (relative to the buffer's full x/y) of the currently rendering tile.
    * In the case of tiled rendering this will return full-frame after all tiles has been rendered.
@@ -215,6 +359,22 @@ class PathTrace {
   void path_trace(RenderWork &render_work);
   void adaptive_sample(RenderWork &render_work);
   void denoise(const RenderWork &render_work);
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-SMART-UPSCALE-GPU begin */
+  void bevel_apply_upscale2x_sharpen(RenderBuffers *buffer_to_denoise,
+                                     const BufferParams &low_params,
+                                     const BufferParams &denoised_params,
+                                     int num_samples,
+                                     bool is_oidn_host_upscale,
+                                     bool run_sharpen,
+                                     float upscale_factor);
+  bool bevel_apply_upscale2x_sharpen_gpu(RenderBuffers *buffer_to_denoise,
+                                         const BufferParams &low_params,
+                                         const BufferParams &denoised_params,
+                                         int num_samples,
+                                         bool is_oidn_host_upscale,
+                                         bool run_sharpen,
+                                         float upscale_factor);
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-SMART-UPSCALE-GPU end */
   void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume);
   void cryptomatte_postprocess(const RenderWork &render_work);
   void update_display(const RenderWork &render_work);
@@ -325,6 +485,9 @@ class PathTrace {
      * think of render buffer in this case is as an over-allocated array: the resolution divider
      * affects both resolution and stride as visible by the integrator kernels. */
     float resolution_divider = 0;
+    /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+    float denoised_resolution_divider = 0;
+    /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
     /* Parameters of the big tile with the current resolution divider applied. */
     BufferParams effective_big_tile_params;
@@ -363,6 +526,36 @@ class PathTrace {
   struct {
     RenderBuffers *render_buffers = nullptr;
   } full_frame_state_;
+
+  /* BEVEL: BV-B9-1 begin */
+  int bevel_denoiser_create_count_ = 0;
+  bool bevel_measure_denoiser_scratch_ = false;
+  /* Re-armed when `set_denoiser_params` re-creates the denoiser (a type change). */
+  BevelDenoiserScratchState bevel_denoiser_scratch_state_;
+
+  /* Scope guard around a denoise: measures the denoiser scratch once (see
+   * `bevel_set_measure_denoiser_scratch`). Inactive, without any query, otherwise. */
+  struct BevelDenoiserScratchProbe {
+    explicit BevelDenoiserScratchProbe(PathTrace &path_trace);
+    ~BevelDenoiserScratchProbe();
+    PathTrace &path_trace;
+    PathTraceWork *work = nullptr;
+    size_t free_before = 0;
+  };
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  bool bevel_upscale2x_sharpen_ = true;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
+  /* BEVEL: BV-MG01 begin */
+  bool bevel_multi_work_steal_ = false;
+  BevelRowActivityState bevel_row_activity_state_;
+  /* BEVEL: BV-MG01 end */
+
+  /* BEVEL: BV-DN05 begin */
+  uint64_t bevel_metalfx_reset_gen_ = 0;
+  /* BEVEL: BV-DN05 end */
 };
 
 CCL_NAMESPACE_END

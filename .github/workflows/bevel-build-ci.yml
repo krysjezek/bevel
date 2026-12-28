@@ -1,0 +1,123 @@
+name: Bevel Cross-Platform Build & Test CI
+
+# Triggered via manual dispatch (`workflow_dispatch`).
+# Uncomment `pull_request` below once CI runners are configured for automatic gating.
+on:
+  workflow_dispatch:
+    inputs:
+      run_asan:
+        description: "Run Linux Cycles GTest under ASan + UBSan"
+        required: false
+        default: true
+        type: boolean
+  # pull_request:
+  #   branches: [main]
+  #   paths:
+  #     - "intern/cycles/**"
+  #     - "build_files/bevel/**"
+  #     - "build_files/cmake/config/bevel_*.cmake"
+  #     - "tests/python/bevel/**"
+  #     - "CMakeLists.txt"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-cycles-asan:
+    name: Linux Cycles CPU + GTest (ASan/UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (skip upstream LFS smudge)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Check CMake preset availability
+        id: check_preset
+        run: |
+          if [ -f "build_files/cmake/config/bevel_ci.cmake" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CMake config (build_files/cmake/config/bevel_ci.cmake) not found; skipping build."
+          fi
+
+      - name: Configure & build Cycles standalone tests (ASan/UBSan)
+        if: steps.check_preset.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          SAN_FLAGS=()
+          if [ "${{ inputs.run_asan }}" != "false" ]; then
+            SAN_FLAGS=("-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer")
+          fi
+          cmake -S . -B build_ci -G Ninja \
+            -C build_files/cmake/config/bevel_ci.cmake \
+            -DWITH_GTESTS=ON \
+            "${SAN_FLAGS[@]}"
+          cmake --build build_ci --target cycles_bevel_test
+          ctest --test-dir build_ci -L bevel_gtest --output-on-failure
+
+  macos-metal-compile:
+    name: macOS Apple Silicon (Metal Kernel Compile Check)
+    runs-on: macos-15
+    steps:
+      - name: Checkout (skip upstream LFS smudge)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Check CMake preset availability
+        id: check_preset
+        run: |
+          if [ -f "build_files/cmake/config/bevel_ci.cmake" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CMake config (build_files/cmake/config/bevel_ci.cmake) not found; skipping Metal compile."
+          fi
+
+      - name: Configure & build macOS Metal + Cycles tests
+        if: steps.check_preset.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cmake -S . -B build_ci_metal -G Ninja \
+            -C build_files/cmake/config/bevel_ci.cmake \
+            -DWITH_CYCLES_DEVICE_METAL=ON \
+            -DWITH_GTESTS=ON
+          cmake --build build_ci_metal --target cycles_bevel_test
+          ctest --test-dir build_ci_metal -L bevel_gtest --output-on-failure
+
+  windows-cycles-cpu:
+    name: Windows MSVC Cycles CPU + GTest
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (skip upstream LFS smudge)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Check CMake preset availability
+        id: check_preset
+        run: |
+          if (Test-Path "build_files/cmake/config/bevel_ci.cmake") {
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "::notice::CMake config (build_files/cmake/config/bevel_ci.cmake) not found; skipping Windows build."
+          }
+
+      - name: Configure & build Windows Cycles tests
+        if: steps.check_preset.outputs.ready == 'true'
+        run: |
+          cmake -S . -B build_ci_win -G Ninja `
+            -C build_files/cmake/config/bevel_ci.cmake `
+            -DWITH_GTESTS=ON
+          cmake --build build_ci_win --target cycles_bevel_test
+          ctest --test-dir build_ci_win -L bevel_gtest -C Release --output-on-failure

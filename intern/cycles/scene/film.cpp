@@ -128,6 +128,10 @@ NODE_DEFINE(Film)
                  "Denoising Pass Albedo Roughness Weighting",
                  true);
 
+  /* BEVEL: BV-B2-1 begin */
+  SOCKET_BOOLEAN(bevel_denoise_bump_normal, "Bevel Denoise Bump Normal", false);
+  /* BEVEL: BV-B2-1 end */
+
   return type;
 }
 
@@ -250,7 +254,11 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
         pass->get_type() == PASS_DENOISING_SPECULAR_MOTION)
     {
       const Scene::MotionType need_motion = scene->need_motion();
-      if (need_motion != Scene::MOTION_PASS && need_motion != Scene::MOTION_PASS_INTERACTIVE) {
+      if (need_motion != Scene::MOTION_PASS && need_motion != Scene::MOTION_PASS_INTERACTIVE
+          /* BEVEL: BV-MB-TEMPORAL begin */
+          && !scene->bevel_need_motion_pass_with_blur()
+          /* BEVEL: BV-MB-TEMPORAL end */)
+      {
         kfilm->pass_stride += pass->get_info().num_components;
         continue;
       }
@@ -480,6 +488,18 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   if (denoising_pass_use_albedo_roughness_weighting) {
     kfilm->denoising_pass_options_flag |= DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING;
   }
+  /* BEVEL: BV-B2-1 begin */
+  if (bevel_denoise_bump_normal) {
+    kfilm->denoising_pass_options_flag |= DENOISING_PASS_BEVEL_BUMP_NORMAL;
+  }
+  /* BEVEL: BV-B2-1 end */
+  /* BEVEL: BV-PERCEPTUAL-AS begin */
+  if (scene->integrator && scene->integrator->get_bevel_enabled() &&
+      scene->integrator->get_use_denoise())
+  {
+    kfilm->denoising_pass_options_flag |= DENOISING_PASS_BEVEL_DENOISE_ACTIVE;
+  }
+  /* BEVEL: BV-PERCEPTUAL-AS end */
 
   clear_modified();
 }
@@ -543,8 +563,20 @@ void Film::update_passes(Scene *scene)
   const ObjectManager *object_manager = scene->object_manager.get();
   Integrator *integrator = scene->integrator;
 
+  /* BEVEL: BV-DOF-ADAPTIVE begin */
+  const bool bevel_need_dof_depth =
+      integrator->get_use_denoise() && integrator->get_bevel_enabled() &&
+      integrator->get_bevel_perceptual_as() && integrator->get_use_adaptive_sampling() &&
+      integrator->get_denoiser_upscale_factor() <= 1.0f &&
+      scene->camera && scene->camera->get_aperturesize() > 0.0f &&
+      (scene->camera->get_camera_type() == CAMERA_PERSPECTIVE ||
+       scene->camera->get_camera_type() == CAMERA_ORTHOGRAPHIC);
+  const bool bevel_dof_depth_missing = bevel_need_dof_depth &&
+                                       !Pass::contains(scene->passes, PASS_DENOISING_DEPTH);
+  /* BEVEL: BV-DOF-ADAPTIVE end */
+
   if (!is_modified() && !object_manager->need_update() && !integrator->is_modified() &&
-      !background->is_modified() && !scene->has_volume_modified())
+      !background->is_modified() && !scene->has_volume_modified() && !bevel_dof_depth_missing)
   {
     return;
   }
@@ -597,6 +629,12 @@ void Film::update_passes(Scene *scene)
       add_auto_pass(scene, PASS_DENOISING_SPECULAR_MOTION);
     }
   }
+
+  /* BEVEL: BV-DOF-ADAPTIVE begin */
+  if (bevel_need_dof_depth) {
+    add_auto_pass(scene, PASS_DENOISING_DEPTH);
+  }
+  /* BEVEL: BV-DOF-ADAPTIVE end */
 
   /* Create passes for shadow catcher. */
   if (scene->has_shadow_catcher()) {

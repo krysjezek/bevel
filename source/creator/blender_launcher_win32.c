@@ -99,7 +99,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
   }
 
   /* Add blender.exe to path, resulting in the full path to the blender executable. */
+  /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+  if (PathCchCombine(path, MAX_PATH, path, L"bevel.exe") != S_OK) {
+#else
   if (PathCchCombine(path, MAX_PATH, path, L"blender.exe") != S_OK) {
+#endif
+  /* BEVEL: F0 end */
     return -1;
   }
 

@@ -157,6 +157,11 @@ def show_preview_denoise_active(context):
     if cscene.preview_denoiser == 'DLSS':
         return has_dlss_gpu_devices(context)
 
+    # BEVEL: BV-DN05 begin
+    if cscene.preview_denoiser == 'METALFX':
+        return has_metalfx_gpu_devices(context)
+    # BEVEL: BV-DN05 end
+
     if cscene.preview_denoiser == 'OPTIX':
         return has_optixdenoiser_gpu_devices(context)
 
@@ -181,6 +186,21 @@ def show_preview_dlss_active(context):
     return cscene.use_preview_denoising and cscene.preview_denoiser == 'DLSS' and has_dlss_gpu_devices(context)
 
 
+# BEVEL: BV-DN05 begin
+def show_preview_metalfx_active(context):
+    cscene = context.scene.cycles
+    return (
+        cscene.use_preview_denoising and
+        cscene.preview_denoiser == 'METALFX' and
+        has_metalfx_gpu_devices(context)
+    )
+
+
+def show_preview_temporal_upscaler_active(context):
+    return show_preview_dlss_active(context) or show_preview_metalfx_active(context)
+# BEVEL: BV-DN05 end
+
+
 def get_effective_preview_denoiser(context, has_oidn_gpu):
     scene = context.scene
     cscene = scene.cycles
@@ -203,6 +223,25 @@ def has_oidn_gpu_devices(context):
 
 def has_dlss_gpu_devices(context):
     return context.preferences.addons[__package__].preferences.has_dlss_gpu_devices()
+
+
+# BEVEL: BV-DN05 begin
+def has_metalfx_gpu_devices(context):
+    prefs = context.preferences.addons[__package__].preferences
+    fn = getattr(prefs, "has_metalfx_gpu_devices", None)
+    if callable(fn):
+        return bool(fn())
+    compute_device_type = prefs.get_compute_device_type()
+    if compute_device_type == 'METAL':
+        for device in prefs.get_device_list(compute_device_type):
+            if device[1] == 'CPU' or not device[8]:
+                continue
+            if len(device) > 10 and device[10]:
+                entry = prefs.find_existing_device_entry(device)
+                if entry and entry.use:
+                    return True
+    return False
+# BEVEL: BV-DN05 end
 
 
 def has_optixdenoiser_gpu_devices(context):
@@ -233,7 +272,9 @@ class CYCLES_RENDER_PT_sampling_viewport(CyclesButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         heading = layout.column(align=True, heading="Noise Threshold")
-        heading.active = not show_preview_dlss_active(context)
+        # BEVEL: BV-DN05 begin
+        heading.active = not show_preview_temporal_upscaler_active(context)
+        # BEVEL: BV-DN05 end
         row = heading.row(align=True)
         row.prop(cscene, "use_preview_adaptive_sampling", text="")
         sub = row.row()
@@ -285,6 +326,17 @@ class CYCLES_RENDER_PT_sampling_viewport_denoise(CyclesButtonsPanel, Panel):
                     text=rpt_("Requires NVIDIA GPU with compute capability %s and NVIDIA driver version %s or newer.") %
                     ("7.5", "620"), icon='STATUS_INFO', translate=False)
             return
+
+        # BEVEL: BV-DN05 begin
+        if effective_preview_denoiser == 'METALFX':
+            if has_metalfx_gpu_devices(context):
+                col.prop(cscene, "preview_denoising_upscale_quality", text="Upscale Mode")
+            else:
+                col.label_multiline(
+                    text=rpt_("Requires Apple Silicon GPU with macOS %s or newer.") %
+                    ("26.0",), icon='STATUS_INFO', translate=False)
+            return
+        # BEVEL: BV-DN05 end
 
         col.prop(cscene, "preview_denoising_input_passes", text="Passes")
 
@@ -417,7 +469,16 @@ class CYCLES_RENDER_PT_sampling_path_guiding(CyclesButtonsPanel, Panel):
             render_area = render_size_x * render_size_y
 
             if render_area > tile_area and render_size_x <= 8192 and render_size_y <= 8192:
-                layout.label(text="May work poorly with render tiling", icon='STATUS_INFO')
+                # BEVEL: BV-B5-1 begin
+                # Balanced Tiles may render this frame untiled (default tile size, fits in VRAM).
+                from . import bevel_engine
+                if (cscene.tile_size == 2048 and getattr(cscene, "bevel_balanced_tiles", False) and
+                        bevel_engine.is_bevel_mode(scene)):
+                    layout.label(text="May work poorly with render tiling, unless Balanced Tiles "
+                                 "renders the frame untiled", icon='STATUS_INFO')
+                else:
+                    layout.label(text="May work poorly with render tiling", icon='STATUS_INFO')
+                # BEVEL: BV-B5-1 end
 
 
 class CYCLES_RENDER_PT_sampling_path_guiding_debug(CyclesDebugButtonsPanel, Panel):
@@ -483,10 +544,12 @@ class CYCLES_RENDER_PT_sampling_advanced(CyclesButtonsPanel, Panel):
             heading.prop(cscene, "auto_scrambling_distance", text="Automatic")
             preview_scrambling_row = heading.row()
             preview_scrambling_row.prop(cscene, "preview_scrambling_distance", text="Viewport")
-            # Disable preview scrambling if DLSS denoising is used.
-            # Preview scrambling and DLSS are generally incompatible with each other,
-            # so preview scrambling is internally disabled when using DLSS.
-            preview_scrambling_row.active = not show_preview_dlss_active(context)
+            # Disable preview scrambling if DLSS or MetalFX denoising is used.
+            # Preview scrambling and temporal upscaling denoisers are generally incompatible with
+            # each other, so preview scrambling is internally disabled when using DLSS or MetalFX.
+            # BEVEL: BV-DN05 begin
+            preview_scrambling_row.active = not show_preview_temporal_upscaler_active(context)
+            # BEVEL: BV-DN05 end
             heading.prop(cscene, "scrambling_distance", text="Multiplier")
 
             layout.separator()
@@ -1703,6 +1766,25 @@ class CYCLES_LIGHT_PT_settings(CyclesButtonsPanel, Panel):
         if light.type == 'AREA':
             col.prop(clamp, "is_portal", text="Portal")
 
+        # BEVEL: BV-LT04 begin
+        from . import bevel_engine
+        if bevel_engine.is_bevel_mode(context.scene) and not (light.type == 'AREA' and clamp.is_portal):
+            col.separator()
+            sub = col.column(heading="Contribution Multipliers", align=True)
+            if hasattr(clamp, "bevel_camera_mult"):
+                sub.prop(clamp, "bevel_camera_mult")
+            if hasattr(clamp, "bevel_diffuse_mult"):
+                sub.prop(clamp, "bevel_diffuse_mult")
+            if hasattr(clamp, "bevel_glossy_mult"):
+                sub.prop(clamp, "bevel_glossy_mult")
+            if hasattr(clamp, "bevel_transmission_mult"):
+                sub.prop(clamp, "bevel_transmission_mult")
+            if hasattr(clamp, "bevel_volume_mult"):
+                sub.prop(clamp, "bevel_volume_mult")
+            if hasattr(clamp, "bevel_shadow_opacity"):
+                col.prop(clamp, "bevel_shadow_opacity")
+        # BEVEL: BV-LT04 end
+
 
 class CYCLES_LIGHT_PT_nodes(CyclesButtonsPanel, Panel):
     bl_label = "Nodes"
@@ -1868,6 +1950,26 @@ class CYCLES_WORLD_PT_settings(CyclesButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         layout.column()
+
+        # BEVEL: BV-LT04 begin
+        from . import bevel_engine
+        world = context.world
+        if world is not None and bevel_engine.is_bevel_mode(context.scene):
+            cworld = world.cycles
+            col = layout.column(heading="Contribution Multipliers", align=True)
+            if hasattr(cworld, "bevel_camera_mult"):
+                col.prop(cworld, "bevel_camera_mult")
+            if hasattr(cworld, "bevel_diffuse_mult"):
+                col.prop(cworld, "bevel_diffuse_mult")
+            if hasattr(cworld, "bevel_glossy_mult"):
+                col.prop(cworld, "bevel_glossy_mult")
+            if hasattr(cworld, "bevel_transmission_mult"):
+                col.prop(cworld, "bevel_transmission_mult")
+            if hasattr(cworld, "bevel_volume_mult"):
+                col.prop(cworld, "bevel_volume_mult")
+            if hasattr(cworld, "bevel_shadow_opacity"):
+                layout.prop(cworld, "bevel_shadow_opacity")
+        # BEVEL: BV-LT04 end
 
 
 class CYCLES_WORLD_PT_settings_surface(CyclesButtonsPanel, Panel):
@@ -2074,6 +2176,28 @@ class CYCLES_MATERIAL_PT_settings_surface(CyclesButtonsPanel, Panel):
         col.prop(cmat, "emission_sampling")
         col.prop(mat, "use_transparent_shadow")
         col.prop(cmat, "use_bump_map_correction")
+
+        # BEVEL: BV-DISP begin
+        from . import bevel_engine
+        if bevel_engine.is_bevel_mode(getattr(bpy.context, "scene", None)):
+            if hasattr(cmat, "bevel_disp_one_switch"):
+                col.separator()
+                col.prop(cmat, "bevel_disp_one_switch")
+                if getattr(cmat, "bevel_disp_one_switch", False):
+                    sub = col.column(align=True)
+                    if hasattr(cmat, "bevel_disp_linked"):
+                        sub.prop(cmat, "bevel_disp_linked")
+                    if hasattr(cmat, "bevel_disp_max_subdivisions"):
+                        sub.prop(cmat, "bevel_disp_max_subdivisions")
+                    if hasattr(cmat, "bevel_disp_dicing_rate"):
+                        sub.prop(cmat, "bevel_disp_dicing_rate")
+                    if hasattr(cmat, "bevel_disp_residual_bump"):
+                        sub.prop(cmat, "bevel_disp_residual_bump")
+            # BEVEL: BV-MAT08 begin
+            if hasattr(cmat, "bevel_round_edges_cache"):
+                col.prop(cmat, "bevel_round_edges_cache")
+            # BEVEL: BV-MAT08 end
+        # BEVEL: BV-DISP end
 
     def draw(self, context):
         self.draw_shared(self, context.material)

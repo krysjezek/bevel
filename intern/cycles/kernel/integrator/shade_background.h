@@ -15,6 +15,11 @@
 
 #include "kernel/light/light.h"
 #include "kernel/light/sample.h"
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+#  include "kernel/light/bevel_lt04.h"
+/* BEVEL: BV-LT04 end */
+#endif
 
 #include "kernel/geom/object.h"
 #include "kernel/geom/shader_data.h"
@@ -22,6 +27,67 @@
 #include "kernel/types.h"
 
 CCL_NAMESPACE_BEGIN
+
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+BEVEL_LT04_COLD void bevel_lt04_scale_background_cold(KernelGlobals kg,
+                                                      ConstIntegratorState state,
+                                                      const PathRayVisibility path_visibility,
+                                                      const uint32_t path_flag,
+                                                      ccl_private Spectrum *ccl_restrict L)
+{
+  const KernelBevelLightMult mult = bevel_lt04_fetch(kg, BEVEL_LT04_WORLD_SLOT);
+  if (bevel_lt04_is_neutral(mult)) {
+    return;
+  }
+  const int bounce = INTEGRATOR_STATE(state, path, bounce);
+  const bool has_lobe_weights =
+      ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ULL) && (bounce == 1) &&
+      ((path_flag & PATH_RAY_SURFACE_PASS) != 0U) &&
+      ((path_visibility & (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ==
+       0U);
+  Spectrum w_diff = zero_spectrum();
+  Spectrum w_gloss = zero_spectrum();
+  if (has_lobe_weights) {
+    w_diff = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+    w_gloss = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+  }
+  *L *= bevel_lt04_forward_scale_mult(
+      mult, path_visibility, path_flag, bounce, has_lobe_weights, w_diff, w_gloss);
+}
+
+BEVEL_LT04_COLD void bevel_lt04_scale_sun_cold(KernelGlobals kg,
+                                               ConstIntegratorState state,
+                                               const int lamp,
+                                               ccl_private Spectrum *ccl_restrict eval)
+{
+  if (lamp == PRIM_NONE) {
+    return;
+  }
+  const int mult_index = kernel_data_fetch(lights, lamp).pad;
+  if (mult_index <= 0) {
+    return;
+  }
+  const KernelBevelLightMult mult = bevel_lt04_fetch(kg, mult_index);
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  const int bounce = INTEGRATOR_STATE(state, path, bounce);
+  const bool has_lobe_weights =
+      ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ULL) && (bounce == 1) &&
+      ((path_flag & PATH_RAY_SURFACE_PASS) != 0U) &&
+      ((path_visibility & (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ==
+       0U);
+  Spectrum w_diff = zero_spectrum();
+  Spectrum w_gloss = zero_spectrum();
+  if (has_lobe_weights) {
+    w_diff = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+    w_gloss = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+  }
+  *eval *= bevel_lt04_forward_scale_mult(
+      mult, path_visibility, path_flag, bounce, has_lobe_weights, w_diff, w_gloss);
+}
+/* BEVEL: BV-LT04 end */
+#endif
 
 ccl_device void integrator_shade_background_cache_miss_set_resume_offset(IntegratorState state,
                                                                          const int resume_offset)
@@ -116,6 +182,24 @@ ccl_device_inline ShaderEvalResult integrate_background(
 #ifdef __MNEE__
   if (INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_CULL_LIGHT_CONNECTION) {
     if (kernel_data.background.use_mis) {
+#  ifdef __KERNEL_BEVEL_VARIANT__
+      /* BEVEL: BV-LIGHT-RAY-FAST begin */
+      /* 3-bucket packing: Bucket 1 [num_distant - num_background .. num_distant) = BACKGROUND. */
+      const int bg_begin = kernel_data.integrator.num_distant_lights -
+                           kernel_data.integrator.num_background_lights;
+      const int bg_end = kernel_data.integrator.num_distant_lights;
+      for (int lamp = bg_begin; lamp < bg_end; lamp++) {
+        /* This path should have been resolved with mnee, it will
+         * generate a firefly for small lights since it is improbable. */
+        const ccl_global KernelLight *klight = &kernel_data_fetch(lights, lamp);
+        kernel_assert(klight->type == LIGHT_BACKGROUND);
+        if (klight->use_caustics) {
+          eval_background = false;
+          break;
+        }
+      }
+      /* BEVEL: BV-LIGHT-RAY-FAST end */
+#  else
       for (int lamp = 0; lamp < kernel_data.integrator.num_lights; lamp++) {
         /* This path should have been resolved with mnee, it will
          * generate a firefly for small lights since it is improbable. */
@@ -125,6 +209,7 @@ ccl_device_inline ShaderEvalResult integrate_background(
           break;
         }
       }
+#  endif
     }
   }
 #endif /* __MNEE__ */
@@ -146,6 +231,14 @@ ccl_device_inline ShaderEvalResult integrate_background(
     if (path_state_ao_bounce(kg, state)) {
       L *= kernel_data.integrator.ao_bounces_factor;
     }
+
+#ifdef __BEVEL_LT04__
+    /* BEVEL: BV-LT04 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL)) {
+      bevel_lt04_scale_background_cold(kg, state, path_visibility, path_flag, &L);
+    }
+    /* BEVEL: BV-LT04 end */
+#endif
 
     /* Background MIS weights. */
     const float mis_weight = light_sample_mis_weight_forward_background(
@@ -169,6 +262,28 @@ ccl_device_inline ShaderEvalResult integrate_background(
 ccl_device_inline ShaderEvalResult integrate_sun_lights(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  /* 3-bucket packing: Bucket 0 [0 .. num_distant - num_background) holds all LIGHT_SUN entries. */
+  const int num_sun_lights = kernel_data.integrator.num_distant_lights -
+                             kernel_data.integrator.num_background_lights;
+  const int lamp_offset = integrator_shade_background_cache_miss_get_resume_offset(state);
+  if (lamp_offset >= num_sun_lights) {
+    return SHADER_EVAL_OK;
+  }
+
+  const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
+  const float ray_time = INTEGRATOR_STATE(state, ray, time);
+
+  for (int lamp = lamp_offset; lamp < num_sun_lights; lamp++) {
+    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, lamp);
+    kernel_assert(klight->type == LIGHT_SUN);
+
+    if (!(klight->shader_id & SHADER_USE_MIS)) {
+      continue;
+    }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+#else
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
   const float ray_time = INTEGRATOR_STATE(state, ray, time);
   const int lamp_offset = integrator_shade_background_cache_miss_get_resume_offset(state);
@@ -179,6 +294,7 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
     if (klight->type != LIGHT_SUN || !(klight->shader_id & SHADER_USE_MIS)) {
       continue;
     }
+#endif
 
     LightEval light_eval = sun_light_eval_from_intersection(klight, ray_D);
     if (light_eval.eval_fac == 0.0f) {
@@ -228,10 +344,25 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
       return SHADER_EVAL_CACHE_MISS;
     }
 
+#ifdef __BEVEL_LT04__
+    Spectrum eval = shader_eval * light_eval.eval_fac;
+#else
     const float3 eval = shader_eval * light_eval.eval_fac;
+#endif
     if (is_zero(eval)) {
       continue;
     }
+
+#ifdef __BEVEL_LT04__
+    /* BEVEL: BV-LT04 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL)) {
+      bevel_lt04_scale_sun_cold(kg, state, lamp, &eval);
+      if (is_zero(eval)) {
+        continue;
+      }
+    }
+    /* BEVEL: BV-LT04 end */
+#endif
 
     /* MIS weighting. */
     const float mis_weight = light_sample_mis_weight_forward_distant(

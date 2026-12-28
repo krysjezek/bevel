@@ -17,6 +17,11 @@
 #include "util/set.h"
 #include "util/types.h"
 #include "util/vector.h"
+/* BEVEL: BV-DISP begin */
+#include <atomic>
+#include "subd/bevel_split_parallel.h"
+#include "util/thread.h"
+/* BEVEL: BV-DISP end */
 
 CCL_NAMESPACE_BEGIN
 
@@ -32,6 +37,51 @@ class DiagSplit {
   unordered_set<SubEdge, SubEdge::Hash, SubEdge::Equal> edges;
   int num_verts = 0;
   int num_triangles = 0;
+  /* BEVEL: BV-DISP begin */
+  BevelDispSplitConfig bevel_cfg;
+  vector<unordered_set<SubEdge, SubEdge::Hash, SubEdge::Equal>> bevel_face_edges;
+
+  struct ParallelFaceContext {
+    vector<SubPatch> subpatches;
+    unordered_set<SubEdge, SubEdge::Hash, SubEdge::Equal> *local_edges = nullptr;
+  };
+
+  void split_patches_parallel(const Patch *patches, const size_t patches_byte_stride);
+  SubEdge *alloc_edge_in_set(unordered_set<SubEdge, SubEdge::Hash, SubEdge::Equal> &edge_set,
+                             const int v0,
+                             const int v1,
+                             const int depth,
+                             bool &was_missing);
+  void resolve_edge_factors_parallel(const SubPatch &sub,
+                                     const uint8_t boundary_mask,
+                                     thread_mutex &boundary_mtx,
+                                     std::atomic<int> &vert_counter);
+  float2 split_edge_parallel(const Patch *patch,
+                             SubPatch::Edge *subedge,
+                             const bool is_boundary,
+                             SubPatch::Edge *subedge_a,
+                             SubPatch::Edge *subedge_b,
+                             float2 uv_start,
+                             float2 uv_end,
+                             ParallelFaceContext &ctx,
+                             thread_mutex &boundary_mtx,
+                             std::atomic<int> &vert_counter);
+  void split_quad_parallel(SubPatch &&sub,
+                           const uint8_t boundary_mask,
+                           ParallelFaceContext &ctx,
+                           thread_mutex &boundary_mtx,
+                           std::atomic<int> &vert_counter);
+  void split_quad_into_triangles_parallel(SubPatch &&sub,
+                                          const uint8_t boundary_mask,
+                                          ParallelFaceContext &ctx,
+                                          thread_mutex &boundary_mtx,
+                                          std::atomic<int> &vert_counter);
+  void split_triangle_parallel(SubPatch &&sub,
+                               const uint8_t boundary_mask,
+                               ParallelFaceContext &ctx,
+                               thread_mutex &boundary_mtx,
+                               std::atomic<int> &vert_counter);
+  /* BEVEL: BV-DISP end */
 
   /* Allocate vertices, edges and subpatches. */
   int alloc_verts(const int num);
@@ -80,6 +130,13 @@ class DiagSplit {
 
  public:
   explicit DiagSplit(const SubdParams &params);
+
+  /* BEVEL: BV-DISP begin */
+  void set_bevel_config(const BevelDispSplitConfig &cfg)
+  {
+    bevel_cfg = cfg;
+  }
+  /* BEVEL: BV-DISP end */
 
   void split_patches(const Patch *patches, const size_t patches_byte_stride);
 

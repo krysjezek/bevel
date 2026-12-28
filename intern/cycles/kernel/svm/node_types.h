@@ -1213,6 +1213,27 @@ struct SVMNodePrincipledBsdfData {
 static_assert(alignof(SVMNodePrincipledBsdfData) <= alignof(uint));
 static_assert(sizeof(SVMNodePrincipledBsdfData) % sizeof(uint) == 0);
 
+/* BEVEL: BV-SVM-OPT-P2 begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* Compact Principled BSDF (opaque, no sheen/coat/emission/transmission/subsurface/aniso/
+ * thin-film/thin-wall, Lambertian diffuse). */
+struct SVMNodePrincipledSimpleBsdfData {
+  ClosureType distribution;
+  SVMInputFloat ior;
+  SVMInputFloat roughness;
+  SVMInputFloat metallic;
+  SVMInputFloat specular_ior_level;
+  SVMInputFloat3 base_color;
+  SVMInputFloat3 specular_tint;
+  SVMStackOffset normal_offset;
+  uint8_t _pad[3];
+};
+static_assert(alignof(SVMNodePrincipledSimpleBsdfData) <= alignof(uint));
+static_assert(sizeof(SVMNodePrincipledSimpleBsdfData) == 48);
+static_assert(sizeof(SVMNodePrincipledSimpleBsdfData) % sizeof(uint) == 0);
+#endif
+/* BEVEL: BV-SVM-OPT-P2 end */
+
 /* Principled Hair BSDF. */
 struct SVMNodePrincipledHairBsdfData {
   NodePrincipledHairParametrization parametrization;
@@ -1249,6 +1270,42 @@ struct SVMNodeBevel {
 };
 static_assert(alignof(SVMNodeBevel) <= alignof(uint));
 static_assert(sizeof(SVMNodeBevel) % sizeof(uint) == 0);
+
+/* BEVEL: BV-MAT08 begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* NODE_BEVEL_ROUND_EDGES */
+struct SVMNodeBevelRoundEdges {
+  SVMInputFloat radius;
+  uint8_t flags;
+  SVMStackOffset normal_offset;
+  SVMStackOffset out_offset;
+  uint8_t _pad[1];
+  uint round_n_attr_id;
+  uint edge_data_attr_id;
+  uint edge_n_attr_id;
+};
+static_assert(alignof(SVMNodeBevelRoundEdges) <= alignof(uint));
+static_assert(sizeof(SVMNodeBevelRoundEdges) == 20);
+static_assert(sizeof(SVMNodeBevelRoundEdges) % sizeof(uint) == 0);
+#endif
+/* BEVEL: BV-MAT08 end */
+
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* NODE_NONE (repurposed on CPU and Bevel GPU variants to skip bump/normal-map detail on
+ * diffuse bounce >= 2). */
+struct SVMNodeBevelIndirectDetailSkip {
+  int jump_offset;
+  SVMStackOffset normal_in_offset;
+  SVMStackOffset out_offset;
+  uint8_t flags;
+  uint8_t _pad;
+};
+static_assert(sizeof(SVMNodeBevelIndirectDetailSkip) == 8);
+static_assert(alignof(SVMNodeBevelIndirectDetailSkip) <= alignof(uint));
+static_assert(sizeof(SVMNodeBevelIndirectDetailSkip) % sizeof(uint) == 0);
+#endif
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS end */
 
 /* NODE_AMBIENT_OCCLUSION */
 struct SVMNodeAmbientOcclusion {

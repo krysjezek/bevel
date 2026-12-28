@@ -218,6 +218,88 @@ ccl_device_forceinline void primitive_motion_data_without_camera(KernelGlobals k
                                                                  ccl_private float3 *motion_pre,
                                                                  ccl_private float3 *motion_post)
 {
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  if (kernel_data.cam.shuttertime != -1.0f) {
+    /* Simultaneous motion blur + 1-frame motion pass: evaluate at shutter center (t = 0.5)
+     * and apply world-to-world 1-frame object deltas from object_motion_pass. */
+    const ccl_global KernelObject &kobject = kernel_data_fetch(objects, sd->object);
+    const Transform mp_pre = object_fetch_motion_pass_transform(
+        kg, sd->object, OBJECT_PASS_MOTION_PRE);
+    const Transform mp_post = object_fetch_motion_pass_transform(
+        kg, sd->object, OBJECT_PASS_MOTION_POST);
+
+    if (sd->object_flag & SD_OBJECT_HAS_VERTEX_MOTION) {
+      const int pos_offset = kobject.position_offset;
+      const int numverts = kobject.numverts;
+      const int num_motion_steps = kobject.num_geom_steps;
+
+      float3 P_center = primitive_motion_position(kg, sd, pos_offset);
+      float3 P_pre = P_center;
+      float3 P_post = P_center;
+
+      if (num_motion_steps >= 3) {
+        const float3 P_start = primitive_motion_position(kg, sd, pos_offset + numverts);
+        const float3 P_end = primitive_motion_position(
+            kg, sd, pos_offset + (num_motion_steps - 1) * numverts);
+        const float shutter = kernel_data.cam.shuttertime;
+        const float inv_half_shutter = (shutter > 1e-4f) ? (2.0f / shutter) : 0.0f;
+        P_pre = P_center + (P_start - P_center) * inv_half_shutter;
+        P_post = P_center + (P_end - P_center) * inv_half_shutter;
+      }
+
+      if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+        const Transform tfm_center = kobject.tfm;
+        P_center = transform_point(&tfm_center, P_center);
+        P_pre = transform_point(&tfm_center, P_pre);
+        P_post = transform_point(&tfm_center, P_post);
+      }
+
+      *motion_center = P_center;
+      *motion_pre = transform_point(&mp_pre, P_pre);
+      *motion_post = transform_point(&mp_post, P_post);
+      return;
+    }
+
+    float3 P_center;
+#if defined(__HAIR__) || defined(__POINTCLOUD__)
+    const bool is_curve_or_point = sd->type & (PRIMITIVE_CURVE | PRIMITIVE_ANY_POINT);
+    if (is_curve_or_point) {
+      P_center = make_float3(0.0f, 0.0f, 0.0f);
+      if (sd->type & PRIMITIVE_CURVE) {
+#  if defined(__HAIR__)
+        P_center = curve_motion_center_location(kg, sd);
+#  endif
+      }
+      else if (sd->type & PRIMITIVE_ANY_POINT) {
+#  if defined(__POINTCLOUD__)
+        P_center = point_motion_center_location(kg, sd);
+#  endif
+      }
+      if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+        const Transform tfm_center = kobject.tfm;
+        P_center = transform_point(&tfm_center, P_center);
+      }
+    }
+    else
+#endif
+    {
+      P_center = sd->P;
+#ifdef __OBJECT_MOTION__
+      if (sd->object_flag & SD_OBJECT_MOTION) {
+        const float3 P_obj = transform_point_auto(&sd->ob_itfm_motion, P_center);
+        const Transform tfm_center = kobject.tfm;
+        P_center = transform_point(&tfm_center, P_obj);
+      }
+#endif
+    }
+
+    *motion_center = P_center;
+    *motion_pre = transform_point(&mp_pre, P_center);
+    *motion_post = transform_point(&mp_post, P_center);
+    return;
+  }
+  /* BEVEL: BV-MB-TEMPORAL end */
+
 #if defined(__HAIR__) || defined(__POINTCLOUD__)
   const bool is_curve_or_point = sd->type & (PRIMITIVE_CURVE | PRIMITIVE_ANY_POINT);
   if (is_curve_or_point) {

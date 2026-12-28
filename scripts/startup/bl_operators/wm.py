@@ -1105,20 +1105,19 @@ class WM_OT_url_open_preset(Operator):
         items=WM_OT_url_open_preset._wm_url_open_preset_type_items,
     )
 
+    # BEVEL: F0 begin
     @staticmethod
     def _url_from_bug():
-        from _bpy_internal.system_info.url_prefill_runtime import url_from_blender
-        return url_from_blender()
+        return "https://github.com/usebevel/bevel/issues"
 
     @staticmethod
     def _url_from_release_notes():
-        return "https://www.blender.org/download/releases/{:d}-{:d}/".format(*bpy.app.version[:2])
+        return "https://github.com/usebevel/bevel/releases"
 
     @staticmethod
     def _url_from_manual():
-        return "https://docs.blender.org/manual/{:s}/{:d}.{:d}/".format(
-            bpy.utils.manual_language_code(), *bpy.app.version[:2],
-        )
+        return "https://github.com/usebevel/bevel"
+    # BEVEL: F0 end
 
     @staticmethod
     def _url_from_api():
@@ -1128,32 +1127,34 @@ class WM_OT_url_open_preset(Operator):
     # Allow dynamically extending.
     preset_items = [
         # Dynamic URL's.
+        # BEVEL: F0 begin
         (('BUG', iface_("Bug"),
-          tip_("Report a bug with pre-filled version information")),
+          tip_("Report a Bevel bug on GitHub Issues")),
          _url_from_bug),
         (('RELEASE_NOTES', iface_("Release Notes"),
-          tip_("Read about what's new in this version of Blender")),
+          tip_("Read about what's new in this version of Bevel")),
          _url_from_release_notes),
-        (('MANUAL', iface_("User Manual"),
-          tip_("The reference manual for this version of Blender")),
+        (('MANUAL', iface_("Documentation"),
+          tip_("Documentation for Bevel")),
          _url_from_manual),
         (('API', iface_("Python API Reference"),
-          tip_("The API reference manual for this version of Blender")),
+          tip_("The Blender 5.3 Python API reference manual")),
          _url_from_api),
 
         # Static URL's.
-        (('FUND', iface_("Development Fund"),
-          tip_("The donation program to support maintenance and improvements")),
-         "https://fund.blender.org"),
-        (('BLENDER', "blender.org",
-          tip_("Blender's official web-site")),
-         "https://www.blender.org"),
+        (('FUND', iface_("Bevel Repository"),
+          tip_("Bevel open-source repository on GitHub")),
+         "https://github.com/usebevel/bevel"),
+        (('BLENDER', "Bevel on GitHub",
+          tip_("Bevel's open-source repository")),
+         "https://github.com/usebevel/bevel"),
         (('CREDITS', iface_("Credits"),
-          tip_("Lists committers to Blender's source code")),
-         "https://www.blender.org/about/credits/"),
+          tip_("Bevel contributors and upstream Blender credits")),
+         "https://github.com/usebevel/bevel"),
         (('EXTENSIONS', iface_("Extensions Platform"),
           tip_("Online directory of free and open source extensions")),
          "https://extensions.blender.org/"),
+        # BEVEL: F0 end
     ]
 
     @staticmethod
@@ -3468,7 +3469,14 @@ class WM_MT_splash_quick_setup(Menu):
         layout.operator_context = 'EXEC_DEFAULT'
 
         old_version = bpy.types.PREFERENCES_OT_copy_prev.previous_version()
-        can_import = bpy.types.PREFERENCES_OT_copy_prev.poll(context) and old_version
+        can_import_prev = bool(bpy.types.PREFERENCES_OT_copy_prev.poll(context) and old_version)
+
+        # BEVEL: Import Blender Preferences begin
+        import_blender_cls = getattr(bpy.types, "PREFERENCES_OT_bevel_import_blender", None)
+        can_import_blender = bool(import_blender_cls is not None and import_blender_cls.poll(context))
+        blender_versions = import_blender_cls.find_blender_versions() if can_import_blender else []
+        can_import_blender = can_import_blender and bool(blender_versions)
+        can_import = can_import_prev or can_import_blender
 
         if can_import:
             layout.label(text="Import Preferences From Previous Version")
@@ -3477,14 +3485,38 @@ class WM_MT_splash_quick_setup(Menu):
 
             split = split.split(factor=0.73)  # Content width.
             col = split.column()
-            col.operator(
-                "preferences.copy_prev",
-                text=iface_("Import Blender {:d}.{:d} Preferences", "Operator").format(*old_version),
-                icon='NONE',
-                translate=False,
-            )
+            if can_import_prev:
+                col.operator(
+                    "preferences.copy_prev",
+                    text=iface_("Import Bevel {:d}.{:d} Preferences", "Operator").format(*old_version),
+                    icon='NONE',
+                    translate=False,
+                )
+            if can_import_blender:
+                latest_ver, _latest_path = blender_versions[0]
+                props = col.operator(
+                    "preferences.bevel_import_blender",
+                    text=iface_("Import Blender {:d}.{:d} Preferences", "Operator").format(*latest_ver),
+                    icon='NONE',
+                    translate=False,
+                )
+                props.version = f"{latest_ver[0]}.{latest_ver[1]}"
+                props.show_dialog = False
+
+                if len(blender_versions) > 1:
+                    sub = col.column()
+                    sub.emboss = 'NONE'
+                    sub.scale_y = 0.85
+                    sub.operator_context = 'INVOKE_DEFAULT'
+                    sub_props = sub.operator(
+                        "preferences.bevel_import_blender",
+                        text="Choose Another Blender Version...",
+                        icon='NONE',
+                    )
+                    sub_props.show_dialog = True
             layout.separator()
             layout.separator(type='LINE')
+        # BEVEL: Import Blender Preferences end
 
         if can_import:
             layout.label(text="Create New Preferences")
@@ -3556,6 +3588,68 @@ class WM_MT_splash_project(Menu):
             layout.operator("project.close", text="Close")
 
 
+class WM_OT_bevel_check_updates(Operator):
+    """Check GitHub Releases for a newer version of Bevel."""
+
+    bl_idname = "wm.bevel_check_updates"
+    bl_label = "Check for Updates"
+    bl_description = (
+        "Check GitHub Releases for a newer Bevel version "
+        "(read-only request; requires Online Access in Preferences)"
+    )
+
+    _update_version: str = ""
+    _update_url: str = ""
+
+    def invoke(self, context, _event):
+        import bevel_update_check
+
+        status, release = bevel_update_check.check_now_sync()
+        if status == "update_available" and release is not None:
+            self._update_version = release["version"]
+            self._update_url = release["url"]
+            wm = getattr(context, "window_manager", None) if context is not None else None
+            if wm is not None:
+                return wm.invoke_props_dialog(self, width=360)
+            self.report({'INFO'}, f"Bevel {release['version']} is available: {release['url']}")
+            return {'FINISHED'}
+        return self._report_status(status)
+
+    def draw(self, _context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.label(text=f"Bevel {self._update_version} is available.", icon='INFO')
+        col.separator()
+        op = col.operator("wm.url_open", text="Download Now", icon='URL')
+        op.url = self._update_url
+
+    def _report_status(self, status):
+        if status == "offline":
+            self.report(
+                {'WARNING'},
+                "Online Access is disabled (enable in Preferences > System > Network to check for updates)",
+            )
+        elif status == "disabled":
+            self.report({'INFO'}, "Bevel update checks are disabled via BEVEL_DISABLE_UPDATE_CHECK")
+        elif status == "up_to_date":
+            ver = getattr(bpy.app, "bevel_version_string", "0.1.0")
+            self.report({'INFO'}, f"Bevel {ver} is up to date")
+        else:
+            self.report({'WARNING'}, "Could not check for Bevel updates (network unavailable)")
+        return {'FINISHED'}
+
+    def execute(self, _context):
+        if self._update_url:
+            return {'FINISHED'}
+        import bevel_update_check
+
+        status, release = bevel_update_check.check_now_sync()
+        if status == "update_available" and release is not None:
+            self.report({'INFO'}, f"Bevel {release['version']} is available: {release['url']}")
+            return {'FINISHED'}
+        return self._report_status(status)
+
+
 class WM_MT_splash(Menu):
     bl_label = "Splash"
 
@@ -3563,6 +3657,27 @@ class WM_MT_splash(Menu):
         layout = self.layout
         layout.operator_context = 'EXEC_DEFAULT'
         layout.emboss = 'PULLDOWN_MENU'
+
+        # BEVEL: Update banner (zero-telemetry GitHub Releases check; respects online_access).
+        try:
+            import bevel_update_check
+
+            bevel_update_check.start_background_check()
+            update_info = bevel_update_check.get_available_update()
+        except Exception:
+            update_info = None
+
+        if update_info is not None:
+            upd_box = layout.box()
+            upd_row = upd_box.row(align=True)
+            upd_row.emboss = 'NORMAL'
+            upd_row.label(
+                text=f"Bevel {update_info['version']} is available",
+                icon='INFO',
+            )
+            upd_op = upd_row.operator("wm.url_open", text="Download Now", icon='URL')
+            upd_op.url = update_info["url"]
+            layout.separator(factor=0.5)
 
         split = layout.split()
 
@@ -3599,11 +3714,14 @@ class WM_MT_splash(Menu):
             # Links if no recent files.
             col2_title.label(text="Getting Started")
 
-            col2.operator("wm.url_open_preset", text="Manual", icon='URL').type = 'MANUAL'
-            col2.operator("wm.url_open", text="Support", icon='URL').url = "https://www.blender.org/support/"
-            col2.operator("wm.url_open", text="User Communities", icon='URL').url = "https://www.blender.org/community/"
-            col2.operator("wm.url_open", text="Get Involved", icon='URL').url = "https://www.blender.org/get-involved/"
-            col2.operator("wm.url_open_preset", text="Blender Website", icon='URL').type = 'BLENDER'
+            # BEVEL: F0 begin
+            col2.operator("wm.url_open_preset", text="Documentation", icon='URL').type = 'MANUAL'
+            col2.operator("wm.url_open", text="Support & Issues", icon='URL').url = (
+                "https://github.com/usebevel/bevel/issues"
+            )
+            col2.operator("wm.url_open_preset", text="Bevel on GitHub", icon='URL').type = 'BLENDER'
+            col2.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
+            # BEVEL: F0 end
 
         col_sep = layout.column()
         col_sep.separator()
@@ -3620,8 +3738,20 @@ class WM_MT_splash(Menu):
 
         col2 = split.column()
 
+        # BEVEL: F0 begin
         col2.operator("wm.url_open_preset", text="What's New", icon='URL').type = 'RELEASE_NOTES'
-        col2.operator("wm.url_open_preset", text="Donate to Blender", icon='FUND').type = 'FUND'
+        col2.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
+        import_blender_cls = getattr(bpy.types, "PREFERENCES_OT_bevel_import_blender", None)
+        if import_blender_cls is not None and import_blender_cls.poll(context):
+            sub = col2.row()
+            sub.operator_context = 'INVOKE_DEFAULT'
+            sub_props = sub.operator(
+                "preferences.bevel_import_blender",
+                text="Import Blender Preferences...",
+                icon='IMPORT',
+            )
+            sub_props.show_dialog = True
+        # BEVEL: F0 end
 
         layout.separator()
 
@@ -3643,7 +3773,9 @@ class WM_MT_splash_about(Menu):
 
         col = split.column(align=True)
         col.scale_y = 0.8
-        col.label(text=iface_("Version: {:s}").format(bpy.app.version_string), translate=False)
+        # BEVEL: F0 begin
+        col.label(text=iface_("Version: Bevel 0.1 (Blender {:s})").format(bpy.app.version_string), translate=False)
+        # BEVEL: F0 end
         col.separator(factor=2.5)
         col.label(text=iface_("Date: {:s} {:s}").format(
             bpy.app.build_commit_date.decode("utf-8", "replace"),
@@ -3662,18 +3794,22 @@ class WM_MT_splash_about(Menu):
         del _ghost_backend, ghost_backend
 
         col.separator(factor=2.0)
-        col.label(text="Blender is free software")
+        # BEVEL: F0 begin
+        col.label(text="Bevel is free open-source software (based on Blender 5.3)")
+        col.label(text="Independent fork, not affiliated with the Blender Foundation")
         col.label(text="Licensed under the GNU General Public License")
 
         col = split.column(align=True)
         col.emboss = 'PULLDOWN_MENU'
-        col.operator("wm.url_open_preset", text="Donate", icon='FUND').type = 'FUND'
+        sub_upd = col.row()
+        sub_upd.operator_context = 'INVOKE_DEFAULT'
+        sub_upd.operator("wm.bevel_check_updates", text="Check for Updates", icon='FILE_REFRESH')
         col.operator("wm.url_open_preset", text="What's New", icon='URL').type = 'RELEASE_NOTES'
+        col.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
         col.separator(factor=2.0)
-        col.operator("wm.url_open_preset", text="Credits", icon='URL').type = 'CREDITS'
-        col.operator("wm.url_open", text="License", icon='URL').url = "https://www.blender.org/about/license/"
-        col.operator("wm.url_open", text="Blender Store", icon='URL').url = "https://store.blender.org"
-        col.operator("wm.url_open_preset", text="Blender Website", icon='URL').type = 'BLENDER'
+        col.operator("wm.url_open", text="License", icon='URL').url = "https://github.com/usebevel/bevel/blob/main/NOTICE"
+        col.operator("wm.url_open_preset", text="Bevel on GitHub", icon='URL').type = 'BLENDER'
+        # BEVEL: F0 end
 
 
 class WM_MT_region_toggle_pie(Menu):
@@ -3927,6 +4063,7 @@ classes = (
     WM_OT_toolbar_prompt,
     BatchRenameAction,
     WM_OT_batch_rename,
+    WM_OT_bevel_check_updates,
     WM_MT_splash_quick_setup,
     WM_MT_splash_project,
     WM_MT_splash,

@@ -8,6 +8,9 @@
 #include "device/device.h"
 #include "device/kernel.h"
 #include "device/queue.h"
+/* BEVEL: BV-B1-4 begin */
+#include "device/bevel_device_memory.h" /* bevel_device_free_bytes (inline). */
+/* BEVEL: BV-B1-4 end */
 
 #include "util/algorithm.h"
 #include "util/log.h"
@@ -28,6 +31,16 @@ static void env_override(const char *name, int &value)
     value = max(atoi(str), 0);
   }
 }
+
+/* BEVEL: BV-B1-4 begin */
+void DeviceQueue::bevel_get_memory_info(size_t &total, size_t &free) const
+{
+  get_memory_info(total, free);
+  size_t device_wide_free = 0;
+  const bool have_device_wide = device && device->bevel_device_wide_free_memory(device_wide_free);
+  free = bevel_device_free_bytes(free, have_device_wide, device_wide_free);
+}
+/* BEVEL: BV-B1-4 end */
 
 int DeviceQueue::num_concurrent_states(const size_t state_size) const
 {
@@ -64,7 +77,7 @@ int DeviceQueue::num_concurrent_states(const size_t state_size) const
 
     num_states = std::clamp(num_states, min_num_states, max_num_states);
 
-    if (num_states != baseline) {
+    if (num_states != baseline /* BEVEL: BV-B5-1 */ && !bevel_quiet_) {
       LOG_INFO << "Adjusted concurrent states to available memory: " << baseline << " -> "
                << num_states << " (" << string_human_readable_size(num_states * state_size)
                << " of " << string_human_readable_size(free_memory) << " free)";

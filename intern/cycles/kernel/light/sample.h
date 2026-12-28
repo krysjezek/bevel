@@ -18,6 +18,13 @@
 
 #include "kernel/sample/mis.h"
 
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-TURBO-TRANSPORT begin */
+#  include "kernel/integrator/bevel_turbo_transport.h"
+#  include "kernel/integrator/path_state.h"
+/* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* Evaluate constant factors for a direct light sample. */
@@ -161,12 +168,100 @@ ccl_device_inline bool light_sample_terminate(KernelGlobals kg,
   return false;
 }
 
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-TURBO-TRANSPORT begin */
+/* Unbiased throughput-weighted stochastic shadow RR for constant light shaders (surfaces and
+ * volumes). Works with Light Tree ON or OFF without touching `shadow_path.bsdf_eval_average`.
+ * Only draws `PRNG_LIGHT_TERMINATE` when `p < 1.0f` so bright direct lights skip the RNG lookup.
+ * Returns via out-parameter `*r_terminate` to prevent MSVC sibling tail-call optimization on CPU.
+ */
+bevel_turbo_func void bevel_turbo_shadow_rr_bsdf(KernelGlobals kg,
+                                                 const Spectrum throughput,
+                                                 const uint bounce,
+                                                 const ccl_private RNGState *ccl_restrict
+                                                     rng_state,
+                                                 ccl_private BsdfEval *ccl_restrict eval,
+                                                 ccl_private bool *ccl_restrict r_terminate)
+{
+  if (bsdf_eval_is_zero(eval)) {
+    *r_terminate = true;
+    return;
+  }
+
+  const float base_inv_thresh = kernel_data.integrator.light_inv_rr_threshold;
+  if (base_inv_thresh > 0.0f) {
+    const Spectrum contrib = throughput * bsdf_eval_sum(eval);
+    const float p = bevel_turbo_shadow_rr_probability(contrib, bounce, base_inv_thresh);
+    if (p < 1.0f) {
+      if (!(p > 0.0f)) {
+        *r_terminate = true;
+        return;
+      }
+      const float rand_terminate = path_state_rng_light_termination(kg, rng_state);
+      if (rand_terminate >= p) {
+        *r_terminate = true;
+        return;
+      }
+      bsdf_eval_mul(eval, 1.0f / p);
+    }
+  }
+
+  *r_terminate = false;
+}
+
+/* Unbiased throughput-weighted stochastic shadow RR for non-constant light shaders evaluated in
+ * `SHADE_LIGHT_NEE`. `shadow_path.throughput` already holds `path_throughput * bsdf_eval_sum`, so
+ * `shadow_path.bsdf_eval_average` (unallocated when Light Tree is active) is never read. */
+bevel_turbo_func void bevel_turbo_shadow_rr_nee(KernelGlobals kg,
+                                                ConstIntegratorShadowState state,
+                                                ccl_private Spectrum *ccl_restrict light_eval,
+                                                ccl_private bool *ccl_restrict r_terminate)
+{
+  if (is_zero(*light_eval)) {
+    *r_terminate = true;
+    return;
+  }
+
+  const float base_inv_thresh = kernel_data.integrator.light_inv_rr_threshold;
+  if (base_inv_thresh > 0.0f) {
+    const Spectrum contrib = INTEGRATOR_STATE(state, shadow_path, throughput) * (*light_eval);
+    const uint bounce = INTEGRATOR_STATE(state, shadow_path, bounce);
+    const float p = bevel_turbo_shadow_rr_probability(contrib, bounce, base_inv_thresh);
+    if (p < 1.0f) {
+      if (!(p > 0.0f)) {
+        *r_terminate = true;
+        return;
+      }
+      RNGState rng_state;
+      shadow_path_state_rng_load(state, &rng_state);
+      const float rand_terminate = path_state_rng_light_termination(kg, &rng_state);
+      if (rand_terminate >= p) {
+        *r_terminate = true;
+        return;
+      }
+      *light_eval *= (1.0f / p);
+    }
+  }
+
+  *r_terminate = false;
+}
+/* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
+
 /* This function should be used to compute a modified ray start position for
  * rays leaving from a surface. The algorithm slightly distorts flat surface
  * of a triangle. Surface is lifted by amount h along normal n in the incident
  * point. */
 
-ccl_device_inline float3 shadow_ray_smooth_surface_offset(
+/* BEVEL: Phase 13 begin */
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__) && \
+    defined(BEVEL_SPEC_SLOT) && (BEVEL_SPEC_SLOT == 1)
+#  define BEVEL_SPEC_LIGHT_SAMPLE_COLD ccl_device_noinline
+#else
+#  define BEVEL_SPEC_LIGHT_SAMPLE_COLD ccl_device_inline
+#endif
+
+BEVEL_SPEC_LIGHT_SAMPLE_COLD float3 shadow_ray_smooth_surface_offset(
     KernelGlobals kg, const ccl_private ShaderData *ccl_restrict sd, const float3 Ng)
 {
   float3 V[3];
@@ -219,6 +314,9 @@ ccl_device_inline float3 shadow_ray_smooth_surface_offset(
 
   return n * h;
 }
+
+#undef BEVEL_SPEC_LIGHT_SAMPLE_COLD
+/* BEVEL: Phase 13 end */
 
 /* Ray offset to avoid shadow terminator artifact. */
 

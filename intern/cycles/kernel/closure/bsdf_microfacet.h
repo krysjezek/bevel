@@ -9,6 +9,11 @@
 
 #include "kernel/closure/bsdf_transparent.h"
 #include "kernel/closure/bsdf_util.h"
+#ifdef __BEVEL_LT03__
+/* BEVEL: BV-LT03 begin */
+#  include "kernel/closure/bevel_glass_shadow.h"
+/* BEVEL: BV-LT03 end */
+#endif
 #include "kernel/constants.h"
 #include "kernel/sample/mapping.h"
 #include "kernel/util/lookup_table.h"
@@ -16,6 +21,68 @@
 #include "util/math_fast.h"
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: Phase 5A begin */
+#if defined(BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) && !defined(BEVEL_PRINCIPLED_LOBE_BITS_DEFINED)
+#  define BEVEL_PRINCIPLED_LOBE_BITS_DEFINED
+#  define BEVEL_PRINCIPLED_LOBE_ALPHA (1u << 0u)
+#  define BEVEL_PRINCIPLED_LOBE_SHEEN (1u << 1u)
+#  define BEVEL_PRINCIPLED_LOBE_COAT (1u << 2u)
+#  define BEVEL_PRINCIPLED_LOBE_EMISSION (1u << 3u)
+#  define BEVEL_PRINCIPLED_LOBE_METALLIC (1u << 4u)
+#  define BEVEL_PRINCIPLED_LOBE_TRANSMISSION (1u << 5u)
+#  define BEVEL_PRINCIPLED_LOBE_SUBSURFACE (1u << 6u)
+#  define BEVEL_PRINCIPLED_LOBE_ANISOTROPIC (1u << 7u)
+#  define BEVEL_PRINCIPLED_LOBE_THIN_FILM (1u << 8u)
+#  define BEVEL_PRINCIPLED_LOBE_THIN_WALL (1u << 9u)
+#  define BEVEL_PRINCIPLED_LOBE_OREN_NAYAR (1u << 10u)
+#  define BEVEL_PRINCIPLED_LOBE_DISPERSION (1u << 11u)
+#  define BEVEL_PRINCIPLED_LOBE_ALL 0x0FFFu
+#endif
+
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+#  define BEVEL_MF_CLOSURE_USED(cid) \
+      (((BEVEL_CUDA_SPEC_CLOSURE_MASK) & (1ULL << uint64_t(cid))) != 0ULL)
+#  define BEVEL_MF_HAS_TRANSMISSION \
+      (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) || \
+       BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID) || \
+       BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID) || \
+       BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) || \
+       BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID))
+#  define BEVEL_MF_HAS_CONDUCTOR BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_PHYSICAL_CONDUCTOR)
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+/* BEVEL: BV-SVM-OPT-P2 begin */
+#    if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#      define BEVEL_MF_HAS_F82 \
+          (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_F82_CONDUCTOR) || \
+           ((BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_PRINCIPLED_ID) || \
+             BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID)) && \
+            (((BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) & BEVEL_PRINCIPLED_LOBE_METALLIC) != 0U)))
+#    else
+#      define BEVEL_MF_HAS_F82 \
+          (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_F82_CONDUCTOR) || \
+           (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_PRINCIPLED_ID) && \
+            (((BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) & BEVEL_PRINCIPLED_LOBE_METALLIC) != 0U)))
+#    endif
+/* BEVEL: BV-SVM-OPT-P2 end */
+    /* BEVEL: Phase 13 begin */
+    /* PrincipledBsdfNode, MetallicBsdfNode, and GlassBsdfNode all record
+     * BEVEL_PRINCIPLED_LOBE_THIN_FILM when Thin Film Thickness is linked or > cutoff
+     * (OSL never uses NVRTC specialization). Strip Airy thin-film solver when unused. */
+#    define BEVEL_MF_HAS_THIN_FILM \
+        (((BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) & BEVEL_PRINCIPLED_LOBE_THIN_FILM) != 0U)
+    /* BEVEL: Phase 13 end */
+#    define BEVEL_MF_HAS_DIELECTRIC \
+        (BEVEL_MF_HAS_TRANSMISSION || \
+         (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_PRINCIPLED_ID) && \
+          (((BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) & BEVEL_PRINCIPLED_LOBE_COAT) != 0U)))
+#  else
+#    define BEVEL_MF_HAS_F82 true
+#    define BEVEL_MF_HAS_THIN_FILM true
+#    define BEVEL_MF_HAS_DIELECTRIC true
+#  endif
+#endif
+/* BEVEL: Phase 5A end */
 
 enum MicrofacetType {
   BECKMANN,
@@ -119,7 +186,9 @@ struct MicrofacetBsdf {
   int fresnel_type;
   ccl_private void *fresnel;
 
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
   float3 T;
+#endif
 };
 
 static_assert(sizeof(ShaderClosure) >= sizeof(MicrofacetBsdf), "MicrofacetBsdf is too large!");
@@ -334,6 +403,59 @@ ccl_device_forceinline float3 microfacet_ggx_sample_vndf(const float3 wi,
   return normalize(make_float3(alpha_x * H_.x, alpha_y * H_.y, max(0.0f, H_.z)));
 }
 
+#ifdef __BEVEL_BOUNDED_VNDF__
+/* BEVEL: BV-P1-4 begin */
+/* Bounded VNDF importance sampling for pure-reflection GGX:
+ * - Spherical-cap VNDF: Jonathan Dupuy & Anis Benyoub, HPG 2023.
+ * - Bounded VNDF for Smith-GGX reflections: Kenta Eto & Yusuke Tokuyoshi,
+ *   SIGGRAPH Asia 2023 / JCGT Vol. 13, No. 1, 2024.
+ *
+ * On CPU, the full-body `bevel_bsdf_microfacet_ggx_{eval,sample}_bounded` helpers below are kept
+ * `ccl_never_inline` so stock `bsdf_microfacet_{eval,sample}` keep verbatim stock codegen (0-ULP
+ * bit-identity when `KERNEL_FEATURE_BEVEL_BOUNDED_VNDF` is off and zero impact on `<BECKMANN>`).
+ * On GPU (`__KERNEL_BEVEL_VARIANT__` only; compiled out of stock cubins/PTXs), these math helpers
+ * are force-inlined for zero call overhead. */
+
+/* Conservative spherical-cap bound factor `k` in [0, 1] (Eto & Tokuyoshi Eq. 5 & Sec. 3.2):
+ * using `a = saturatef(min(alpha_x, alpha_y))` guarantees zero clipped upper-hemisphere
+ * reflection directions (`wo.z > 0`) for both isotropic and anisotropic GGX. */
+ccl_device_forceinline float bevel_microfacet_ggx_bounded_k(const float cos_NI,
+                                                            const float alpha_x,
+                                                            const float alpha_y)
+{
+  const float a = saturatef(min(alpha_x, alpha_y));
+  const float a2 = a * a;
+  const float s = 1.0f + safe_sqrtf(1.0f - cos_NI * cos_NI);
+  const float s2 = s * s;
+  return (1.0f - a2) * s2 / (s2 + a2 * cos_NI * cos_NI);
+}
+
+/* Sample a GGX visible normal from the bounded spherical cap z in [-k * wi_.z, 1].
+ * Returns a unit microfacet normal in the local shading frame (Z = N). */
+ccl_device_forceinline float3 bevel_microfacet_ggx_sample_vndf_bounded(const float3 wi,
+                                                                       const float alpha_x,
+                                                                       const float alpha_y,
+                                                                       const float2 rand,
+                                                                       const float k)
+{
+  /* Transform view direction to the hemisphere configuration. */
+  const float3 wi_ = normalize(make_float3(alpha_x * wi.x, alpha_y * wi.y, wi.z));
+
+  /* Sample spherical cap uniformly on z in [-b, 1], with b = k * wi_.z. */
+  const float phi = M_2PI_F * rand.x;
+  const float b = k * wi_.z;
+  const float z = (1.0f - rand.y) * (1.0f + b) - b;
+  const float sin_theta = safe_sqrtf(1.0f - z * z);
+  const float3 c = make_float3(sin_theta * cosf(phi), sin_theta * sinf(phi), z);
+
+  /* Half vector in hemisphere configuration, then transform back to ellipsoid. */
+  const float3 H_ = c + wi_;
+  return safe_normalize_fallback(
+      make_float3(alpha_x * H_.x, alpha_y * H_.y, max(0.0f, H_.z)), make_float3(0.0f, 0.0f, 1.0f));
+}
+/* BEVEL: BV-P1-4 end */
+#endif
+
 /* Calculate ior of potentially dispersive materials, using Cauchy empirical formula. Input ior is
  * the ior at the Fraunhofer d spectral line, after applying backface flipping. */
 ccl_device_inline float bsdf_glass_ior(ccl_private ShaderData *sd, float ior, const float inv_abbe)
@@ -381,32 +503,47 @@ generalized_schlick_fresnel(KernelGlobals kg,
                             ccl_private float *r_cos_theta_t)
 {
   Spectrum F;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  bool bevel_handled_thin_film = false;
+  if constexpr (BEVEL_MF_HAS_THIN_FILM) {
+    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+      bevel_handled_thin_film = true;
+#else
   if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-    /* Iridescence doesn't combine well with the general case. We only expose it through the
-     * Principled BSDF for now, so it's fine to not support custom exponents and F90. */
-    kernel_assert(fresnel->exponent < 0.0f);
-    kernel_assert(fresnel->f90 == one_spectrum());
-    /* One channel at a time to reduce GPU register pressure. */
-    FOREACH_SPECTRUM_CHANNEL (i) {
-      GET_SPECTRUM_CHANNEL(F, i) = fresnel_iridescence_channel<false>(
-          kg, i, 1.0f, fresnel->thin_film, ior, 0.0f, -1.0f, cos_theta_i, r_cos_theta_t);
-    }
-    /* Apply F0 scaling (here per-channel, since iridescence produces colored output).
-     * Note that the usual approach (as used below) cannot be used here, since F may be below
-     * F0_real. Therefore, use a different approach: Scale the result by (F0 / F0_real), with the
-     * strength of the scaling depending on how close F is to F0_real.
-     * There isn't one single "correct" way to do this, it's just for artistic control anyways.
-     */
-    const float F0_real = F0_from_ior(ior);
-    if (F0_real > 1e-5f && !isequal(F, one_spectrum())) {
+#endif
+      /* Iridescence doesn't combine well with the general case. We only expose it through the
+       * Principled BSDF for now, so it's fine to not support custom exponents and F90. */
+      kernel_assert(fresnel->exponent < 0.0f);
+      kernel_assert(fresnel->f90 == one_spectrum());
+      /* One channel at a time to reduce GPU register pressure. */
       FOREACH_SPECTRUM_CHANNEL (i) {
-        const float s = saturatef(inverse_lerp(1.0f, F0_real, GET_SPECTRUM_CHANNEL(F, i)));
-        const float factor = GET_SPECTRUM_CHANNEL(fresnel->f0, i) / F0_real;
-        GET_SPECTRUM_CHANNEL(F, i) *= mix(1.0f, factor, s);
+        GET_SPECTRUM_CHANNEL(F, i) = fresnel_iridescence_channel<false>(
+            kg, i, 1.0f, fresnel->thin_film, ior, 0.0f, -1.0f, cos_theta_i, r_cos_theta_t);
       }
+      /* Apply F0 scaling (here per-channel, since iridescence produces colored output).
+       * Note that the usual approach (as used below) cannot be used here, since F may be below
+       * F0_real. Therefore, use a different approach: Scale the result by (F0 / F0_real), with the
+       * strength of the scaling depending on how close F is to F0_real.
+       * There isn't one single "correct" way to do this, it's just for artistic control anyways.
+       */
+      const float F0_real = F0_from_ior(ior);
+      if (F0_real > 1e-5f && !isequal(F, one_spectrum())) {
+        FOREACH_SPECTRUM_CHANNEL (i) {
+          const float s = saturatef(inverse_lerp(1.0f, F0_real, GET_SPECTRUM_CHANNEL(F, i)));
+          const float factor = GET_SPECTRUM_CHANNEL(fresnel->f0, i) / F0_real;
+          GET_SPECTRUM_CHANNEL(F, i) *= mix(1.0f, factor, s);
+        }
+      }
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
   }
+  if (bevel_handled_thin_film) {
+  }
   else if (fresnel->exponent < 0.0f) {
+#else
+  }
+  else if (fresnel->exponent < 0.0f) {
+#endif
     /* Special case: Use real Fresnel curve to determine the interpolation between F0 and F90.
      * Used by Principled BSDF. */
     const float F_real = fresnel_dielectric(cos_theta_i, ior, r_cos_theta_t);
@@ -445,64 +582,133 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
                                                        ccl_private float *r_cos_theta_t)
 {
   /* Whether the closure has reflective or transmissive lobes. */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  const bool has_reflection = !BEVEL_MF_HAS_TRANSMISSION || !CLOSURE_IS_REFRACTION(bsdf->type);
+  const bool has_transmission = BEVEL_MF_HAS_TRANSMISSION &&
+                                (CLOSURE_IS_GLASS(bsdf->type) || !has_reflection);
+#else
   const bool has_reflection = !CLOSURE_IS_REFRACTION(bsdf->type);
   const bool has_transmission = CLOSURE_IS_GLASS(bsdf->type) || !has_reflection;
+#endif
 
   FresnelCoeff coeff(has_reflection, has_transmission);
 
   if (bsdf->fresnel_type == MicrofacetFresnel::CONDUCTOR) {
-    if (!has_reflection) {
-      return {zero_spectrum(), zero_spectrum()};
-    }
-    ccl_private FresnelConductor *fresnel = (ccl_private FresnelConductor *)bsdf->fresnel;
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      /* One channel at a time to reduce GPU register pressure. */
-      FOREACH_SPECTRUM_CHANNEL (i) {
-        GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
-            kg,
-            i,
-            1.0f,
-            fresnel->thin_film,
-            GET_SPECTRUM_CHANNEL(fresnel->ior.re, i),
-            GET_SPECTRUM_CHANNEL(fresnel->ior.im, i),
-            -1.0f,
-            cos_theta_i,
-            r_cos_theta_t);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_HAS_CONDUCTOR) {
+#endif
+      if (!has_reflection) {
+        return {zero_spectrum(), zero_spectrum()};
       }
+      ccl_private FresnelConductor *fresnel = (ccl_private FresnelConductor *)bsdf->fresnel;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+      if constexpr (BEVEL_MF_HAS_THIN_FILM) {
+        if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+          /* One channel at a time to reduce GPU register pressure. */
+          FOREACH_SPECTRUM_CHANNEL (i) {
+            GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
+                kg,
+                i,
+                1.0f,
+                fresnel->thin_film,
+                GET_SPECTRUM_CHANNEL(fresnel->ior.re, i),
+                GET_SPECTRUM_CHANNEL(fresnel->ior.im, i),
+                -1.0f,
+                cos_theta_i,
+                r_cos_theta_t);
+          }
+        }
+        else {
+          coeff.reflectance = fresnel_conductor(cos_theta_i, fresnel->ior);
+        }
+      }
+      else {
+        coeff.reflectance = fresnel_conductor(cos_theta_i, fresnel->ior);
+      }
+#else
+      if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+        /* One channel at a time to reduce GPU register pressure. */
+        FOREACH_SPECTRUM_CHANNEL (i) {
+          GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
+              kg,
+              i,
+              1.0f,
+              fresnel->thin_film,
+              GET_SPECTRUM_CHANNEL(fresnel->ior.re, i),
+              GET_SPECTRUM_CHANNEL(fresnel->ior.im, i),
+              -1.0f,
+              cos_theta_i,
+              r_cos_theta_t);
+        }
+      }
+      else {
+        coeff.reflectance = fresnel_conductor(cos_theta_i, fresnel->ior);
+      }
+#endif
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    else {
-      coeff.reflectance = fresnel_conductor(cos_theta_i, fresnel->ior);
-    }
+#endif
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::F82_TINT) {
-    if (!has_reflection) {
-      return {zero_spectrum(), zero_spectrum()};
-    }
-    /* F82-Tint model, described in "Novel aspects of the Adobe Standard Material" by Kutz et al.
-     * Essentially, this is the usual Schlick Fresnel with an additional cosI*(1-cosI)^6
-     * term which modulates the reflectivity around acos(1/7) degrees (ca. 82°). */
-    ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
-
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      /* Estimate n and k by reinterpreting F0 and F82 as r and g from "Artist Friendly Metallic
-       * Fresnel" by Ole Gulbrandsen.
-       * One channel at a time to reduce GPU register pressure. */
-      FOREACH_SPECTRUM_CHANNEL (i) {
-        const float f0 = GET_SPECTRUM_CHANNEL(fresnel->f0, i);
-        const float r = min(f0, 0.999f);
-        const float g = fresnel_f82(1.0f / 7.0f, f0, GET_SPECTRUM_CHANNEL(fresnel->b, i));
-
-        const float sqrt_r = sqrtf(r);
-        const float n = mix((1.0f + sqrt_r) / (1.0f - sqrt_r), (1.0f - r) / (1.0f + r), g);
-        const float k = safe_sqrtf((r * sqr(n + 1.0f) - sqr(n - 1.0f)) / (1.0f - r));
-
-        GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
-            kg, i, 1.0f, fresnel->thin_film, n, k, g, cos_theta_i, r_cos_theta_t);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_HAS_F82) {
+#endif
+      if (!has_reflection) {
+        return {zero_spectrum(), zero_spectrum()};
       }
+      /* F82-Tint model, described in "Novel aspects of the Adobe Standard Material" by Kutz et al.
+       * Essentially, this is the usual Schlick Fresnel with an additional cosI*(1-cosI)^6
+       * term which modulates the reflectivity around acos(1/7) degrees (ca. 82°). */
+      ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
+
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+      if constexpr (BEVEL_MF_HAS_THIN_FILM) {
+        if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+          FOREACH_SPECTRUM_CHANNEL (i) {
+            const float f0 = GET_SPECTRUM_CHANNEL(fresnel->f0, i);
+            const float r = min(f0, 0.999f);
+            const float g = fresnel_f82(1.0f / 7.0f, f0, GET_SPECTRUM_CHANNEL(fresnel->b, i));
+
+            const float sqrt_r = sqrtf(r);
+            const float n = mix((1.0f + sqrt_r) / (1.0f - sqrt_r), (1.0f - r) / (1.0f + r), g);
+            const float k = safe_sqrtf((r * sqr(n + 1.0f) - sqr(n - 1.0f)) / (1.0f - r));
+
+            GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
+                kg, i, 1.0f, fresnel->thin_film, n, k, g, cos_theta_i, r_cos_theta_t);
+          }
+        }
+        else {
+          coeff.reflectance = fresnel_f82(cos_theta_i, fresnel->f0, fresnel->b);
+        }
+      }
+      else {
+        coeff.reflectance = fresnel_f82(cos_theta_i, fresnel->f0, fresnel->b);
+      }
+#else
+      if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+        /* Estimate n and k by reinterpreting F0 and F82 as r and g from "Artist Friendly Metallic
+         * Fresnel" by Ole Gulbrandsen.
+         * One channel at a time to reduce GPU register pressure. */
+        FOREACH_SPECTRUM_CHANNEL (i) {
+          const float f0 = GET_SPECTRUM_CHANNEL(fresnel->f0, i);
+          const float r = min(f0, 0.999f);
+          const float g = fresnel_f82(1.0f / 7.0f, f0, GET_SPECTRUM_CHANNEL(fresnel->b, i));
+
+          const float sqrt_r = sqrtf(r);
+          const float n = mix((1.0f + sqrt_r) / (1.0f - sqrt_r), (1.0f - r) / (1.0f + r), g);
+          const float k = safe_sqrtf((r * sqr(n + 1.0f) - sqr(n - 1.0f)) / (1.0f - r));
+
+          GET_SPECTRUM_CHANNEL(coeff.reflectance, i) = fresnel_iridescence_channel<true>(
+              kg, i, 1.0f, fresnel->thin_film, n, k, g, cos_theta_i, r_cos_theta_t);
+        }
+      }
+      else {
+        coeff.reflectance = fresnel_f82(cos_theta_i, fresnel->f0, fresnel->b);
+      }
+#endif
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    else {
-      coeff.reflectance = fresnel_f82(cos_theta_i, fresnel->f0, fresnel->b);
-    }
+#endif
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::GENERALIZED_SCHLICK) {
     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
@@ -517,25 +723,38 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
     }
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
-    Spectrum F;
-    ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
-                                                     bsdf->fresnel;
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      FOREACH_SPECTRUM_CHANNEL (i) {
-        GET_SPECTRUM_CHANNEL(F, i) = fresnel_iridescence_channel<false>(
-            kg, i, 1.0f, fresnel->thin_film, bsdf->ior, 0.0f, -1.0f, cos_theta_i, r_cos_theta_t);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    /* OSL MaterialX only; unreachable in SVM-specialized CUDA kernels. */
+    if constexpr (false) {
+#endif
+      Spectrum F;
+      ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
+                                                       bsdf->fresnel;
+      if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+        FOREACH_SPECTRUM_CHANNEL (i) {
+          GET_SPECTRUM_CHANNEL(F, i) = fresnel_iridescence_channel<false>(
+              kg, i, 1.0f, fresnel->thin_film, bsdf->ior, 0.0f, -1.0f, cos_theta_i, r_cos_theta_t);
+        }
       }
+      else {
+        F = make_spectrum(fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t));
+      }
+      coeff *= F;
+      coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    else {
-      F = make_spectrum(fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t));
-    }
-    coeff *= F;
-    coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
+#endif
   }
   else {
-    /* Transmissive dielectric. */
-    coeff *= fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t);
-    kernel_assert(bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_HAS_DIELECTRIC) {
+#endif
+      /* Transmissive dielectric. */
+      coeff *= fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t);
+      kernel_assert(bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    }
+#endif
   }
 
   return coeff;
@@ -560,19 +779,29 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
     E_avg = lookup_table_read(kg, rough, kernel_data.tables.ggx_Eavg, GGX_E_RES_ROUGH);
   }
   else if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) {
-    int ofs = kernel_data.tables.ggx_glass_E;
-    int avg_ofs = kernel_data.tables.ggx_glass_Eavg;
-    float ior = bsdf->ior;
-    if (ior < 1.0f) {
-      ior = 1.0f / ior;
-      ofs = kernel_data.tables.ggx_glass_inv_E;
-      avg_ofs = kernel_data.tables.ggx_glass_inv_Eavg;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID)) {
+#endif
+      int ofs = kernel_data.tables.ggx_glass_E;
+      int avg_ofs = kernel_data.tables.ggx_glass_Eavg;
+      float ior = bsdf->ior;
+      if (ior < 1.0f) {
+        ior = 1.0f / ior;
+        ofs = kernel_data.tables.ggx_glass_inv_E;
+        avg_ofs = kernel_data.tables.ggx_glass_inv_Eavg;
+      }
+      const float z = ior_to_z_index(ior);
+      E = lookup_table_read_3D(
+          kg, rough, y, z, ofs, GGX_GLASS_E_RES_ROUGH, GGX_GLASS_E_RES_MU, GGX_GLASS_E_RES_IOR);
+      E_avg = lookup_table_read_2D(
+          kg, rough, z, avg_ofs, GGX_GLASS_E_RES_ROUGH, GGX_GLASS_E_RES_IOR);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    const float z = ior_to_z_index(ior);
-    E = lookup_table_read_3D(
-        kg, rough, y, z, ofs, GGX_GLASS_E_RES_ROUGH, GGX_GLASS_E_RES_MU, GGX_GLASS_E_RES_IOR);
-    E_avg = lookup_table_read_2D(
-        kg, rough, z, avg_ofs, GGX_GLASS_E_RES_ROUGH, GGX_GLASS_E_RES_IOR);
+    else {
+      E = 1.0f;
+      E_avg = 1.0f;
+    }
+#endif
   }
   else {
     kernel_assert(false);
@@ -626,7 +855,11 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
                                                          bsdf->fresnel;
 
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if (BEVEL_MF_HAS_THIN_FILM && fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+#else
     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+#endif
       /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
        * reflection approximation from the microfacet_fresnel call above in that case. */
     }
@@ -662,27 +895,37 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
     }
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::F82_TINT) {
-    ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_HAS_F82) {
+#endif
+      ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
 
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
-       * reflection approximation from the microfacet_fresnel call above in that case. */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+      if (BEVEL_MF_HAS_THIN_FILM && fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+#else
+      if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+#endif
+        /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
+         * reflection approximation from the microfacet_fresnel call above in that case. */
+      }
+      else {
+        const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
+        const float y = mu_to_y_index(cos_NI);
+        const float s = lookup_table_read_3D(kg,
+                                             rough,
+                                             y,
+                                             0.5f,
+                                             kernel_data.tables.ggx_gen_schlick_s,
+                                             GGX_GEN_SCHLICK_S_RES_ROUGH,
+                                             GGX_GEN_SCHLICK_S_RES_MU,
+                                             GGX_GEN_SCHLICK_S_RES_IOR);
+        /* TODO: Precompute B factor term and account for it here. */
+        const Spectrum reflectance = mix(fresnel->f0, one_spectrum(), s) * float(eval_reflection);
+        return reflectance;
+      }
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    else {
-      const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
-      const float y = mu_to_y_index(cos_NI);
-      const float s = lookup_table_read_3D(kg,
-                                           rough,
-                                           y,
-                                           0.5f,
-                                           kernel_data.tables.ggx_gen_schlick_s,
-                                           GGX_GEN_SCHLICK_S_RES_ROUGH,
-                                           GGX_GEN_SCHLICK_S_RES_MU,
-                                           GGX_GEN_SCHLICK_S_RES_IOR);
-      /* TODO: Precompute B factor term and account for it here. */
-      const Spectrum reflectance = mix(fresnel->f0, one_spectrum(), s) * float(eval_reflection);
-      return reflectance;
-    }
+#endif
   }
   if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT &&
       ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->thin_film.thickness >
@@ -695,44 +938,56 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
             bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) &&
            bsdf->ior > 1.0f)
   {
-    /* We can re-use the ggx_gen_schlick_ior_s table here, since it's already precomputed for our
-     * exponent<0 corner case where we use the real dielectric Fresnel. */
-    const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
-    const float z = ior_to_z_index(bsdf->ior);
-    const float y = mu_to_y_index(cos_NI);
-    const float s = lookup_table_read_3D(kg,
-                                         rough,
-                                         y,
-                                         z,
-                                         kernel_data.tables.ggx_gen_schlick_ior_s,
-                                         GGX_GEN_SCHLICK_IOR_S_RES_ROUGH,
-                                         GGX_GEN_SCHLICK_IOR_S_RES_MU,
-                                         GGX_GEN_SCHLICK_IOR_S_RES_IOR);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_HAS_DIELECTRIC) {
+#endif
+      /* We can re-use the ggx_gen_schlick_ior_s table here, since it's already precomputed for our
+       * exponent<0 corner case where we use the real dielectric Fresnel. */
+      const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
+      const float z = ior_to_z_index(bsdf->ior);
+      const float y = mu_to_y_index(cos_NI);
+      const float s = lookup_table_read_3D(kg,
+                                           rough,
+                                           y,
+                                           z,
+                                           kernel_data.tables.ggx_gen_schlick_ior_s,
+                                           GGX_GEN_SCHLICK_IOR_S_RES_ROUGH,
+                                           GGX_GEN_SCHLICK_IOR_S_RES_MU,
+                                           GGX_GEN_SCHLICK_IOR_S_RES_IOR);
 
 #if defined(__KERNEL_HIP__)
-    /* Temporary workaround for a HIP compiler bug under Windows in combination with AMD 6800 XT
-     * GPUs */
-    const float F = mix(F0_from_ior(bsdf->ior), 1.0f, s);
-    coeff.reflectance = make_spectrum(F) * float(eval_reflection);
-    coeff.transmittance = make_spectrum(1.0f - F) * float(eval_transmission);
+      /* Temporary workaround for a HIP compiler bug under Windows in combination with AMD 6800 XT
+       * GPUs */
+      const float F = mix(F0_from_ior(bsdf->ior), 1.0f, s);
+      coeff.reflectance = make_spectrum(F) * float(eval_reflection);
+      coeff.transmittance = make_spectrum(1.0f - F) * float(eval_transmission);
 #else
-    coeff *= mix(F0_from_ior(bsdf->ior), 1.0f, s);
+      coeff *= mix(F0_from_ior(bsdf->ior), 1.0f, s);
 #endif
 
-    /* Tinted dielectric. */
-    if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
-      coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
-      return coeff.sum();
-    }
+      /* Tinted dielectric. */
+      if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
+        coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
+        return coeff.sum();
+      }
 
-    /* Untinted dielectric. */
-    if (CLOSURE_IS_GLASS(bsdf->type)) {
-      return coeff.sum();
+      /* Untinted dielectric. */
+      if (CLOSURE_IS_GLASS(bsdf->type)) {
+        return coeff.sum();
+      }
+      return coeff.reflectance;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
     }
-    return coeff.reflectance;
+#endif
   }
   else if (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) {
-    return eval_transmission ? one_spectrum() : zero_spectrum();
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_MF_CLOSURE_USED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)) {
+#endif
+      return eval_transmission ? one_spectrum() : zero_spectrum();
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    }
+#endif
   }
 
   /* Simpler case without the lookup tables. */
@@ -832,6 +1087,219 @@ ccl_device_forceinline int bsdf_microfacet_eval_flag(const ccl_private Microface
   return alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y) ? 0 : SR_BSDF_HAS_EVAL;
 }
 
+#if defined(__BEVEL_BOUNDED_VNDF__) && !defined(__KERNEL_GPU__) && \
+    !defined(__KERNEL_BEVEL_CPU_VARIANT__)
+/* BEVEL: BV-P1-4 begin */
+/* Out-of-line CPU Bounded VNDF GGX evaluation & sampling for pure-reflection
+ * `CLOSURE_BSDF_MICROFACET_GGX_ID`. Dispatching here at the very top of
+ * `bsdf_microfacet_{eval,sample}` leaves the entire stock path verbatim (preserving 0-ULP
+ * bit-identity on CPU and zero impact on `<BECKMANN>`). Returning via an out-parameter prevents
+ * MSVC sibling tail-call (`jmp`) optimization so `bsdf_microfacet_{eval,sample}<GGX>` always emit
+ * an explicit `call` to Bevel code for the CPU kernel identity hook check. */
+ccl_attr_maybe_unused static ccl_never_inline void bevel_bsdf_microfacet_ggx_eval_bounded(
+    KernelGlobals kg,
+    const ccl_private MicrofacetBsdf *bsdf,
+    const float3 wi,
+    const float3 wo,
+    ccl_private float *pdf,
+    ccl_private Spectrum *r_eval)
+{
+  const float3 N = bsdf->N;
+  const float cos_NI = dot(N, wi);
+  const float cos_NO = dot(N, wo);
+
+  const float alpha_x = bsdf->alpha_x;
+  const float alpha_y = bsdf->alpha_y;
+
+  if ((cos_NI <= 0) || (cos_NO < 0.0f) || !bsdf_microfacet_eval_flag(bsdf)) {
+    *r_eval = zero_spectrum();
+    return;
+  }
+
+  /* Compute half vector (pure reflection). */
+  float3 H = wi + wo;
+  const float inv_len_H = safe_divide(1.0f, len(H));
+  H *= inv_len_H;
+
+  /* Compute Fresnel coefficients. */
+  const float cos_HI = dot(H, wi);
+  const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, nullptr);
+
+  if (iszero(coeff)) {
+    *r_eval = zero_spectrum();
+    return;
+  }
+
+  const float cos_NH = dot(N, H);
+  float D;
+  float lambdaI;
+  float lambdaO;
+
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+  {
+    /* Isotropic only (BEVEL_SPEC_SLIM_CLOSURE strips MicrofacetBsdf::T). */
+    const float alpha2 = alpha_x * alpha_y;
+    D = bsdf_D<MicrofacetType::GGX>(alpha2, cos_NH);
+    lambdaI = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NI);
+    lambdaO = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NO);
+  }
+#else
+  if (alpha_x == alpha_y) {
+    /* Isotropic. */
+    const float alpha2 = alpha_x * alpha_y;
+    D = bsdf_D<MicrofacetType::GGX>(alpha2, cos_NH);
+    lambdaI = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NI);
+    lambdaO = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NO);
+  }
+  else {
+    /* Anisotropic. */
+    float3 X;
+    float3 Y;
+    make_orthonormals_tangent(N, bsdf->T, &X, &Y);
+
+    const float3 local_H = make_float3(dot(X, H), dot(Y, H), cos_NH);
+    const float3 local_I = make_float3(dot(X, wi), dot(Y, wi), cos_NI);
+    const float3 local_O = make_float3(dot(X, wo), dot(Y, wo), cos_NO);
+
+    D = bsdf_aniso_D<MicrofacetType::GGX>(alpha_x, alpha_y, local_H);
+
+    lambdaI = bsdf_aniso_lambda<MicrofacetType::GGX>(alpha_x, alpha_y, local_I);
+    lambdaO = bsdf_aniso_lambda<MicrofacetType::GGX>(alpha_x, alpha_y, local_O);
+  }
+#endif
+
+  const float common = D / cos_NI * 0.25f;
+
+  const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
+  const float k = bevel_microfacet_ggx_bounded_k(cos_NI, alpha_x, alpha_y);
+  *pdf = common * pdf_reflect / (0.5f * (1.0f + k) + lambdaI);
+  *r_eval = coeff.reflectance * common / (1.0f + lambdaO + lambdaI);
+}
+
+ccl_attr_maybe_unused static ccl_never_inline void bevel_bsdf_microfacet_ggx_sample_bounded(
+    KernelGlobals kg,
+    const ccl_private MicrofacetBsdf *bsdf,
+    const float3 Ng,
+    const float3 wi,
+    const float3 rand,
+    ccl_private Spectrum *eval,
+    ccl_private float3 *wo,
+    ccl_private float *pdf,
+    ccl_private float2 *sampled_roughness,
+    ccl_private float *eta,
+    ccl_private int *r_label)
+{
+  const float3 N = bsdf->N;
+  const float cos_NI = dot(N, wi);
+  if (cos_NI <= 0) {
+    /* Incident angle from the lower hemisphere is invalid. */
+    *r_label = LABEL_NONE;
+    return;
+  }
+
+  const float alpha_x = bsdf->alpha_x;
+  const float alpha_y = bsdf->alpha_y;
+  const bool m_singular = alpha_is_almost_specular(alpha_x, alpha_y);
+
+  float bevel_bounded_k = 1.0f;
+
+  /* Half vector. */
+  float3 H;
+  /* Needed for anisotropic microfacets later. */
+  float3 local_H, local_I, X, Y;
+  if (m_singular) {
+    H = N;
+  }
+  else {
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+    make_orthonormals(N, &X, &Y);
+#else
+    if (alpha_x == alpha_y) {
+      make_orthonormals(N, &X, &Y);
+    }
+    else {
+      make_orthonormals_tangent(N, bsdf->T, &X, &Y);
+    }
+#endif
+
+    local_I = make_float3(dot(X, wi), dot(Y, wi), cos_NI);
+    bevel_bounded_k = bevel_microfacet_ggx_bounded_k(cos_NI, alpha_x, alpha_y);
+    local_H = bevel_microfacet_ggx_sample_vndf_bounded(
+        local_I, alpha_x, alpha_y, make_float2(rand), bevel_bounded_k);
+
+    H = to_global(local_H, X, Y, N);
+  }
+  const float cos_HI = dot(H, wi);
+
+  /* Compute Fresnel coefficients. */
+  const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, nullptr);
+
+  if (iszero(coeff)) {
+    *r_label = LABEL_NONE;
+    return;
+  }
+
+  const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
+  if (rand.z >= pdf_reflect) {
+    *r_label = LABEL_NONE;
+    return;
+  }
+
+  *wo = 2.0f * cos_HI * H - wi;
+
+  const float cos_NO = dot(N, *wo);
+  const float cos_NgO = dot(Ng, *wo);
+  if ((cos_NgO < 0) || (cos_NO < 0)) {
+    *r_label = LABEL_NONE;
+    return;
+  }
+
+  *eval = coeff.reflectance;
+  *pdf = pdf_reflect;
+
+  if (m_singular) {
+    /* Some high number for MIS. */
+    *pdf *= 1e6f;
+    *eval *= 1e6f;
+  }
+  else {
+    float D;
+    float lambdaI;
+    float lambdaO;
+
+    if (alpha_x == alpha_y) {
+      /* Isotropic. */
+      const float alpha2 = alpha_x * alpha_y;
+      const float cos_NH = local_H.z;
+
+      D = bsdf_D<MicrofacetType::GGX>(alpha2, cos_NH);
+      lambdaO = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NO);
+      lambdaI = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NI);
+    }
+    else {
+      /* Anisotropic. */
+      const float3 local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
+
+      D = bsdf_aniso_D<MicrofacetType::GGX>(alpha_x, alpha_y, local_H);
+
+      lambdaO = bsdf_aniso_lambda<MicrofacetType::GGX>(alpha_x, alpha_y, local_O);
+      lambdaI = bsdf_aniso_lambda<MicrofacetType::GGX>(alpha_x, alpha_y, local_I);
+    }
+
+    const float common = D / cos_NI * 0.25f;
+
+    *pdf *= common / (0.5f * (1.0f + bevel_bounded_k) + lambdaI);
+    *eval *= common / (1.0f + lambdaI + lambdaO);
+  }
+
+  *sampled_roughness = make_float2(alpha_x, alpha_y);
+  *eta = 1.0f;
+
+  *r_label = LABEL_REFLECT | (m_singular ? LABEL_SINGULAR : LABEL_GLOSSY);
+}
+/* BEVEL: BV-P1-4 end */
+#endif
+
 template<MicrofacetType m_type>
 ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
                                          const ccl_private ShaderClosure *sc,
@@ -841,9 +1309,30 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
 {
   const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
 
+#if defined(__BEVEL_BOUNDED_VNDF__) && !defined(__KERNEL_GPU__) && \
+    !defined(__KERNEL_BEVEL_CPU_VARIANT__)
+  /* BEVEL: BV-P1-4 begin */
+  if constexpr (m_type == MicrofacetType::GGX) {
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF) != 0) &&
+        bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID)
+    {
+      Spectrum bevel_eval;
+      bevel_bsdf_microfacet_ggx_eval_bounded(kg, bsdf, wi, wo, pdf, &bevel_eval);
+      return bevel_eval;
+    }
+  }
+  /* BEVEL: BV-P1-4 end */
+#endif
+
   /* Whether the closure has reflective or transmissive lobes. */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  const bool has_reflection = !BEVEL_MF_HAS_TRANSMISSION || !CLOSURE_IS_REFRACTION(bsdf->type);
+  const bool has_transmission = BEVEL_MF_HAS_TRANSMISSION &&
+                                (CLOSURE_IS_GLASS(bsdf->type) || !has_reflection);
+#else
   const bool has_reflection = !CLOSURE_IS_REFRACTION(bsdf->type);
   const bool has_transmission = CLOSURE_IS_GLASS(bsdf->type) || !has_reflection;
+#endif
 
   const float3 N = bsdf->N;
   const float cos_NI = dot(N, wi);
@@ -887,6 +1376,15 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   float lambdaI;
   float lambdaO;
 
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+  {
+    /* Isotropic only (BEVEL_SPEC_SLIM_CLOSURE strips MicrofacetBsdf::T). */
+    const float alpha2 = alpha_x * alpha_y;
+    D = bsdf_D<m_type>(alpha2, cos_NH);
+    lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
+    lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
+  }
+#else
   if (alpha_x == alpha_y) {
     /* Isotropic. */
     const float alpha2 = alpha_x * alpha_y;
@@ -909,6 +1407,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
     lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
     lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
   }
+#endif
 
   const float common = D / cos_NI *
                        (is_transmission ? sqr(bsdf->ior * inv_len_H) * fabsf(cos_HI * dot(H, wo)) :
@@ -917,6 +1416,20 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
   const float lobe_pdf = is_transmission ? 1.0f - pdf_reflect : pdf_reflect;
 
+#if defined(__BEVEL_BOUNDED_VNDF__) && \
+    (defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__))
+  /* BEVEL: BV-P1-4 begin */
+  if constexpr (m_type == MicrofacetType::GGX) {
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF) &&
+        bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID)
+    {
+      const float k = bevel_microfacet_ggx_bounded_k(cos_NI, alpha_x, alpha_y);
+      *pdf = common * lobe_pdf / (0.5f * (1.0f + k) + lambdaI);
+      return coeff.reflectance * common / (1.0f + lambdaO + lambdaI);
+    }
+  }
+  /* BEVEL: BV-P1-4 end */
+#endif
   *pdf = common * lobe_pdf / (1.0f + lambdaI);
   return (is_transmission ? coeff.transmittance : coeff.reflectance) * common /
          (1.0f + lambdaO + lambdaI);
@@ -935,6 +1448,22 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
                                       ccl_private float *eta)
 {
   const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+
+#if defined(__BEVEL_BOUNDED_VNDF__) && !defined(__KERNEL_GPU__) && \
+    !defined(__KERNEL_BEVEL_CPU_VARIANT__)
+  /* BEVEL: BV-P1-4 begin */
+  if constexpr (m_type == MicrofacetType::GGX) {
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF) != 0) &&
+        bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID)
+    {
+      int bevel_label = LABEL_NONE;
+      bevel_bsdf_microfacet_ggx_sample_bounded(
+          kg, bsdf, Ng, wi, rand, eval, wo, pdf, sampled_roughness, eta, &bevel_label);
+      return bevel_label;
+    }
+  }
+  /* BEVEL: BV-P1-4 end */
+#endif
 
   const float3 N = bsdf->N;
   const float cos_NI = dot(N, wi);
@@ -957,18 +1486,40 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     H = N;
   }
   else {
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+    make_orthonormals(N, &X, &Y);
+#else
     if (alpha_x == alpha_y) {
       make_orthonormals(N, &X, &Y);
     }
     else {
       make_orthonormals_tangent(N, bsdf->T, &X, &Y);
     }
+#endif
 
     /* Importance sampling with distribution of visible normals. Vectors are transformed to local
      * space before and after sampling. */
     local_I = make_float3(dot(X, wi), dot(Y, wi), cos_NI);
     if (m_type == MicrofacetType::GGX) {
+#if defined(__BEVEL_BOUNDED_VNDF__) && \
+    (defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__))
+      /* BEVEL: BV-P1-4 begin */
+      if constexpr (m_type == MicrofacetType::GGX) {
+        if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF) &&
+            bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID)
+        {
+          const float k = bevel_microfacet_ggx_bounded_k(cos_NI, alpha_x, alpha_y);
+          local_H = bevel_microfacet_ggx_sample_vndf_bounded(
+              local_I, alpha_x, alpha_y, make_float2(rand), k);
+        }
+        else {
+          local_H = microfacet_ggx_sample_vndf(local_I, alpha_x, alpha_y, make_float2(rand));
+        }
+      }
+      /* BEVEL: BV-P1-4 end */
+#else
       local_H = microfacet_ggx_sample_vndf(local_I, alpha_x, alpha_y, make_float2(rand));
+#endif
     }
     else {
       /* m_type == MicrofacetType::BECKMANN */
@@ -980,9 +1531,16 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
   const float cos_HI = dot(H, wi);
 
   /* The angle between the half vector and the refracted ray. Not used when sampling reflection. */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  float cos_HO = 0.0f;
+  /* Compute Fresnel coefficients. */
+  const FresnelCoeff coeff = microfacet_fresnel(
+      kg, bsdf, cos_HI, BEVEL_MF_HAS_TRANSMISSION ? &cos_HO : nullptr);
+#else
   float cos_HO;
   /* Compute Fresnel coefficients. */
   const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, &cos_HO);
+#endif
 
   if (iszero(coeff)) {
     return LABEL_NONE;
@@ -990,7 +1548,17 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
 
   /* Decide between refraction and reflection based on the energy. */
   const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  bool do_refract = false;
+  if constexpr (BEVEL_MF_HAS_TRANSMISSION) {
+    do_refract = (rand.z >= pdf_reflect);
+  }
+  else if (rand.z >= pdf_reflect) {
+    return LABEL_NONE;
+  }
+#else
   const bool do_refract = (rand.z >= pdf_reflect);
+#endif
 
   /* Compute actual reflected or refracted direction. */
   *wo = do_refract ? refract_angle(wi, H, cos_HO, m_inv_eta) : 2.0f * cos_HI * H - wi;
@@ -1028,6 +1596,18 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     float lambdaI;
     float lambdaO;
 
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+    {
+      /* Isotropic only (BEVEL_SPEC_SLIM_CLOSURE strips MicrofacetBsdf::T). */
+      const float alpha2 = alpha_x * alpha_y;
+      const float cos_NH = local_H.z;
+      const float cos_NO = dot(N, *wo);
+
+      D = bsdf_D<m_type>(alpha2, cos_NH);
+      lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
+      lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
+    }
+#else
     if (alpha_x == alpha_y) {
       /* Isotropic. */
       const float alpha2 = alpha_x * alpha_y;
@@ -1047,12 +1627,31 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
       lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
       lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
     }
+#endif
 
     const float common = D / cos_NI *
                          (do_refract ? fabsf(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) :
                                        0.25f);
 
+#if defined(__BEVEL_BOUNDED_VNDF__) && \
+    (defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__))
+    /* BEVEL: BV-P1-4 begin */
+    if constexpr (m_type == MicrofacetType::GGX) {
+      const float pdf_denom =
+          ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF) &&
+           bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID) ?
+              (0.5f * (1.0f + bevel_microfacet_ggx_bounded_k(cos_NI, alpha_x, alpha_y)) +
+               lambdaI) :
+              (1.0f + lambdaI);
+      *pdf *= common / pdf_denom;
+    }
+    else {
+      *pdf *= common / (1.0f + lambdaI);
+    }
+    /* BEVEL: BV-P1-4 end */
+#else
     *pdf *= common / (1.0f + lambdaI);
+#endif
     *eval *= common / (1.0f + lambdaI + lambdaO);
   }
 
@@ -1426,7 +2025,9 @@ ccl_device_inline void bsdf_thin_glass_reflection_setup(KernelGlobals kg,
       sd, sizeof(MicrofacetBsdf), weight);
   if (bsdf) {
     bsdf->N = N;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
     bsdf->T = zero_float3();
+#endif
     bsdf->alpha_x = bsdf->alpha_y = alpha;
     bsdf->ior = 1.0f;
     sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
@@ -1455,6 +2056,21 @@ ccl_device_inline void bsdf_thin_glass_transmission_setup(KernelGlobals kg,
                                                           const PathRayVisibility ray_visibility,
                                                           const uint32_t path_flag)
 {
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (ray_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+  {
+    bool bevel_handled = false;
+    bevel_lt03_thin_glass_shadow_cold(
+        kg, sd, weight, N, alpha, ior, ray_visibility, path_flag, &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
+
   const float transmission_alpha = bsdf_thin_glass_transmission_alpha(alpha, ior);
   if (!(ray_visibility & PATH_RAY_VISIBILITY_CAMERA) &&
       alpha_is_almost_specular(transmission_alpha, transmission_alpha))
@@ -1471,7 +2087,9 @@ ccl_device_inline void bsdf_thin_glass_transmission_setup(KernelGlobals kg,
       sd, sizeof(MicrofacetBsdf), weight);
   if (bsdf) {
     bsdf->N = -N;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
     bsdf->T = zero_float3();
+#endif
     bsdf->alpha_x = bsdf->alpha_y = transmission_alpha;
     bsdf->ior = 1.0f;
     bsdf->fresnel_type = MicrofacetFresnel::NONE;
@@ -1596,7 +2214,9 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
     ccl_private MicrofacetBsdf *bsdf = bsdf_alloc_maybe_emission(sd, &coat_bsdf, coat.weight);
     if (bsdf) {
       bsdf->N = coat.N;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
       bsdf->T = zero_float3();
+#endif
       bsdf->ior = coat.ior;
       bsdf->alpha_x = bsdf->alpha_y = sqr(coat.roughness);
 

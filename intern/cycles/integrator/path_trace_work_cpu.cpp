@@ -22,7 +22,76 @@
 #include "util/tbb.h"
 #include "util/time.h"
 
+#include <cstdlib>
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: P14-F begin */
+/* 8x8 2D Morton CPU tiling policy and bijective coordinate mapping.
+ * Strictly gated on Bevel mode (`KERNEL_FEATURE_BEVEL_VARIANT_MASK`) so Stock executes the
+ * untouched linear scanline loop. */
+bool bevel_cpu_should_use_morton_tiles(const uint64_t kernel_features,
+                                       const bool disabled_by_env,
+                                       const int64_t width,
+                                       const int64_t height)
+{
+  if ((kernel_features & KERNEL_FEATURE_BEVEL_VARIANT_MASK) == 0ULL || disabled_by_env) {
+    return false;
+  }
+  return (width >= 16 && height >= 16);
+}
+
+/* Maps `tile_index` in `[0, tiles_x * tiles_y)` bijectively to `(tile_x, tile_y)` using 4x4
+ * Morton super-tiles (32x32 pixel blocks) with clipped right/bottom edge blocks in O(1) time. */
+void bevel_cpu_morton_tile_coords(const int64_t tile_index,
+                                  const int tiles_x,
+                                  const int tiles_y,
+                                  int &r_tile_x,
+                                  int &r_tile_y)
+{
+  const int64_t full_bands = tiles_y / 4;
+  const int64_t tiles_per_full_band = int64_t(4) * int64_t(tiles_x);
+  int64_t band = tile_index / tiles_per_full_band;
+  if (band > full_bands) {
+    band = full_bands;
+  }
+  const int band_y = int(band * 4);
+  const int bh = (band < full_bands) ? 4 : (tiles_y - band_y);
+  const int64_t in_band = tile_index - band * tiles_per_full_band;
+
+  const int64_t full_blocks = tiles_x / 4;
+  const int64_t tiles_per_full_block = int64_t(4) * int64_t(bh);
+  int64_t block = in_band / tiles_per_full_block;
+  if (block > full_blocks) {
+    block = full_blocks;
+  }
+  const int block_x = int(block * 4);
+  const int bw = (block < full_blocks) ? 4 : (tiles_x - block_x);
+  const int in_block = int(in_band - block * tiles_per_full_block);
+
+  int dx = 0;
+  int dy = 0;
+  if (bw == 4 && bh == 4) {
+    dx = (in_block & 1) | ((in_block & 4) >> 1);
+    dy = ((in_block & 2) >> 1) | ((in_block & 8) >> 2);
+  }
+  else {
+    dy = in_block / bw;
+    dx = in_block - dy * bw;
+  }
+
+  r_tile_x = block_x + dx;
+  r_tile_y = band_y + dy;
+}
+
+/* 6-bit 2D Morton Z-order within an 8x8 pixel tile (`local_index` in `[0, 64)`). */
+void bevel_cpu_morton_8x8_local_coords(const int local_index, int &r_lx, int &r_ly)
+{
+  r_lx = (local_index & 1) | ((local_index & 4) >> 1) | ((local_index & 16) >> 2);
+  r_ly = ((local_index & 2) >> 1) | ((local_index & 8) >> 2) | ((local_index & 32) >> 3);
+}
+/* BEVEL: P14-F end */
 
 /* Create TBB arena for execution of path tracing and rendering tasks. */
 static inline tbb::task_arena local_tbb_arena_create(const Device *device)
@@ -82,31 +151,97 @@ void PathTraceWorkCPU::render_samples(RenderStatistics &statistics,
   }
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
-  local_arena.execute([&]() {
-    parallel_for(int64_t(0), total_pixels_num, [&](int64_t work_index) {
-      if (is_cancel_requested()) {
-        return;
-      }
+  /* BEVEL: P14-F begin */
+  static const bool bevel_cpu_morton_tiles_disabled = []() {
+    const char *val = std::getenv("BEVEL_DISABLE_CPU_MORTON_TILES");
+    return val != nullptr && val[0] != '\0' && std::strcmp(val, "0") != 0;
+  }();
+  const bool use_morton_tiles = bevel_cpu_should_use_morton_tiles(
+      device_scene_->data.kernel_features,
+      bevel_cpu_morton_tiles_disabled,
+      image_width,
+      image_height);
+  if (use_morton_tiles) {
+    const int tiles_x = int((image_width + 7) / 8);
+    const int tiles_y = int((image_height + 7) / 8);
+    const int64_t num_tiles = int64_t(tiles_x) * int64_t(tiles_y);
 
-      const int y = work_index / image_width;
-      const int x = work_index - y * image_width;
+    local_arena.execute([&]() {
+      parallel_for(int64_t(0), num_tiles, [&](int64_t tile_index) {
+        if (is_cancel_requested()) {
+          return;
+        }
 
-      KernelWorkTile work_tile;
-      work_tile.x = effective_buffer_params_.full_x + x;
-      work_tile.y = effective_buffer_params_.full_y + y;
-      work_tile.w = 1;
-      work_tile.h = 1;
-      work_tile.start_sample = start_sample;
-      work_tile.sample_offset = sample_offset;
-      work_tile.num_samples = 1;
-      work_tile.offset = effective_buffer_params_.offset;
-      work_tile.stride = effective_buffer_params_.stride;
+        int tx = 0;
+        int ty = 0;
+        bevel_cpu_morton_tile_coords(tile_index, tiles_x, tiles_y, tx, ty);
+        const int base_x = tx * 8;
+        const int base_y = ty * 8;
 
-      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*kernel_thread_globals_);
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(
+            *kernel_thread_globals_);
 
-      render_samples_full_pipeline(kernel_globals, work_tile, samples_num);
+        KernelWorkTile work_tile;
+        work_tile.w = 1;
+        work_tile.h = 1;
+        work_tile.start_sample = start_sample;
+        work_tile.sample_offset = sample_offset;
+        work_tile.num_samples = 1;
+        work_tile.offset = effective_buffer_params_.offset;
+        work_tile.stride = effective_buffer_params_.stride;
+
+        for (int local_index = 0; local_index < 64; ++local_index) {
+          if (is_cancel_requested()) {
+            return;
+          }
+          int lx = 0;
+          int ly = 0;
+          bevel_cpu_morton_8x8_local_coords(local_index, lx, ly);
+          const int x = base_x + lx;
+          const int y = base_y + ly;
+          if (x >= image_width || y >= image_height) {
+            continue;
+          }
+
+          work_tile.x = effective_buffer_params_.full_x + x;
+          work_tile.y = effective_buffer_params_.full_y + y;
+
+          render_samples_full_pipeline(kernel_globals, work_tile, samples_num);
+        }
+      });
     });
-  });
+  }
+  else {
+    /* BEVEL: P14-F end */
+    local_arena.execute([&]() {
+      parallel_for(int64_t(0), total_pixels_num, [&](int64_t work_index) {
+        if (is_cancel_requested()) {
+          return;
+        }
+
+        const int y = work_index / image_width;
+        const int x = work_index - y * image_width;
+
+        KernelWorkTile work_tile;
+        work_tile.x = effective_buffer_params_.full_x + x;
+        work_tile.y = effective_buffer_params_.full_y + y;
+        work_tile.w = 1;
+        work_tile.h = 1;
+        work_tile.start_sample = start_sample;
+        work_tile.sample_offset = sample_offset;
+        work_tile.num_samples = 1;
+        work_tile.offset = effective_buffer_params_.offset;
+        work_tile.stride = effective_buffer_params_.stride;
+
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(
+            *kernel_thread_globals_);
+
+        render_samples_full_pipeline(kernel_globals, work_tile, samples_num);
+      });
+    });
+  /* BEVEL: P14-F begin */
+  }
+  /* BEVEL: P14-F end */
   if (device_->profiler.active()) {
     for (ThreadKernelGlobalsCPU &kernel_globals : *kernel_thread_globals_) {
       kernel_globals.stop_profiling();
@@ -135,6 +270,26 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
   KernelWorkTile sample_work_tile = work_tile;
   float *render_buffer = buffers_->buffer.data();
 
+  /* BEVEL: BV-CPU-BEVEL-KERNEL begin */
+  /* Opt-in only (`BEVEL_ENABLE_CPU_BEVEL_KERNEL=1`): force-inlining cold Bevel helpers in the
+   * specialized Bevel CPU TU bloats hot AVX2 loops (+30%..+170%), thrashing the 32 KB L1I cache
+   * (-1.7%..-2.5% on 24T AVX2). The standard CPU TU keeps every runtime-gated Bevel CPU
+   * optimization active with cold helpers out-of-line. */
+  static const bool bevel_cpu_kernel_enabled = []() {
+    const char *val = std::getenv("BEVEL_ENABLE_CPU_BEVEL_KERNEL");
+    return val != nullptr && std::strcmp(val, "1") == 0;
+  }();
+  const bool use_bevel_cpu_kernel =
+      bevel_cpu_kernel_enabled &&
+      ((kernel_globals->data.kernel_features & KERNEL_FEATURE_BEVEL_VARIANT_MASK) != 0ULL);
+  const CPUKernels::IntegratorInitFunction &integrator_init_from_camera =
+      use_bevel_cpu_kernel ? kernels_.bevel_integrator_init_from_camera :
+                             kernels_.integrator_init_from_camera;
+  const CPUKernels::IntegratorShadeFunction &integrator_megakernel =
+      use_bevel_cpu_kernel ? kernels_.bevel_integrator_megakernel :
+                             kernels_.integrator_megakernel;
+  /* BEVEL: BV-CPU-BEVEL-KERNEL end */
+
   fast_timer render_timer;
 
   for (int sample = 0; sample < samples_num; ++sample) {
@@ -150,9 +305,7 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
       }
     }
     else {
-      if (!kernels_.integrator_init_from_camera(
-              kernel_globals, state, &sample_work_tile, render_buffer))
-      {
+      if (!integrator_init_from_camera(kernel_globals, state, &sample_work_tile, render_buffer)) {
         break;
       }
     }
@@ -162,7 +315,7 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
       assert(kernel_globals->opgl_path_segment_storage);
       assert(kernel_globals->opgl_path_segment_storage->GetNumSegments() == 0);
 
-      kernels_.integrator_megakernel(kernel_globals, state, render_buffer);
+      integrator_megakernel(kernel_globals, state, render_buffer);
 
       /* Push the generated sample data to the global sample data storage. */
       guiding_push_sample_data_to_global_storage(kernel_globals, state, render_buffer);
@@ -170,16 +323,16 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
       /* No training for shadow catcher paths. */
       if (shadow_catcher_state) {
         kernel_globals->data.integrator.train_guiding = false;
-        kernels_.integrator_megakernel(kernel_globals, shadow_catcher_state, render_buffer);
+        integrator_megakernel(kernel_globals, shadow_catcher_state, render_buffer);
         kernel_globals->data.integrator.train_guiding = true;
       }
     }
     else
 #endif
     {
-      kernels_.integrator_megakernel(kernel_globals, state, render_buffer);
+      integrator_megakernel(kernel_globals, state, render_buffer);
       if (shadow_catcher_state) {
-        kernels_.integrator_megakernel(kernel_globals, shadow_catcher_state, render_buffer);
+        integrator_megakernel(kernel_globals, shadow_catcher_state, render_buffer);
       }
     }
 
@@ -261,6 +414,11 @@ int PathTraceWorkCPU::adaptive_sampling_converge_filter_count_active(const float
 
   float *render_buffer = buffers_->buffer.data();
 
+  /* BEVEL: BV-PERCEPTUAL-AS begin */
+  const bool use_bevel_perceptual_as =
+      (device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS) != 0ULL;
+  /* BEVEL: BV-PERCEPTUAL-AS end */
+
   uint num_active_pixels = 0;
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
@@ -273,9 +431,31 @@ int PathTraceWorkCPU::adaptive_sampling_converge_filter_count_active(const float
       bool row_converged = true;
       uint num_row_pixels_active = 0;
       for (int x = 0; x < width; ++x) {
-        if (!kernels_.adaptive_sampling_convergence_check(
-                kernel_globals, render_buffer, full_x + x, y, threshold, reset, offset, stride))
-        {
+        /* BEVEL: BV-PERCEPTUAL-AS begin */
+        const bool pixel_converged =
+            use_bevel_perceptual_as ?
+                kernels_.bevel_adaptive_sampling_convergence_check(kernel_globals,
+                                                                   render_buffer,
+                                                                   full_x + x,
+                                                                   y,
+                                                                   full_x,
+                                                                   full_y,
+                                                                   width,
+                                                                   height,
+                                                                   threshold,
+                                                                   reset,
+                                                                   offset,
+                                                                   stride) :
+                kernels_.adaptive_sampling_convergence_check(kernel_globals,
+                                                             render_buffer,
+                                                             full_x + x,
+                                                             y,
+                                                             threshold,
+                                                             reset,
+                                                             offset,
+                                                             stride);
+        if (!pixel_converged) {
+          /* BEVEL: BV-PERCEPTUAL-AS end */
           ++num_row_pixels_active;
           row_converged = false;
         }

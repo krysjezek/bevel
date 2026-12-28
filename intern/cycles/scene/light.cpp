@@ -2,7 +2,24 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+/* BEVEL: BV-EMISSIVE-PRUNE begin */
+#include <cstring>
+/* BEVEL: BV-EMISSIVE-PRUNE end */
+
 #include "device/device.h"
+
+/* BEVEL: BV-LT04 begin */
+#include "kernel/features.h"
+/* BEVEL: BV-LT04 end */
+/* BEVEL: BV-LIGHT-FAST begin */
+#include "kernel/light/bevel_light_fast.h"
+/* BEVEL: BV-LIGHT-FAST end */
+/* BEVEL: BV-AUTO-PORTALS begin */
+#include "scene/bevel_auto_portals.h"
+/* BEVEL: BV-AUTO-PORTALS end */
+/* BEVEL: BV-EMISSIVE-PRUNE begin */
+#include "scene/bevel_emissive_prune.h"
+/* BEVEL: BV-EMISSIVE-PRUNE end */
 
 #include "scene/background.h"
 #include "scene/film.h"
@@ -106,6 +123,15 @@ NODE_ABSTRACT_DEFINE(Light)
   SOCKET_BOOLEAN(is_enabled, "Is Enabled", true);
 
   SOCKET_BOOLEAN(normalize, "Normalize", true);
+
+  /* BEVEL: BV-LT04 begin */
+  SOCKET_FLOAT(bevel_camera_mult, "Bevel Camera Multiplier", 1.0f);
+  SOCKET_FLOAT(bevel_diffuse_mult, "Bevel Diffuse Multiplier", 1.0f);
+  SOCKET_FLOAT(bevel_glossy_mult, "Bevel Glossy Multiplier", 1.0f);
+  SOCKET_FLOAT(bevel_transmission_mult, "Bevel Transmission Multiplier", 1.0f);
+  SOCKET_FLOAT(bevel_volume_mult, "Bevel Volume Multiplier", 1.0f);
+  SOCKET_FLOAT(bevel_shadow_opacity, "Bevel Shadow Opacity", 1.0f);
+  /* BEVEL: BV-LT04 end */
 
   return type;
 }
@@ -481,7 +507,29 @@ void Light::copy_to_kernel(KernelLight *klight,
   klight->max_bounces = max_bounces;
   copy_v3_v3(klight->strength, strength);
   klight->use_caustics = use_caustics;
+  /* BEVEL: BV-LT04 begin */
+  klight->pad = 0;
+  /* BEVEL: BV-LT04 end */
 }
+
+/* BEVEL: BV-LT04 begin */
+bool Light::bevel_lt04_has_contrib_mult() const
+{
+  return (bevel_camera_mult != 1.0f) || (bevel_diffuse_mult != 1.0f) ||
+         (bevel_glossy_mult != 1.0f) || (bevel_transmission_mult != 1.0f) ||
+         (bevel_volume_mult != 1.0f);
+}
+
+bool Light::bevel_lt04_has_non_neutral() const
+{
+  return bevel_lt04_has_contrib_mult() || bevel_lt04_has_shadow_opacity();
+}
+
+bool Light::bevel_lt04_has_shadow_opacity() const
+{
+  return bevel_shadow_opacity < 1.0f;
+}
+/* BEVEL: BV-LT04 end */
 
 /* Light Manager */
 
@@ -508,7 +556,7 @@ bool LightManager::has_background_light(Scene *scene)
   return false;
 }
 
-void LightManager::test_enabled_lights(Scene *scene)
+void LightManager::test_enabled_lights(Scene *scene, const DeviceScene *dscene)
 {
   /* Make all lights enabled by default, and perform some preliminary checks
    * needed for finer-tuning of settings (for example, check whether we've
@@ -532,6 +580,25 @@ void LightManager::test_enabled_lights(Scene *scene)
 
     num_lights += light->is_enabled;
   }
+
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  if (!has_portal) {
+    bevel_auto_portals_cache_.portals.clear();
+    bevel_auto_portals_cache_.num_glass_objects = 0;
+    bevel_auto_portals_extract(scene,
+                               dscene,
+                               bevel_auto_portals_cache_.portals,
+                               /*emit_log=*/false,
+                               &bevel_auto_portals_cache_.num_glass_objects);
+    bevel_auto_portals_cache_.valid = true;
+    has_portal = !bevel_auto_portals_cache_.portals.empty();
+  }
+  else {
+    bevel_auto_portals_cache_.valid = false;
+    bevel_auto_portals_cache_.portals.clear();
+    bevel_auto_portals_cache_.num_glass_objects = 0;
+  }
+  /* BEVEL: BV-AUTO-PORTALS end */
 
   LOG_INFO << "Total " << num_lights << " lights.";
 
@@ -569,7 +636,8 @@ void LightManager::test_enabled_lights(Scene *scene)
 void LightManager::device_update_distribution(Device * /*unused*/,
                                               DeviceScene *dscene,
                                               Scene *scene,
-                                              Progress &progress)
+                                              Progress &progress,
+                                              const BevelEmissivePruneData *emissive_prune)
 {
   KernelIntegrator *kintegrator = &dscene->data.integrator;
   if (kintegrator->use_light_tree) {
@@ -597,6 +665,11 @@ void LightManager::device_update_distribution(Device * /*unused*/,
     /* Count emissive triangles. */
     Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
     const int mesh_num_triangles = static_cast<int>(mesh->num_triangles());
+    /* BEVEL: BV-EMISSIVE-PRUNE begin */
+    const BevelEmissiveMeshPrune *mesh_prune = (emissive_prune != nullptr) ?
+                                                   emissive_prune->for_object(object->index) :
+                                                   nullptr;
+    /* BEVEL: BV-EMISSIVE-PRUNE end */
 
     for (int i = 0; i < mesh_num_triangles; i++) {
       const int shader_index = mesh->get_shader()[i];
@@ -605,6 +678,13 @@ void LightManager::device_update_distribution(Device * /*unused*/,
                            scene->default_surface;
 
       if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+        /* BEVEL: BV-EMISSIVE-PRUNE begin */
+        if (mesh_prune != nullptr && i < int(mesh_prune->tri_active.size()) &&
+            mesh_prune->tri_active[i] == 0)
+        {
+          continue;
+        }
+        /* BEVEL: BV-EMISSIVE-PRUNE end */
         num_triangles++;
       }
     }
@@ -624,7 +704,16 @@ void LightManager::device_update_distribution(Device * /*unused*/,
   LOG_INFO << "Use light distribution with " << num_distribution << " emitters.";
 
   /* Emission area. */
-  KernelLightDistribution *distribution = dscene->light_distribution.alloc(num_distribution + 1);
+  /* BEVEL: BV-LIGHT-FAST begin */
+  const bool build_guide = scene->integrator->get_bevel_enabled() && (num_distribution > 16) &&
+                           (num_distribution <= size_t(std::numeric_limits<int>::max()));
+  const uint32_t max_guide_bins = build_guide ? bevel_light_dist_guide_bins(num_distribution) : 0u;
+  const size_t guide_tail_slots = build_guide ?
+                                      bevel_light_dist_guide_tail_slots(max_guide_bins) :
+                                      0u;
+  KernelLightDistribution *distribution = dscene->light_distribution.alloc(
+      num_distribution + 1 + guide_tail_slots);
+  /* BEVEL: BV-LIGHT-FAST end */
   float totarea = 0.0f;
 
   /* Triangles. */
@@ -646,6 +735,11 @@ void LightManager::device_update_distribution(Device * /*unused*/,
 
     const size_t mesh_num_triangles = mesh->num_triangles();
     const packed_float3 *mesh_positions = mesh->get_position();
+    /* BEVEL: BV-EMISSIVE-PRUNE begin */
+    const BevelEmissiveMeshPrune *mesh_prune = (emissive_prune != nullptr) ?
+                                                   emissive_prune->for_object(object->index) :
+                                                   nullptr;
+    /* BEVEL: BV-EMISSIVE-PRUNE end */
     for (size_t i = 0; i < mesh_num_triangles; i++) {
       const int shader_index = mesh->get_shader()[i];
       Shader *shader = (shader_index < mesh->get_used_shaders().size()) ?
@@ -653,6 +747,16 @@ void LightManager::device_update_distribution(Device * /*unused*/,
                            scene->default_surface;
 
       if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+        /* BEVEL: BV-EMISSIVE-PRUNE begin */
+        /* CRITICAL TRAP 1B: Prune only exact zero-emission triangles and accumulate exact
+         * geometric triangle_area so `distribution_pdf_triangles = 1 / trianglearea` stays
+         * 100% unbiased. */
+        if (mesh_prune != nullptr && i < mesh_prune->tri_active.size() &&
+            mesh_prune->tri_active[i] == 0)
+        {
+          continue;
+        }
+        /* BEVEL: BV-EMISSIVE-PRUNE end */
         distribution[offset].totarea = totarea;
         distribution[offset].prim = i + mesh->prim_offset;
         distribution[offset].visibility_flag = visibility_flag;
@@ -681,29 +785,24 @@ void LightManager::device_update_distribution(Device * /*unused*/,
   const float trianglearea = totarea;
 
   /* Lights. */
-  int light_index = 0;
-
   if (num_lights > 0) {
     const float lightarea = (totarea > 0.0f) ? totarea / num_lights : 1.0f;
-    for (Object *object : scene->objects) {
-      if (!object->get_geometry()->is_light()) {
-        continue;
-      }
+    /* BEVEL: BV-LIGHT-RAY-FAST begin */
+    const bool packed_three_bucket = scene->integrator->get_bevel_enabled();
+    const vector<BevelPackedLightEntry> packed_lights = bevel_build_packed_light_order(
+        scene, packed_three_bucket);
+    DCHECK_EQ(packed_lights.size(), size_t(num_lights));
 
-      Light *light = static_cast<Light *>(object->get_geometry());
-      if (!light->is_enabled) {
-        continue;
-      }
-
+    for (const BevelPackedLightEntry &entry : packed_lights) {
       distribution[offset].totarea = totarea;
-      distribution[offset].prim = ~light_index;
-      distribution[offset].object_id = object->index;
+      distribution[offset].prim = ~entry.light_index;
+      distribution[offset].object_id = entry.object->index;
       distribution[offset].visibility_flag = 0;
       totarea += lightarea;
 
-      light_index++;
       offset++;
     }
+    /* BEVEL: BV-LIGHT-RAY-FAST end */
   }
 
   /* normalize cumulative distribution functions */
@@ -718,6 +817,21 @@ void LightManager::device_update_distribution(Device * /*unused*/,
     }
     distribution[num_distribution].totarea = 1.0f;
   }
+
+  /* BEVEL: BV-LIGHT-FAST begin */
+  if (build_guide) {
+    KernelLightDistribution *guide_tail = &distribution[num_distribution + 1];
+    if (totarea > 0.0f &&
+        bevel_light_dist_build_guide(
+            distribution, int(num_triangles), num_lights, max_guide_bins, guide_tail))
+    {
+      distribution[num_distribution].visibility_flag = BEVEL_LIGHT_DIST_GUIDE_MAGIC;
+    }
+    else {
+      memset(guide_tail, 0, guide_tail_slots * sizeof(KernelLightDistribution));
+    }
+  }
+  /* BEVEL: BV-LIGHT-FAST end */
 
   if (progress.get_cancel()) {
     return;
@@ -759,12 +873,17 @@ struct LightTreeFlatten {
 
   /* Map from instance node to its node index. */
   std::unordered_map<LightTreeNode *, int> instances;
+
+  /* BEVEL: BV-LIGHT-FAST begin */
+  bool bevel_enabled = false;
+  /* BEVEL: BV-LIGHT-FAST end */
 };
 
 static void light_tree_node_copy_to_device(KernelLightTreeNode &knode,
                                            const LightTreeNode &node,
                                            const int left_child,
-                                           const int right_child)
+                                           const int right_child,
+                                           const bool bevel_enabled)
 {
   /* Convert node to kernel representation. */
   knode.energy = node.measure.energy;
@@ -789,6 +908,13 @@ static void light_tree_node_copy_to_device(KernelLightTreeNode &knode,
     knode.inner.left_child = left_child;
     knode.inner.right_child = right_child;
   }
+
+  /* BEVEL: BV-LIGHT-FAST begin */
+  memset(knode.pad, 0, sizeof(knode.pad));
+  if (bevel_enabled) {
+    bevel_light_tree_pack_bcone_trig(knode);
+  }
+  /* BEVEL: BV-LIGHT-FAST end */
 }
 
 static int light_tree_flatten(LightTreeFlatten &flatten,
@@ -906,7 +1032,8 @@ static int light_tree_flatten(LightTreeFlatten &flatten,
     assert(node->is_instance());
   }
 
-  light_tree_node_copy_to_device(knodes[node_index], *node, left_child, right_child);
+  light_tree_node_copy_to_device(
+      knodes[node_index], *node, left_child, right_child, flatten.bevel_enabled);
 
   return node_index;
 }
@@ -1042,7 +1169,8 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
   if (knodes.size() <= node_index) {
     knodes.resize(node_index + 1);
   }
-  light_tree_node_copy_to_device(knodes[node_index], new_node, left_child, right_child);
+  light_tree_node_copy_to_device(
+      knodes[node_index], new_node, left_child, right_child, flatten.bevel_enabled);
 
   if (node->light_link.shareable) {
     node->light_link.shared_node_index = node_index;
@@ -1054,7 +1182,8 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
 void LightManager::device_update_tree(Device * /*unused*/,
                                       DeviceScene *dscene,
                                       Scene *scene,
-                                      Progress &progress)
+                                      Progress &progress,
+                                      const BevelEmissivePruneData *emissive_prune)
 {
   KernelIntegrator *kintegrator = &dscene->data.integrator;
 
@@ -1067,7 +1196,7 @@ void LightManager::device_update_tree(Device * /*unused*/,
 
   /* TODO: For now, we'll start with a smaller number of max lights in a node.
    * More benchmarking is needed to determine what number works best. */
-  LightTree light_tree(scene, dscene, progress, 8);
+  LightTree light_tree(scene, dscene, progress, 8, emissive_prune);
   LightTreeNode *root = light_tree.build(scene, dscene);
   if (progress.get_cancel()) {
     return;
@@ -1076,12 +1205,21 @@ void LightManager::device_update_tree(Device * /*unused*/,
   /* Create arguments for recursive tree flatten. */
   LightTreeFlatten flatten;
   flatten.scene = scene;
+  flatten.bevel_enabled = scene->integrator->get_bevel_enabled();
   flatten.emitters = light_tree.get_emitters();
   flatten.object_lookup_offset = dscene->object_lookup_offset.data();
   /* We want to create separate arrays corresponding to triangles and lights,
    * which will be used to index back into the light tree for PDF calculations. */
   flatten.light_array = dscene->light_to_tree.alloc(scene->objects.size());
   flatten.triangle_array = dscene->triangle_to_tree.alloc(light_tree.num_triangles);
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  if (!scene->objects.empty()) {
+    memset(flatten.light_array, 0, scene->objects.size() * sizeof(uint));
+  }
+  if (light_tree.num_triangles > 0) {
+    memset(flatten.triangle_array, 0, light_tree.num_triangles * sizeof(uint));
+  }
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
 
   /* Allocate emitters */
   const size_t num_emitters = light_tree.num_emitters();
@@ -1101,6 +1239,9 @@ void LightManager::device_update_tree(Device * /*unused*/,
   if (!use_light_linking) {
     /* Regular light tree without linking. */
     KernelLightTreeNode *knodes = dscene->light_tree_nodes.alloc(light_tree.num_nodes);
+    if (light_tree.num_nodes > 0) {
+      memset(knodes, 0, light_tree.num_nodes * sizeof(*knodes));
+    }
 
     if (root) {
       int next_node_index = 0;
@@ -1144,6 +1285,48 @@ void LightManager::device_update_tree(Device * /*unused*/,
     LOG_INFO << "Specialized light tree for light linking, with "
              << light_link_nodes.size() - light_tree.num_nodes << " additional nodes.";
   }
+
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  /* CRITICAL TRAP 1A: Fill pruned triangles' `triangle_to_tree` slots with their mesh's first
+   * surviving emitter index so any `needs_sentinel` mesh (e.g. EmissionNode, which sets
+   * `SR_EMISSION` even when weight == 0) resolves a valid in-bounds emitter on the same mesh and
+   * yields finite `mis_weight * 0 == 0`. */
+  if (emissive_prune != nullptr && root != nullptr && light_tree.num_triangles > 0) {
+    vector<uint8_t> patched_meshes(emissive_prune->meshes.size(), 0);
+    for (size_t obj_idx = 0; obj_idx < scene->objects.size(); obj_idx++) {
+      const int mesh_idx = (obj_idx < emissive_prune->object_mesh_index.size()) ?
+                               emissive_prune->object_mesh_index[obj_idx] :
+                               -1;
+      if (mesh_idx < 0 || patched_meshes[mesh_idx]) {
+        continue;
+      }
+      const BevelEmissiveMeshPrune &mp = emissive_prune->meshes[mesh_idx];
+      if (mp.pruned_tris == 0 || mp.surviving_tris == 0 || mp.first_surviving_tri < 0) {
+        continue;
+      }
+      const Object *object = scene->objects[obj_idx];
+      if (!object || !object->usable_as_light()) {
+        continue;
+      }
+      patched_meshes[mesh_idx] = 1;
+      const uint lookup_offset = flatten.object_lookup_offset[obj_idx];
+      const size_t first_slot = size_t(mp.first_surviving_tri) + size_t(lookup_offset);
+      if (first_slot >= light_tree.num_triangles) {
+        continue;
+      }
+      const uint fallback_emitter = flatten.triangle_array[first_slot];
+      const size_t ntris = mp.tri_active.size();
+      for (size_t prim_id = 0; prim_id < ntris; prim_id++) {
+        if (mp.tri_active[prim_id] == 0) {
+          const size_t slot = prim_id + size_t(lookup_offset);
+          if (slot < light_tree.num_triangles) {
+            flatten.triangle_array[slot] = fallback_emitter;
+          }
+        }
+      }
+    }
+  }
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
 
   /* Copy arrays to device. */
   dscene->light_tree_nodes.copy_to_device();
@@ -1387,6 +1570,226 @@ void LightManager::device_update_background(Device *device,
   dscene->light_background_conditional_cdf.copy_to_device();
 }
 
+/* BEVEL: BV-LIGHT-RAY-FAST begin */
+vector<LightManager::BevelPackedLightEntry> LightManager::bevel_build_packed_light_order(
+    const Scene *scene, const bool packed_three_bucket)
+{
+  vector<BevelPackedLightEntry> result;
+  if (scene == nullptr) {
+    return result;
+  }
+
+  if (!packed_three_bucket) {
+    int light_index = 0;
+    for (const Object *object : scene->objects) {
+      if (object == nullptr || object->get_geometry() == nullptr ||
+          !object->get_geometry()->is_light())
+      {
+        continue;
+      }
+
+      const Light *light = static_cast<const Light *>(object->get_geometry());
+      if (light->is_portal_light() || !light->is_enabled) {
+        continue;
+      }
+
+      result.push_back({object, light, light_index++});
+    }
+    return result;
+  }
+
+  vector<BevelPackedLightEntry> sun_entries;
+  vector<BevelPackedLightEntry> bg_entries;
+  vector<BevelPackedLightEntry> local_entries;
+
+  for (const Object *object : scene->objects) {
+    if (object == nullptr || object->get_geometry() == nullptr ||
+        !object->get_geometry()->is_light())
+    {
+      continue;
+    }
+
+    const Light *light = static_cast<const Light *>(object->get_geometry());
+    if (light->is_portal_light() || !light->is_enabled) {
+      continue;
+    }
+
+    if (light->is_sun_light()) {
+      sun_entries.push_back({object, light, 0});
+    }
+    else if (light->is_background_light()) {
+      bg_entries.push_back({object, light, 0});
+    }
+    else {
+      local_entries.push_back({object, light, 0});
+    }
+  }
+
+  result.reserve(sun_entries.size() + bg_entries.size() + local_entries.size());
+  int light_index = 0;
+  for (BevelPackedLightEntry &entry : sun_entries) {
+    entry.light_index = light_index++;
+    result.push_back(entry);
+  }
+  for (BevelPackedLightEntry &entry : bg_entries) {
+    entry.light_index = light_index++;
+    result.push_back(entry);
+  }
+  for (BevelPackedLightEntry &entry : local_entries) {
+    entry.light_index = light_index++;
+    result.push_back(entry);
+  }
+
+  return result;
+}
+
+bool LightManager::bevel_should_use_light_tree(const Scene *scene, const uint64_t kernel_features)
+{
+  if (scene == nullptr || scene->integrator == nullptr) {
+    return false;
+  }
+
+  const bool want_light_tree = scene->integrator->get_use_light_tree();
+  if (!want_light_tree) {
+    return false;
+  }
+
+  /* Stock Cycles mode must preserve exact upstream Light Tree behavior. */
+  if (!scene->integrator->get_bevel_enabled()) {
+    return true;
+  }
+
+  /* Light Linking requires the specialized Light Tree. */
+  if ((kernel_features & KERNEL_FEATURE_LIGHT_LINKING) != 0ULL) {
+    return true;
+  }
+
+  /* OSL shaders compute emission sampling during `device_update_post()`; keep Stock Light Tree. */
+  if (scene->shader_manager != nullptr && scene->shader_manager->use_osl()) {
+    return true;
+  }
+
+  const Shader *bg_shader = (scene->background != nullptr) ? scene->background->get_shader(scene) :
+                                                             nullptr;
+
+  /* Count active emitters (enabled non-portal lights + emissive mesh triangles) in a single pass.
+   * Early-out as soon as the count exceeds 2 so Light Tree stays enabled.
+   * Defer `bevel_auto_portals_has_candidates(scene)` lazily: only evaluate it after the loop if
+   * there is no manual portal, we encountered at least one non-spatially-varying `BackgroundLight`,
+   * and enabling those background light(s) via auto-portals would push total emitters above 2. */
+  bool has_manual_portal = false;
+  size_t active_emitters = 0;
+  size_t deferred_bg_lights = 0;
+
+  for (const Object *object : scene->objects) {
+    if (object == nullptr || object->get_geometry() == nullptr) {
+      continue;
+    }
+
+    const Geometry *geom = object->get_geometry();
+    if (geom->is_light()) {
+      const Light *light = static_cast<const Light *>(geom);
+      if (light->is_portal_light()) {
+        has_manual_portal = true;
+        if (active_emitters + deferred_bg_lights > 2) {
+          return true;
+        }
+        continue;
+      }
+
+      if (light->is_background_light()) {
+        /* Mirror LightManager::test_enabled_lights() since update_kernel_features() runs before
+         * LightManager::device_update(): uniform worlds without portals do not contribute an
+         * active background light entry. */
+        const bool bg_always_enabled = light->get_use_mis() && bg_shader != nullptr &&
+                                       bg_shader->has_surface_spatial_varying;
+        if (bg_always_enabled) {
+          active_emitters++;
+        }
+        else {
+          deferred_bg_lights++;
+        }
+      }
+      else {
+        if (!light->get_is_enabled() || light->get_strength() == zero_float3()) {
+          continue;
+        }
+        if (light->is_area_light()) {
+          const AreaLight *area = static_cast<const AreaLight *>(light);
+          if ((area->get_sizeu() * area->get_sizev() == 0.0f) ||
+              is_zero(transform_get_column(&object->get_tfm(), 0)) ||
+              is_zero(transform_get_column(&object->get_tfm(), 1)))
+          {
+            continue;
+          }
+        }
+        active_emitters++;
+      }
+
+      if (active_emitters > 2 || (has_manual_portal && (active_emitters + deferred_bg_lights) > 2))
+      {
+        return true;
+      }
+    }
+    else if (geom->is_mesh()) {
+      /* Mirror Object::usable_as_light() visibility & emission checks without relying on
+       * object->bounds (which may not be computed yet during Scene::update_kernel_features()). */
+      if (!(object->get_visibility() &
+            (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
+             PATH_RAY_VISIBILITY_TRANSMIT | PATH_RAY_VISIBILITY_VOLUME_SCATTER)))
+      {
+        continue;
+      }
+
+      const Mesh *mesh = static_cast<const Mesh *>(geom);
+      const array<Node *> &used_shaders = mesh->get_used_shaders();
+      bool has_emissive_shader = false;
+      for (const Node *node : used_shaders) {
+        const Shader *shader = static_cast<const Shader *>(node);
+        if (shader != nullptr && shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+          has_emissive_shader = true;
+          break;
+        }
+      }
+      if (!has_emissive_shader) {
+        continue;
+      }
+
+      /* Subdivided emissive meshes have not been tessellated yet; keep Light Tree enabled. */
+      if (mesh->get_num_subd_faces() > 0) {
+        return true;
+      }
+
+      const size_t mesh_num_triangles = mesh->num_triangles();
+      const array<int> &mesh_shaders = mesh->get_shader();
+      for (size_t i = 0; i < mesh_num_triangles; i++) {
+        const int shader_index = (i < mesh_shaders.size()) ? mesh_shaders[i] : 0;
+        const Shader *shader = (shader_index >= 0 &&
+                                size_t(shader_index) < used_shaders.size()) ?
+                                   static_cast<const Shader *>(used_shaders[shader_index]) :
+                                   scene->default_surface;
+        if (shader != nullptr && shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+          active_emitters++;
+          if (active_emitters > 2 ||
+              (has_manual_portal && (active_emitters + deferred_bg_lights) > 2))
+          {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  if (!has_manual_portal && deferred_bg_lights > 0 && (active_emitters + deferred_bg_lights) > 2) {
+    return bevel_auto_portals_has_candidates(scene);
+  }
+  /* BEVEL: BV-AUTO-PORTALS end */
+
+  return false;
+}
+/* BEVEL: BV-LIGHT-RAY-FAST end */
+
 void LightManager::count_lights(KernelIntegrator *kintegrator, const Scene *scene)
 {
   size_t num_lights = 0;
@@ -1400,12 +1803,14 @@ void LightManager::count_lights(KernelIntegrator *kintegrator, const Scene *scen
     }
 
     const Light *light = static_cast<const Light *>(object->get_geometry());
-    if (light->is_enabled) {
+    if (light->is_portal_light()) {
+      num_portals++;
+    }
+    else if (light->is_enabled) {
       num_lights++;
       num_distant_lights += light->is_distant_light();
       num_background_lights += light->is_background_light();
     }
-    num_portals += light->is_portal_light();
   }
 
   /* Update integrator settings. */
@@ -1419,15 +1824,121 @@ void LightManager::count_lights(KernelIntegrator *kintegrator, const Scene *scen
 void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
 {
   KernelIntegrator *kintegrator = &dscene->data.integrator;
-  kintegrator->use_light_tree = scene->integrator->get_use_light_tree();
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  kintegrator->use_light_tree = (dscene->data.kernel_features & KERNEL_FEATURE_LIGHT_TREE) != 0ULL;
+  if (scene->integrator->get_bevel_enabled() && scene->integrator->get_use_light_tree() &&
+      !kintegrator->use_light_tree)
+  {
+    LOG_INFO << "Bevel light-tree auto-bypass active (<= 2 emitters); using light distribution.";
+  }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
   kintegrator->use_light_mis = scene->use_light_mis();
 
   /* Create KernelLight for every portal and enabled light in the scene. */
   count_lights(kintegrator, scene);
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  vector<BevelAutoPortalRect> auto_portals;
+  if (kintegrator->num_portals == 0) {
+    if (bevel_auto_portals_cache_.valid) {
+      auto_portals = std::move(bevel_auto_portals_cache_.portals);
+      const size_t num_glass_objects = bevel_auto_portals_cache_.num_glass_objects;
+      bevel_auto_portals_cache_.valid = false;
+      bevel_auto_portals_cache_.portals.clear();
+      bevel_auto_portals_cache_.num_glass_objects = 0;
+      if (!auto_portals.empty()) {
+        LOG_INFO << "Bevel Auto-Portals: placed " << auto_portals.size()
+                 << " unbiased sky portal(s) from " << num_glass_objects
+                 << " architectural glass object(s).";
+      }
+    }
+    else {
+      bevel_auto_portals_extract(scene, dscene, auto_portals);
+    }
+    kintegrator->num_portals = static_cast<int>(auto_portals.size());
+  }
+  else {
+    bevel_auto_portals_cache_.valid = false;
+    bevel_auto_portals_cache_.portals.clear();
+    bevel_auto_portals_cache_.num_glass_objects = 0;
+  }
+  /* BEVEL: BV-AUTO-PORTALS end */
   KernelLight *klights = dscene->lights.alloc(kintegrator->num_lights + kintegrator->num_portals);
 
-  int light_index = 0;
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  const bool packed_three_bucket = scene->integrator->get_bevel_enabled();
+  const vector<BevelPackedLightEntry> packed_lights = bevel_build_packed_light_order(
+      scene, packed_three_bucket);
+  DCHECK_EQ(packed_lights.size(), size_t(kintegrator->num_lights));
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+
   int portal_index = kintegrator->num_lights;
+
+  /* BEVEL: BV-LT04 begin */
+  /* Slot 0 = neutral identity, Slot 1 (`BEVEL_LT04_WORLD_SLOT`) = World, Slots 2..N = non-neutral
+   * lights. Allocated only while `KERNEL_FEATURE_BEVEL_LT04` or `KERNEL_FEATURE_BEVEL_LT04_SHADOW`
+   * is active, so Stock Cycles and neutral scenes allocate 0 bytes. */
+#ifndef BEVEL_LT04_WORLD_SLOT
+#  define BEVEL_LT04_WORLD_SLOT 1
+#endif
+  const bool bevel_lt04_active = (dscene->data.kernel_features &
+                                  (KERNEL_FEATURE_BEVEL_LT04 | KERNEL_FEATURE_BEVEL_LT04_SHADOW)) !=
+                                 0ULL;
+  vector<KernelBevelLightMult> lt04_mults;
+
+  auto make_lt04_neutral = []() -> KernelBevelLightMult {
+    KernelBevelLightMult neutral;
+    neutral.camera = 1.0f;
+    neutral.diffuse = 1.0f;
+    neutral.glossy = 1.0f;
+    neutral.transmission = 1.0f;
+    neutral.volume = 1.0f;
+    neutral.shadow_opacity = 1.0f;
+    neutral.pad0 = 0.0f;
+    neutral.pad1 = 0.0f;
+    return neutral;
+  };
+
+  auto make_lt04_entry = [](const Light *light) -> KernelBevelLightMult {
+    KernelBevelLightMult entry;
+    entry.camera = max(light->get_bevel_camera_mult(), 0.0f);
+    entry.diffuse = max(light->get_bevel_diffuse_mult(), 0.0f);
+    entry.glossy = max(light->get_bevel_glossy_mult(), 0.0f);
+    entry.transmission = max(light->get_bevel_transmission_mult(), 0.0f);
+    entry.volume = max(light->get_bevel_volume_mult(), 0.0f);
+    entry.shadow_opacity = clamp(light->get_bevel_shadow_opacity(), 0.0f, 1.0f);
+    entry.pad0 = 0.0f;
+    entry.pad1 = 0.0f;
+    return entry;
+  };
+
+  if (bevel_lt04_active) {
+    /* Reserve Slot 0 (neutral identity) and Slot 1 (World, initialized neutral). */
+    lt04_mults.push_back(make_lt04_neutral());
+    lt04_mults.push_back(make_lt04_neutral());
+  }
+  /* BEVEL: BV-LT04 end */
+
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  for (const BevelPackedLightEntry &entry : packed_lights) {
+    const Object *object = entry.object;
+    const Light *light = entry.light;
+    const int light_index = entry.light_index;
+
+    light->copy_to_kernel(klights + light_index, scene, object);
+    /* BEVEL: BV-LT04 begin */
+    if (bevel_lt04_active && light->bevel_lt04_has_non_neutral()) {
+      if (light->is_background_light()) {
+        lt04_mults[BEVEL_LT04_WORLD_SLOT] = make_lt04_entry(light);
+        klights[light_index].pad = BEVEL_LT04_WORLD_SLOT;
+      }
+      else {
+        const int mult_slot = static_cast<int>(lt04_mults.size());
+        lt04_mults.push_back(make_lt04_entry(light));
+        klights[light_index].pad = mult_slot;
+      }
+    }
+    /* BEVEL: BV-LT04 end */
+  }
 
   for (const Object *object : scene->objects) {
     if (!object->get_geometry()->is_light()) {
@@ -1439,11 +1950,46 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
       light->copy_to_kernel(klights + portal_index, scene, object);
       portal_index++;
     }
-    else if (light->is_enabled) {
-      light->copy_to_kernel(klights + light_index, scene, object);
-      light_index++;
+    /* BEVEL: BV-LT04 begin */
+    else if (!light->is_enabled && bevel_lt04_active && light->is_background_light() &&
+             light->bevel_lt04_has_non_neutral())
+    {
+      /* Uniform worlds may have background MIS disabled (`is_enabled == false`)
+       * while still contributing through `shade_background.h`. */
+      lt04_mults[BEVEL_LT04_WORLD_SLOT] = make_lt04_entry(light);
     }
+    /* BEVEL: BV-LT04 end */
   }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  for (const BevelAutoPortalRect &rect : auto_portals) {
+    bevel_auto_portals_fill_kernel_light(rect, klights[portal_index++]);
+  }
+  if (!auto_portals.empty()) {
+    dscene->data.background.portal_weight = 1.0f;
+    dscene->data.background.use_mis =
+        (dscene->data.background.portal_weight + dscene->data.background.map_weight +
+         dscene->data.background.sun_weight) > 0.0f;
+  }
+  else if (kintegrator->num_portals == 0 && dscene->data.background.portal_weight > 0.0f) {
+    dscene->data.background.portal_weight = 0.0f;
+    dscene->data.background.use_mis =
+        (dscene->data.background.portal_weight + dscene->data.background.map_weight +
+         dscene->data.background.sun_weight) > 0.0f;
+  }
+  /* BEVEL: BV-AUTO-PORTALS end */
+
+  /* BEVEL: BV-LT04 begin */
+  if (lt04_mults.empty()) {
+    dscene->bevel_light_mults.free();
+  }
+  else {
+    KernelBevelLightMult *kmults = dscene->bevel_light_mults.alloc(lt04_mults.size());
+    memcpy(kmults, lt04_mults.data(), lt04_mults.size() * sizeof(KernelBevelLightMult));
+    dscene->bevel_light_mults.copy_to_device();
+  }
+  /* BEVEL: BV-LT04 end */
 
   LOG_INFO << "Number of lights sent to the device: " << kintegrator->num_lights;
 
@@ -1465,8 +2011,14 @@ void LightManager::device_update(Device *device,
     }
   });
 
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  bevel_auto_portals_cache_.valid = false;
+  bevel_auto_portals_cache_.portals.clear();
+  bevel_auto_portals_cache_.num_glass_objects = 0;
+  /* BEVEL: BV-AUTO-PORTALS end */
+
   /* Detect which lights are enabled, also determines if we need to update the background. */
-  test_enabled_lights(scene);
+  test_enabled_lights(scene, dscene);
 
   device_free(device, dscene, need_update_background);
 
@@ -1482,12 +2034,28 @@ void LightManager::device_update(Device *device,
     }
   }
 
-  device_update_distribution(device, dscene, scene, progress);
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  BevelEmissivePruneData emissive_prune;
+  if (scene->integrator->get_bevel_enabled() && !bevel_emissive_prune_env_disabled()) {
+    bevel_emissive_build_prune_data(scene, dscene, emissive_prune);
+    if (emissive_prune.pruned_tris > 0 && emissive_prune.total_emissive_tris > 0) {
+      const double pct = 100.0 * double(emissive_prune.pruned_tris) /
+                         double(emissive_prune.total_emissive_tris);
+      LOG_INFO << "Bevel Emissive-Prune: pruned " << emissive_prune.pruned_tris << " / "
+               << emissive_prune.total_emissive_tris << " zero-emission mesh triangles (" << pct
+               << "%), weighted " << emissive_prune.weighted_tris << " surviving triangles.";
+    }
+  }
+  const BevelEmissivePruneData *emissive_prune_ptr = emissive_prune.empty() ? nullptr :
+                                                                              &emissive_prune;
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
+
+  device_update_distribution(device, dscene, scene, progress, emissive_prune_ptr);
   if (progress.get_cancel()) {
     return;
   }
 
-  device_update_tree(device, dscene, scene, progress);
+  device_update_tree(device, dscene, scene, progress, emissive_prune_ptr);
   if (progress.get_cancel()) {
     return;
   }
@@ -1513,6 +2081,9 @@ void LightManager::device_free(Device * /*unused*/,
 
   dscene->light_distribution.free();
   dscene->lights.free();
+  /* BEVEL: BV-LT04 begin */
+  dscene->bevel_light_mults.free();
+  /* BEVEL: BV-LT04 end */
   if (free_background) {
     dscene->light_background_marginal_cdf.free();
     dscene->light_background_conditional_cdf.free();
@@ -1523,6 +2094,11 @@ void LightManager::device_free(Device * /*unused*/,
 void LightManager::tag_update(Scene * /*scene*/, uint32_t flag)
 {
   update_flags |= flag;
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  bevel_auto_portals_cache_.valid = false;
+  bevel_auto_portals_cache_.portals.clear();
+  bevel_auto_portals_cache_.num_glass_objects = 0;
+  /* BEVEL: BV-AUTO-PORTALS end */
 }
 
 bool LightManager::need_update() const

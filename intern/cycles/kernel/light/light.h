@@ -247,7 +247,27 @@ ccl_device_forceinline int lights_intersect_impl(KernelGlobals kg,
   const bool is_indirect_ray = !(path_visibility & PATH_RAY_VISIBILITY_CAMERA);
 #endif
 
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  /* 3-bucket packing: [0..num_sun) = SUN, [num_sun..num_distant) = BACKGROUND,
+   * [num_distant..num_lights) = LOCAL (POINT/SPOT/AREA).
+   * Main-path rays and bounded shadow-linked rays only ever intersect local lights. */
+  const int lamp_begin = (is_main_path || ray->tmax != FLT_MAX) ?
+                             kernel_data.integrator.num_distant_lights :
+                             0;
+  for (int lamp = lamp_begin; lamp < kernel_data.integrator.num_lights; lamp++) {
+    if constexpr (!is_main_path) {
+      const int num_sun_lights = kernel_data.integrator.num_distant_lights -
+                                 kernel_data.integrator.num_background_lights;
+      if (lamp == num_sun_lights && num_sun_lights < kernel_data.integrator.num_distant_lights) {
+        lamp = kernel_data.integrator.num_distant_lights - 1;
+        continue;
+      }
+    }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+#else
   for (int lamp = 0; lamp < kernel_data.integrator.num_lights; lamp++) {
+#endif
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, lamp);
     const int object = klight->object_id;
 
@@ -322,6 +342,22 @@ ccl_device_forceinline int lights_intersect_impl(KernelGlobals kg,
         continue;
       }
     }
+#ifdef __KERNEL_BEVEL_VARIANT__
+    /* BEVEL: BV-LIGHT-RAY-FAST begin */
+    else if constexpr (!is_main_path) {
+      if (type != LIGHT_SUN || ray->tmax != FLT_MAX) {
+        continue;
+      }
+      if (!sun_light_intersect(klight, ray, &t)) {
+        continue;
+      }
+    }
+    else {
+      kernel_assert(!"Unexpected non-local light in packed local light bucket");
+      continue;
+    }
+    /* BEVEL: BV-LIGHT-RAY-FAST end */
+#else
     else if (type == LIGHT_SUN) {
       if (is_main_path || ray->tmax != FLT_MAX) {
         continue;
@@ -333,6 +369,7 @@ ccl_device_forceinline int lights_intersect_impl(KernelGlobals kg,
     else {
       continue;
     }
+#endif
 
     /* Avoid self-intersections. */
     if (last_prim == lamp && last_object == object && last_type == PRIMITIVE_LAMP) {
@@ -381,6 +418,13 @@ ccl_device bool lights_intersect(KernelGlobals kg,
                                  const PathRayVisibility path_visibility,
                                  const uint32_t path_flag)
 {
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  if (kernel_data.integrator.num_distant_lights >= kernel_data.integrator.num_lights) {
+    return isect->prim != PRIM_NONE;
+  }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+#endif
   const uint8_t path_mnee = INTEGRATOR_STATE(state, path, mnee);
   const int receiver_forward = light_link_receiver_forward(kg, state);
 

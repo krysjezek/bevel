@@ -41,6 +41,12 @@ enum MemoryFlag {
   /* Allocate a copy on every device instead of distributing across peer devices,
    * for memory that devices write to during rendering. */
   MEM_FLAG_PER_DEVICE = (1 << 1),
+  /* BEVEL: BV-P2B-1 begin */
+  /* Allocate page-locked (pinned) host memory when supported by the device so asynchronous DtoH /
+   * HtoD transfers do not block on pageable staging copies. Falls back to normal host allocation
+   * when unsupported or if pinned allocation fails. */
+  MEM_FLAG_HOST_PINNED = (1 << 2),
+  /* BEVEL: BV-P2B-1 end */
 };
 
 /* Supported Data Types */
@@ -289,6 +295,12 @@ class device_memory {
 
   bool is_resident(Device *sub_device) const;
   bool is_shared(Device *sub_device) const;
+  /* BEVEL: BV-P2B-1 begin */
+  bool bevel_is_host_pinned_allocated() const
+  {
+    return bevel_host_pinned_allocated_;
+  }
+  /* BEVEL: BV-P2B-1 end */
 
   /* No copying and allowed.
    *
@@ -317,6 +329,10 @@ class device_memory {
    * allocated with these functions, for devices that support using
    * the same pointer for host and device. */
   void *host_alloc(const size_t size);
+  /* BEVEL: BV-P2B-1 begin */
+  void *bevel_host_alloc(const size_t size, bool &out_pinned);
+  void bevel_host_free_buffer(void *ptr, const size_t size, const bool is_pinned);
+  /* BEVEL: BV-P2B-1 end */
 
   /* Device memory allocation and copying. */
   void device_alloc();
@@ -339,6 +355,10 @@ class device_memory {
   Device *original_device;
   bool need_realloc_;
   bool modified;
+  /* BEVEL: BV-P2B-1 begin */
+  bool bevel_host_pinned_allocated_ = false;
+  size_t bevel_host_pinned_size_ = 0;
+  /* BEVEL: BV-P2B-1 end */
 };
 
 /* Device Only Memory
@@ -449,7 +469,11 @@ template<typename T> class device_vector : public device_memory {
     size_t new_size = size(width, height);
 
     if (new_size != data_size) {
-      void *new_ptr = host_alloc(sizeof(T) * new_size);
+      /* BEVEL: BV-P2B-1 begin */
+      const size_t new_bytes = sizeof(T) * new_size;
+      bool new_pinned = false;
+      void *new_ptr = bevel_host_alloc(new_bytes, new_pinned);
+      /* BEVEL: BV-P2B-1 end */
 
       if (new_ptr) {
         size_t min_size = (new_size < data_size) ? new_size : data_size;
@@ -463,6 +487,10 @@ template<typename T> class device_vector : public device_memory {
 
       host_and_device_free();
       host_pointer = new_ptr;
+      /* BEVEL: BV-P2B-1 begin */
+      bevel_host_pinned_allocated_ = new_pinned;
+      bevel_host_pinned_size_ = new_pinned ? new_bytes : 0;
+      /* BEVEL: BV-P2B-1 end */
       modified = true;
       assert(device_pointer == 0);
     }
@@ -483,7 +511,11 @@ template<typename T> class device_vector : public device_memory {
     assert(new_count >= data_size);
 
     if (new_count != data_size) {
-      void *new_ptr = host_alloc(sizeof(T) * new_count);
+      /* BEVEL: BV-P2B-1 begin */
+      const size_t new_bytes = sizeof(T) * new_count;
+      bool new_pinned = false;
+      void *new_ptr = bevel_host_alloc(new_bytes, new_pinned);
+      /* BEVEL: BV-P2B-1 end */
 
       if (new_ptr) {
         for (size_t i = 0; i < data_size; i++) {
@@ -496,6 +528,10 @@ template<typename T> class device_vector : public device_memory {
 
       host_only_free();
       host_pointer = new_ptr;
+      /* BEVEL: BV-P2B-1 begin */
+      bevel_host_pinned_allocated_ = new_pinned;
+      bevel_host_pinned_size_ = new_pinned ? new_bytes : 0;
+      /* BEVEL: BV-P2B-1 end */
       modified = true;
     }
 

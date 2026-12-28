@@ -65,7 +65,19 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
     ushort kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
       uint key = d_shader_sort_key[state_index] % max_shaders;
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_BEVEL_VARIANT__) && (__CUDA_ARCH__ >= 700)
+      /* BEVEL: BV-WAVEFRONT-SLIM begin */
+      const unsigned int active_mask = __activemask();
+      const unsigned int match_mask = __match_any_sync(active_mask, (unsigned int)key);
+      const unsigned int lane_id = (unsigned int)(local_id & 31u);
+      const int leader = __ffs((int)match_mask) - 1;
+      if ((int)lane_id == leader) {
+        atomicAdd(&buckets[key], __popc(match_mask));
+      }
+      /* BEVEL: BV-WAVEFRONT-SLIM end */
+#else
       atomic_fetch_and_add_uint32_shared(&buckets[key], 1);
+#endif
     }
   }
 
@@ -79,6 +91,70 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
 
   /* Calculate the partition's local offsets from the prefix sum of bucket sizes. */
 
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__) && \
+    (__CUDA_ARCH__ >= 700)
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION begin */
+  {
+    /* Static shared memory is distinct from dynamic `extern __shared__ int buckets[]`. */
+    __shared__ int s_warp_totals[32];
+    const uint lane_id = uint(local_id) & 31u;
+    const uint warp_id = uint(local_id) >> 5u;
+    const uint num_warps = (uint(local_size) + 31u) >> 5u;
+    ccl_global int *dst_offsets = partition_key_offsets + uint(grid_id) * (max_shaders + 1u);
+
+    int carry = 0;
+    for (uint tile_base = 0u; tile_base < max_shaders; tile_base += uint(local_size)) {
+      const uint idx = tile_base + uint(local_id);
+      const int val = (idx < max_shaders) ? atomic_load_local(&buckets[idx]) : 0;
+
+      /* Warp-level inclusive scan over this tile slice. */
+      int scan = val;
+      for (int delta = 1; delta < 32; delta <<= 1) {
+        const int neighbor = __shfl_up_sync(0xFFFFFFFFu, scan, delta);
+        if (lane_id >= uint(delta)) {
+          scan += neighbor;
+        }
+      }
+
+      if (lane_id == 31u) {
+        s_warp_totals[warp_id] = scan;
+      }
+      ccl_gpu_syncthreads();
+
+      /* Warp 0 computes inclusive prefix sum of the per-warp totals. */
+      if (warp_id == 0u) {
+        int warp_scan = (lane_id < num_warps) ? s_warp_totals[lane_id] : 0;
+        for (int delta = 1; delta < 32; delta <<= 1) {
+          const int neighbor = __shfl_up_sync(0xFFFFFFFFu, warp_scan, delta);
+          if (lane_id >= uint(delta)) {
+            warp_scan += neighbor;
+          }
+        }
+        if (lane_id < num_warps) {
+          s_warp_totals[lane_id] = warp_scan;
+        }
+      }
+      ccl_gpu_syncthreads();
+
+      const int warp_prefix = (warp_id > 0u) ? s_warp_totals[warp_id - 1u] : 0;
+      const int tile_total = s_warp_totals[num_warps - 1u];
+      if (idx < max_shaders) {
+        dst_offsets[idx] = carry + warp_prefix + (scan - val);
+      }
+      carry += tile_total;
+
+      if (tile_base + uint(local_size) < max_shaders) {
+        ccl_gpu_syncthreads();
+      }
+    }
+
+    /* Store the number of active states in this partition. */
+    if (local_id == 0) {
+      dst_offsets[max_shaders] = carry;
+    }
+  }
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION end */
+#else
   if (local_id == 0) {
     int offset = 0;
     for (int i = 0; i < max_shaders; i++) {
@@ -89,6 +165,7 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
     /* Store the number of active states in this partition. */
     partition_key_offsets[max_shaders + uint(grid_id) * (max_shaders + 1)] = offset;
   }
+#endif
 }
 
 #ifdef __KERNEL_METAL__
@@ -167,10 +244,32 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
   /* Calculate each partition's global offset from the prefix sum of the active state counts per
    * partition. */
 
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__) && \
+    (__CUDA_ARCH__ >= 700)
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION begin */
+  __shared__ int s_partition_offset;
+  if (local_id < 32) {
+    int sum = 0;
+    const uint stride = max_shaders + 1u;
+    for (uint i = uint(local_id); i < grid_id; i += 32u) {
+      sum += partition_key_offsets[max_shaders + i * stride];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    }
+    if (local_id == 0) {
+      s_partition_offset = sum;
+    }
+  }
+  ccl_gpu_syncthreads();
+  const int partition_offset = s_partition_offset;
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION end */
+#else
   int partition_offset = 0;
   for (uint i = 0; i < grid_id; i++) {
     partition_offset += partition_key_offsets[max_shaders + i * (max_shaders + 1)];
   }
+#endif
 
   ccl_global int *key_offsets = partition_key_offsets + grid_id * (max_shaders + 1);
   for (uint i = local_id; i < max_shaders; i += local_size) {
@@ -196,7 +295,23 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
     ushort kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
       uint key = d_shader_sort_key[state_index] % max_shaders;
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_BEVEL_VARIANT__) && (__CUDA_ARCH__ >= 700)
+      /* BEVEL: BV-WAVEFRONT-SLIM begin */
+      const unsigned int active_mask = __activemask();
+      const unsigned int match_mask = __match_any_sync(active_mask, (unsigned int)key);
+      const unsigned int lane_id = (unsigned int)(local_id & 31u);
+      const int leader = __ffs((int)match_mask) - 1;
+      int base = 0;
+      if ((int)lane_id == leader) {
+        base = atomicAdd(&local_offset[key], __popc(match_mask));
+      }
+      base = __shfl_sync(match_mask, base, leader);
+      const int rank = __popc(match_mask & ((1u << lane_id) - 1u));
+      const int index = base + rank;
+      /* BEVEL: BV-WAVEFRONT-SLIM end */
+#else
       int index = atomic_fetch_and_add_uint32_shared(&local_offset[key], 1);
+#endif
       if (index < num_states_limit) {
         indices[index] = state_index;
       }

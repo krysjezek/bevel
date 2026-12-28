@@ -10,6 +10,9 @@
 #include "RNA_prototypes.hh"
 
 #include "device/device.h"
+/* BEVEL: BV-B3-5 begin */
+#include "device/cpu/device.h"
+/* BEVEL: BV-B3-5 end */
 
 #include "scene/background.h"
 #include "scene/bake.h"
@@ -33,6 +36,27 @@
 #include "util/progress.h"
 #include "util/time.h"
 
+/* BEVEL: BV-B3-5 begin */
+#include "blender/bevel_temporal_bake.h"
+/* BEVEL: BV-B3-5 end */
+/* BEVEL: BV-B3-6 begin */
+#include "blender/bevel_temporal_replay.h"
+/* BEVEL: BV-B3-6 end */
+/* BEVEL: BV-B9-1 begin */
+#include "blender/bevel_pipe_settings.h"
+/* BEVEL: BV-B9-1 end */
+/* BEVEL: BV-B9-2 begin */
+#include "blender/bevel_temporal_overlap.h"
+#include "blender/image.h"
+#include "bvh/bvh.h"
+#include "device/bevel_session_arbiter.h"
+#include "scene/geometry.h"
+#include "scene/image.h"
+#include "scene/particles.h"
+#include "scene/volume.h"
+/* BEVEL: BV-B10-4 */
+#include "scene/bevel_cutout.h"
+/* BEVEL: BV-B9-2 end */
 #include "blender/display_driver.h"
 #include "blender/output_driver.h"
 #include "blender/session.h"
@@ -152,6 +176,10 @@ void BlenderSession::create_session()
       b_v3d, b_rv3d, scene->camera, width, height);
   session->reset(session_params, buffer_params);
 
+  /* BEVEL: BV-B9-1 begin */
+  bevel_pipe_apply_settings();
+  /* BEVEL: BV-B9-1 end */
+
   /* Viewport and preview (as in, material preview) does not do tiled rendering, so can inform
    * engine that no tracking of the tiles state is needed.
    * The offline rendering will make a decision when tile is being written. The penalty of asking
@@ -220,6 +248,10 @@ void BlenderSession::reset_session(blender::Main &b_data, blender::Depsgraph &b_
     return;
   }
 
+  /* BEVEL: BV-B9-1 begin */
+  bevel_pipe_apply_settings();
+  /* BEVEL: BV-B9-1 end */
+
   session->progress.reset();
 
   /* peak memory usage should show current render peak, not peak for all renders
@@ -254,6 +286,12 @@ void BlenderSession::reset_session(blender::Main &b_data, blender::Depsgraph &b_
 
 void BlenderSession::free_session()
 {
+  /* BEVEL: BV-B9-2 begin */
+  /* First: waits for an in-flight park or resume of this session. */
+  bevel_unregister_arbiter();
+  bevel_gpu_parked_.store(false);
+  /* BEVEL: BV-B9-2 end */
+
   if (session) {
     session->cancel(true);
   }
@@ -268,6 +306,190 @@ void BlenderSession::full_buffer_written(string_view filename)
 {
   full_buffer_files_.emplace_back(filename);
 }
+
+/* BEVEL: BV-B3-5 begin */
+Device *BlenderSession::bevel_host_device()
+{
+  if (!bevel_host_device_) {
+    vector<DeviceInfo> cpu_devices;
+    device_cpu_info(cpu_devices);
+    bevel_host_device_ = device_cpu_create(
+        cpu_devices[0], bevel_host_stats_, bevel_host_profiler_, true);
+  }
+  return bevel_host_device_.get();
+}
+
+void BlenderSession::bevel_full_buffer_ready(unique_ptr<RenderBuffers> buffers,
+                                             const DenoiseParams &denoise_params)
+{
+  BevelFullBuffer entry;
+  entry.buffers = std::move(buffers);
+  entry.denoise_params = denoise_params;
+  bevel_full_buffers_.push_back(std::move(entry));
+}
+
+size_t BlenderSession::bevel_full_buffer_bytes() const
+{
+  size_t bytes = 0;
+  for (const BevelFullBuffer &entry : bevel_full_buffers_) {
+    bytes += entry.buffers->buffer.size() * sizeof(float);
+  }
+  return bytes;
+}
+/* BEVEL: BV-B3-5 end */
+
+/* BEVEL: BV-B9-1 begin */
+void BlenderSession::bevel_pipe_apply_settings()
+{
+  if (!session) {
+    return;
+  }
+  /* Read once per call site (create/reset/synchronize/render); all-off in Stock mode. */
+  const BevelPipeSettings settings = bevel_pipe_settings(b_scene);
+  session->bevel_pipe_vram_hygiene = settings.vram_hygiene;
+  if (scene) {
+    scene->image_manager->set_bevel_image_dedupe(settings.image_dedupe); /* BEVEL: BV-B9-3 */
+  }
+  bevel_arbiter_update(settings.auto_evict); /* BEVEL: BV-B9-2 */
+}
+/* BEVEL: BV-B9-1 end */
+
+/* BEVEL: BV-B9-2 begin */
+void BlenderSession::bevel_arbiter_update(const bool auto_evict)
+{
+  if (!auto_evict) {
+    /* The common case (and Stock mode): single branch. */
+    bevel_unregister_arbiter();
+    return;
+  }
+  const bool is_preview = (b_engine.flag & blender::RE_ENGINE_PREVIEW) != 0;
+  const bool discrete = session->device && bevel_pipe_is_discrete_vram(session->device->info);
+  if (!bevel_arbiter_should_register(auto_evict, is_preview, discrete)) {
+    bevel_unregister_arbiter();
+    if (auto_evict && !is_preview && !discrete && !bevel_arbiter_logged_not_discrete_) {
+      LOG_INFO << "Bevel arbiter: "
+               << (session->device ? session->device->info.description : string("no device"))
+               << " has no discrete VRAM, auto-evict does nothing";
+      bevel_arbiter_logged_not_discrete_ = true;
+    }
+    return;
+  }
+  BevelArbiterSession desc;
+  desc.id = this;
+  desc.discrete_vram = true;
+  desc.is_background_f12 = background && b_v3d == nullptr;
+  desc.is_persistent = desc.is_background_f12 && b_render &&
+                       (b_render->mode & blender::R_PERSISTENT_DATA) != 0;
+  desc.device_ids = bevel_arbiter_device_ids(session->device->info);
+  desc.park_gpu = [this]() { bevel_park_gpu_memory(); };
+  desc.resume_gpu = [this]() { bevel_resume_gpu_memory(); };
+  desc.render_job_running = []() { return bevel_blender_render_job_running(); };
+  desc.pending_work = [this]() { return bevel_arbiter_pending_work(); };
+  BevelSessionArbiter::instance().register_session(desc);
+  bevel_arbiter_registered_ = true;
+}
+
+void BlenderSession::bevel_unregister_arbiter()
+{
+  if (bevel_arbiter_registered_) {
+    BevelSessionArbiter::instance().unregister_session(this);
+    bevel_arbiter_registered_ = false;
+  }
+}
+
+bool BlenderSession::bevel_arbiter_pending_work() const
+{
+  return !bevel_full_buffers_.empty() || BevelTemporalOverlap::get().armed();
+}
+
+void BlenderSession::bevel_park_gpu_memory()
+{
+  if (!session || !scene || !session->device) {
+    return;
+  }
+  const thread_scoped_lock scene_lock(scene->mutex);
+  if (bevel_gpu_parked_.load()) {
+    return;
+  }
+  Device *device = session->device.get();
+  const size_t used_before = session->stats.mem_used;
+
+  /* The BVHs (OptiX: queued as delayed frees, flushed below). The CPU scene and the sync stay, so
+   * the next F12 resumes without re-syncing Blender. */
+  scene->bvh.reset();
+  for (Geometry *geom : scene->geometry) {
+    if (geom) {
+      geom->bvh.reset();
+    }
+  }
+  /* BEVEL: BV-B10-4 begin */
+  /* Fast Cut-Out Shadows: free resident lookup tables and cached grids on GPU park. */
+  size_t bevel_cutout_freed = 0;
+  if (scene->bevel_cutout) {
+    bevel_cutout_freed = scene->bevel_cutout->park_free(device, &scene->dscene);
+  }
+  /* BEVEL: BV-B10-4 end */
+  scene->geometry_manager->device_free(device, &scene->dscene, true);
+  scene->object_manager->device_free(device, &scene->dscene, true);
+  scene->light_manager->device_free(device, &scene->dscene);
+  scene->particle_system_manager->device_free(device, &scene->dscene);
+  scene->volume_manager->device_free(&scene->dscene);
+  /* Packed and generated images too: the Blender loader
+   * re-reads the Blender image (its packed file or generated buffer) in `builtin_images_load` of
+   * the next frame. Other builtin loaders (point density, sky) are kept. */
+  const ImageManager::BevelParkCounts images = scene->image_manager->bevel_park_device_memory(
+      scene, [](ImageLoader &loader) {
+        BlenderImageLoader *blender_loader = dynamic_cast<BlenderImageLoader *>(&loader);
+        if (blender_loader == nullptr) {
+          return false;
+        }
+        /* Re-check on reload whether to free Blender's buffers. */
+        blender_loader->bevel_reload_after_park = true;
+        return true;
+      });
+
+  /* The Part 1a transient allowlist (render buffers, path states, scratch; never the denoiser),
+   * idle persistent OIDN GPU cache, and delayed device frees. */
+  const BevelPipeFreedBytes freed = session->bevel_pipe_park_transient();
+
+  bevel_gpu_parked_.store(true);
+  const size_t used_after = session->stats.mem_used;
+  LOG_INFO << "Bevel arbiter: parked idle F12 session (freed "
+           << ((used_before > used_after ? used_before - used_after : 0) >> 20)
+           << " MiB of device memory: " << images.images << " images (" << images.builtin
+           << " packed/generated, " << images.tiled << " tiled; " << images.tile_descriptors
+           << " tile descriptors), " << (freed.total() >> 20)
+           << " MiB transient buffers; denoiser kept)";
+  /* BEVEL: BV-B10-4 */
+  LOG_INFO << "Bevel arbiter: parked cut-out memory " << bevel_cutout_freed << " bytes";
+}
+
+void BlenderSession::bevel_resume_gpu_memory()
+{
+  if (!session || !scene) {
+    return;
+  }
+  const thread_scoped_lock scene_lock(scene->mutex);
+  if (!bevel_gpu_parked_.load()) {
+    return;
+  }
+  for (Geometry *geom : scene->geometry) {
+    if (geom) {
+      geom->need_update_bvh_for_offset = true;
+    }
+  }
+  scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
+  scene->object_manager->tag_update(scene, ObjectManager::UPDATE_ALL);
+  scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+  /* The park freed the background importance map too. */
+  scene->light_manager->need_update_background = true;
+  scene->particle_system_manager->tag_update(scene);
+  scene->volume_manager->tag_update();
+  scene->image_manager->tag_update();
+  bevel_gpu_parked_.store(false);
+  LOG_INFO << "Bevel arbiter: resumed parked F12 session (scene re-uploads this frame)";
+}
+/* BEVEL: BV-B9-2 end */
 
 static void add_cryptomatte_layer(blender::RenderResult &b_rr, string name, string manifest)
 {
@@ -341,6 +563,22 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
     return;
   }
 
+  /* BEVEL: BV-B9-1 begin */
+  bevel_pipe_apply_settings();
+  session->bevel_pipe_frame_begin((b_render->mode & blender::R_PERSISTENT_DATA) != 0);
+  /* BEVEL: BV-B9-1 end */
+  /* BEVEL: BV-B9-2 begin */
+  /* Active from here to `render_frame_finish`; a parked session resumes (re-uploads this frame).
+   * The direct resume covers a session parked before the switch was turned off. */
+  if (bevel_arbiter_registered_ && background && !b_v3d) {
+    BevelSessionArbiter::instance().notify_f12_begin(
+        this, (b_render->mode & blender::R_PERSISTENT_DATA) != 0);
+  }
+  if (bevel_gpu_parked_.load()) {
+    bevel_resume_gpu_memory();
+  }
+  /* BEVEL: BV-B9-2 end */
+
   /* Create driver to write out render results. */
   ensure_display_driver_if_needed();
   session->set_output_driver(make_unique<BlenderOutputDriver>(b_engine));
@@ -371,6 +609,29 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
   /* Compute render passes and film settings. */
   sync->sync_render_passes(*b_rlay, b_view_layer);
 
+  /* BEVEL: BV-B3-5 begin */
+  /* Temporal bake: the passes the records need and the bake output driver. */
+  if (!bevel_temporal_bake_) {
+    bevel_temporal_bake_ = make_unique<BevelTemporalBake>();
+  }
+  bevel_temporal_bake_->setup_layer(
+      *sync, scene, b_engine, *b_data, *b_scene, b_view_layer, background, session_params);
+  if (bevel_temporal_bake_->use_bake_driver()) {
+    session->set_output_driver(make_unique<BevelTemporalBakeDriver>(
+        make_unique<BlenderOutputDriver>(b_engine), *session, *bevel_temporal_bake_));
+  }
+  /* BEVEL: BV-B3-5 end */
+
+  /* BEVEL: BV-B3-6 begin */
+  /* Temporal replay: decided once per layer, while `b_view_layer` is valid. */
+  if (!bevel_temporal_replay_) {
+    bevel_temporal_replay_ = make_unique<BevelTemporalReplay>();
+  }
+  BevelTemporalMode bevel_replay_mode = BEVEL_TEMPORAL_STABLE;
+  const bool bevel_replay = bevel_temporal_replay_->setup_layer(
+      *this, b_view_layer, session_params, &bevel_replay_mode);
+  /* BEVEL: BV-B3-6 end */
+
   const int num_views = b_rr->views.count();
 
   for (const auto [view_index, b_view] : b_rr->views.enumerate()) {
@@ -381,6 +642,31 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
 
     /* set the current view */
     RE_engine_active_view_set(&b_engine, b_rview_name.c_str());
+
+    /* BEVEL: BV-B3-6 begin */
+    /* Temporal replay: the view comes from its records and the stock full-buffer output path;
+     * nothing is synchronized or path traced. */
+    if (bevel_replay) {
+      string error;
+      if (!bevel_temporal_replay_view(*this,
+                                      *session,
+                                      b_rlay_name,
+                                      b_rview_name,
+                                      b_scene->r.cfra,
+                                      bevel_replay_mode,
+                                      &error))
+      {
+        /* BEVEL: BV-B3-10: a cancel (Esc during a view's denoise) stops as a cancelled render
+         * does, without an error. */
+        if (!session->progress.get_cancel()) {
+          session->progress.set_error(error);
+          check_and_report_session_error();
+        }
+        break;
+      }
+      continue;
+    }
+    /* BEVEL: BV-B3-6 end */
 
     /* Force update in this case, since the camera transform on each frame changes
      * in different views. This could be optimized by somehow storing the animated
@@ -435,6 +721,11 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
       effective_session_params.samples = samples;
     }
 
+    /* BEVEL: BV-B3-5 begin */
+    /* `b_view_layer` may be freed by now (`free_blender_memory_if_possible`). */
+    bevel_temporal_bake_->capture_view(scene, b_rlay_name);
+    /* BEVEL: BV-B3-5 end */
+
     /* Update session itself. */
     session->reset(effective_session_params, buffer_params);
 
@@ -445,6 +736,13 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
 
     session->start();
     session->wait();
+
+    /* BEVEL: BV-B5-7 begin */
+    /* The temporal overlap worker's denoises run on this session between bake frames. */
+    if (bevel_temporal_bake_->use_bake_driver() && !session->progress.get_cancel()) {
+      bevel_temporal_overlap_serve(*session, true);
+    }
+    /* BEVEL: BV-B5-7 end */
 
     if ((b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && background && print_render_stats) {
       RenderStats stats;
@@ -458,7 +756,16 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
   }
 
   /* add metadata */
-  stamp_view_layer_metadata(scene, b_rlay_name);
+  /* BEVEL: BV-B3-7 begin */
+  /* Temporal replay: the scene was never synchronized, so the metadata comes from the records.
+   * Otherwise the stock call, unchanged. */
+  if (bevel_replay) {
+    bevel_temporal_replay_->stamp_metadata(*this, b_rlay_name);
+  }
+  else {
+    stamp_view_layer_metadata(scene, b_rlay_name);
+  }
+  /* BEVEL: BV-B3-7 end */
 
   /* free result without merging */
   RE_engine_end_result(&b_engine, b_rr, true, false, false);
@@ -490,7 +797,27 @@ void BlenderSession::render_frame_finish()
     session->device_free();
   }
 
+  /* BEVEL: BV-B3-5 begin */
+  /* Replayed frames held in memory, before any file (a replay writes files only past its memory
+   * budget). */
+  bool bevel_failed = false;
+  for (BevelFullBuffer &entry : bevel_full_buffers_) {
+    session->bevel_process_full_buffer(*entry.buffers, entry.denoise_params);
+    entry.buffers.reset();
+    if (check_and_report_session_error()) {
+      bevel_failed = true;
+      break;
+    }
+  }
+  bevel_full_buffers_.clear();
+  /* BEVEL: BV-B3-5 end */
+
   for (const string_view filename : full_buffer_files_) {
+    /* BEVEL: BV-B3-5 begin */
+    if (bevel_failed) {
+      break;
+    }
+    /* BEVEL: BV-B3-5 end */
     session->process_full_buffer_from_disk(filename);
     if (check_and_report_session_error()) {
       break;
@@ -518,6 +845,20 @@ void BlenderSession::render_frame_finish()
   /* All the files are handled.
    * Clear the list so that this session can be re-used by Persistent Data. */
   full_buffer_files_.clear();
+
+  /* BEVEL: BV-B9-1 begin */
+  /* Persistent Data VRAM hygiene, last: after the in-memory frames, the full-buffer files and
+   * their removal. Frees transient buffers under VRAM pressure; never the denoiser. */
+  session->bevel_pipe_frame_end((b_render->mode & blender::R_PERSISTENT_DATA) != 0);
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-B9-2 begin */
+  /* Idle from now, after Block 3's in-memory frames and the Part 1a frame end. */
+  if (bevel_arbiter_registered_ && background && !b_v3d) {
+    BevelSessionArbiter::instance().notify_f12_idle(
+        this, (b_render->mode & blender::R_PERSISTENT_DATA) != 0);
+  }
+  /* BEVEL: BV-B9-2 end */
 }
 
 static bool bake_setup_pass(Scene *scene, const string &bake_type, const int bake_filter)
@@ -784,6 +1125,10 @@ void BlenderSession::synchronize(blender::Depsgraph &b_depsgraph_)
     create_session();
   }
 
+  /* BEVEL: BV-B9-1 begin */
+  bevel_pipe_apply_settings();
+  /* BEVEL: BV-B9-1 end */
+
   ensure_display_driver_if_needed();
 
   /* increase samples and render time, but never decrease */
@@ -799,6 +1144,13 @@ void BlenderSession::synchronize(blender::Depsgraph &b_depsgraph_)
     tag_update();
     return;
   }
+
+  /* BEVEL: BV-B9-2 begin */
+  /* A rendered viewport syncing parks the idle F12 Persistent Data sessions. */
+  if (bevel_arbiter_registered_) {
+    BevelSessionArbiter::instance().notify_viewport_active(this);
+  }
+  /* BEVEL: BV-B9-2 end */
 
   /* try to acquire mutex. if we don't want to or can't, come back later */
   if (!session->ready_to_reset() || !session->scene->mutex.try_lock()) {
@@ -908,6 +1260,13 @@ void BlenderSession::view_pause(const bool pause)
 
 void BlenderSession::view_draw(const int w, const int h)
 {
+  /* BEVEL: BV-B9-2 begin */
+  /* A park refused by the grace window at this viewport's sync is retried on its redraws. */
+  if (bevel_arbiter_registered_) {
+    BevelSessionArbiter::instance().poll_deferred();
+  }
+  /* BEVEL: BV-B9-2 end */
+
   /* Update navigating state. */
   const bool dimensions_changed = (width != w || height != h || pixelsize != blender::U.pixelsize);
   const bool is_navigating = region_view3d_navigating_or_transforming(b_rv3d) ||

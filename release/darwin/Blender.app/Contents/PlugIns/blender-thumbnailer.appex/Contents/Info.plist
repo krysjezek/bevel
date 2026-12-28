@@ -6,12 +6,14 @@
 		<string>en</string>
 		<key>CFBundleName</key>
 		<string>blender-thumbnailer</string>
+		<!-- BEVEL: F0 begin -->
 		<key>CFBundleDisplayName</key>
-		<string>Blender Thumbnailer</string>
+		<string>${MACOSX_BUNDLE_BUNDLE_NAME} Thumbnailer</string>
 		<key>CFBundleExecutable</key>
 		<string>blender-thumbnailer</string>
 		<key>CFBundleIdentifier</key>
-		<string>org.blenderfoundation.blender.thumbnailer</string>
+		<string>${MACOSX_BUNDLE_GUI_IDENTIFIER}.thumbnailer</string>
+		<!-- BEVEL: F0 end -->
 		<key>CFBundleInfoDictionaryVersion</key>
 		<string>6.0</string>
 		<key>CFBundlePackageType</key>
@@ -24,8 +26,10 @@
 		<string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
 		<key>CFBundleVersion</key>
 		<string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+		<!-- BEVEL: F0 begin -->
 		<key>CFBundleGetInfoString</key>
-		<string>${MACOSX_BUNDLE_LONG_VERSION_STRING}, Blender Foundation</string>
+		<string>${MACOSX_BUNDLE_LONG_VERSION_STRING}, ${MACOSX_BUNDLE_COPYRIGHT}</string>
+		<!-- BEVEL: F0 end -->
 		<key>LSMinimumSystemVersion</key>
 		<string>13.0</string>
 		<key>NSExtension</key>

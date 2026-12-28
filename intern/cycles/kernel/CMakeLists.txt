@@ -11,6 +11,9 @@ set(INC_SYS
 )
 
 set(SRC_KERNEL_DEVICE_GPU_HEADERS
+  # BEVEL: BV-B10-2 begin
+  device/gpu/bevel_cutout_kernels.h
+  # BEVEL: BV-B10-2 end
   device/gpu/block_sizes.h
   device/gpu/image.h
   device/gpu/kernel.h
@@ -22,6 +25,9 @@ set(SRC_KERNEL_DEVICE_GPU_HEADERS
 
 set(SRC_KERNEL_CLOSURE_HEADERS
   closure/alloc.h
+  # BEVEL: BV-LT03 begin
+  closure/bevel_glass_shadow.h
+  # BEVEL: BV-LT03 end
   closure/bsdf.h
   closure/bsdf_ashikhmin_velvet.h
   closure/bsdf_burley.h
@@ -55,6 +61,9 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/aov.h
   svm/attribute.h
   svm/bevel.h
+  # BEVEL: BV-MAT08 begin
+  svm/bevel_round_edges.h
+  # BEVEL: BV-MAT08 end
   svm/blackbody.h
   svm/boolean_math.h
   svm/bump.h
@@ -127,6 +136,20 @@ endif()
 
 set(SRC_KERNEL_GEOM_HEADERS
   geom/attribute.h
+  # BEVEL: BV-B10-2 begin
+  geom/bevel_cutout_bake.h
+  geom/bevel_cutout_bake_image.h
+  # BEVEL: BV-B10-2 end
+  # BEVEL: BV-B10-3 begin
+  geom/bevel_cutout_lookup.h
+  geom/bevel_cutout_state.h
+  # BEVEL: BV-B10-3 end
+  # BEVEL: BV-GLASS-SHADOW begin
+  geom/bevel_glass_shadow.h
+  # BEVEL: BV-GLASS-SHADOW end
+  # BEVEL: Phase 5B begin
+  geom/bevel_geom_compact.h
+  # BEVEL: Phase 5B end
   geom/curve.h
   geom/curve_intersect.h
   geom/geom_intersect.h
@@ -173,6 +196,16 @@ set(SRC_KERNEL_CAMERA_HEADERS
 set(SRC_KERNEL_FILM_HEADERS
   film/adaptive_sampling.h
   film/aov_passes.h
+  # BEVEL: BV-B2-1 begin
+  film/bevel_denoising_math.h
+  film/bevel_denoising_passes.h
+  # BEVEL: BV-B2-1 end
+  # BEVEL: Phase 5A begin
+  film/bevel_smart_clamp.h
+  # BEVEL: Phase 5A end
+  # BEVEL: Phase 7B begin
+  film/bevel_smart_upscale.h
+  # BEVEL: Phase 7B end
   film/data_passes.h
   film/denoising_passes.h
   film/volume_guiding_denoise.h
@@ -183,6 +216,16 @@ set(SRC_KERNEL_FILM_HEADERS
 )
 
 set(SRC_KERNEL_INTEGRATOR_HEADERS
+  # BEVEL: BV-TURBO-TRANSPORT begin
+  integrator/bevel_turbo_transport.h
+  # BEVEL: BV-TURBO-TRANSPORT end
+  # BEVEL: Phase 4A begin
+  integrator/bevel_adaptive_sampling.h
+  integrator/bevel_shadow_direct.h
+  # BEVEL: Phase 4A end
+  # BEVEL: Phase 12 begin
+  integrator/bevel_bg_direct.h
+  # BEVEL: Phase 12 end
   integrator/displacement_shader.h
   integrator/init_from_bake.h
   integrator/init_from_camera.h
@@ -220,6 +263,12 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
 set(SRC_KERNEL_LIGHT_HEADERS
   light/area.h
   light/background.h
+  # BEVEL: BV-LT04 begin
+  light/bevel_lt04.h
+  # BEVEL: BV-LT04 end
+  # BEVEL: BV-LIGHT-FAST begin
+  light/bevel_light_fast.h
+  # BEVEL: BV-LIGHT-FAST end
   light/common.h
   light/distribution.h
   light/light.h
@@ -256,6 +305,10 @@ set(SRC_KERNEL_UTIL_HEADERS
 set(SRC_KERNEL_TYPES_HEADERS
   constants.h
   data_arrays.h
+  # BEVEL: BV-B10-3
+  bevel_data_arrays.h
+  # BEVEL: Phase 2C
+  bevel_shader_flags.h
   data_template.h
   features.h
   globals.h

@@ -597,7 +597,13 @@ static void wm_window_title_text(wmWindowManager *wm,
       }
     }
     else {
+      /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+      win_title.append(StringRef("Bevel"));
+#else
       win_title.append(StringRef("Blender"));
+#endif
+      /* BEVEL: F0 end */
     }
     return;
   }
@@ -691,8 +697,16 @@ static void wm_window_title_text(wmWindowManager *wm,
   /* If a project is active, display its name. */
   wm_window_title_project_append(win_title);
 
+  /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+  win_title.append(StringRef(" — Bevel 0.1 (Blender "));
+  win_title.append(StringRef(BKE_blender_version_string_compact()));
+  win_title.push_back(')');
+#else
   win_title.append(StringRef(" — Blender "));
   win_title.append(StringRef(BKE_blender_version_string()));
+#endif
+  /* BEVEL: F0 end */
 }
 
 static void wm_window_title_state_refresh(wmWindowManager *wm, wmWindow *win)

@@ -4,10 +4,14 @@
 
 #include "shader_nodes.h"
 
+#include "device/device.h"
+
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/types.h"
 #include "kernel/types.h"
 
+#include "scene/bake.h"
+#include "scene/camera.h"
 #include "scene/constant_fold.h"
 #include "scene/film.h"
 #include "scene/image.h"
@@ -39,10 +43,184 @@
 #include "kernel/svm/ramp_util.h"
 
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: BV-SVM-OPT begin */
+static inline bool bevel_svm_opt_enabled(const Scene *scene)
+{
+  return scene != nullptr && scene->integrator != nullptr &&
+         scene->integrator->get_bevel_enabled() && scene->shader_manager != nullptr &&
+         !scene->shader_manager->use_osl();
+}
+/* BEVEL: BV-SVM-OPT end */
+/* BEVEL: BV-SVM-OPT-P2 begin */
+static inline bool bevel_scene_uses_stock_only_kernel(const Scene *scene)
+{
+  if (scene == nullptr) {
+    return false;
+  }
+  const bool is_baking = (scene->bake_manager != nullptr && scene->bake_manager->get_baking());
+  const bool has_osl_camera = (scene->camera != nullptr &&
+                               (scene->camera->get_camera_type() == CAMERA_CUSTOM ||
+                                !scene->camera->script_name.empty()));
+  const bool use_osl_shading = (scene->shader_manager != nullptr &&
+                                scene->shader_manager->use_osl());
+  return is_baking || has_osl_camera || use_osl_shading;
+}
+
+static inline bool bevel_device_type_supports_principled_simple(const DeviceType type)
+{
+  return type == DEVICE_CPU || type == DEVICE_CUDA || type == DEVICE_OPTIX;
+}
+
+static inline bool bevel_device_supports_principled_simple(const Device *dev)
+{
+  const char *disable_env = std::getenv("BEVEL_DISABLE_PRINCIPLED_SIMPLE");
+  if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) {
+    return false;
+  }
+  if (dev == nullptr) {
+    return true;
+  }
+  if (bevel_device_type_supports_principled_simple(dev->info.type)) {
+    return true;
+  }
+  if (dev->info.type == DEVICE_MULTI) {
+    if (dev->info.multi_devices.empty()) {
+      return false;
+    }
+    for (const DeviceInfo &sub : dev->info.multi_devices) {
+      if (!bevel_device_type_supports_principled_simple(sub.type)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+static inline float bevel_map_range_smootherstep(const float edge0, const float edge1, float x)
+{
+  x = clamp(safe_divide((x - edge0), (edge1 - edge0)), 0.0f, 1.0f);
+  return x * x * x * (x * (x * 6.0f - 15.0f) + 10.0f);
+}
+
+/* Conservative static check: returns true only when `out` is mathematically guaranteed to emit
+ * non-negative float/RGB components (>= 0.0f). Used by BV-SVM-OPT so optimizations that bypass
+ * a runtime `max(c, 0.0f)` clamp (Principled pure-diffuse lowering, HSV identity bypass) never
+ * leak negative values from arbitrary linked nodes (e.g. Math Subtract, Attribute, EXR Image). */
+static bool bevel_output_is_provably_nonnegative(const ShaderOutput *out, const int depth = 0)
+{
+  if (out == nullptr || out->parent == nullptr || depth > 8) {
+    return false;
+  }
+  const ShaderNode *node = out->parent;
+  if (node->type == ColorNode::get_node_type()) {
+    const float3 v = static_cast<const ColorNode *>(node)->get_value();
+    return isfinite_safe(v) && v.x >= 0.0f && v.y >= 0.0f && v.z >= 0.0f;
+  }
+  if (node->type == ValueNode::get_node_type()) {
+    const float v = static_cast<const ValueNode *>(node)->get_value();
+    return isfinite_safe(v) && v >= 0.0f;
+  }
+  if (node->type == NoiseTextureNode::get_node_type()) {
+    const NoiseTextureNode *n = static_cast<const NoiseTextureNode *>(node);
+    return n->get_use_normalize() && n->get_type() == NODE_NOISE_FBM;
+  }
+  if (node->type == WhiteNoiseTextureNode::get_node_type() ||
+      node->type == GradientTextureNode::get_node_type() ||
+      node->type == WaveTextureNode::get_node_type() ||
+      node->type == MagicTextureNode::get_node_type())
+  {
+    return true;
+  }
+  if (node->type == VoronoiTextureNode::get_node_type()) {
+    return out->name() == "Color";
+  }
+  if (node->type == HSVNode::get_node_type()) {
+    return true;
+  }
+  if (node->type == MathNode::get_node_type()) {
+    return static_cast<const MathNode *>(node)->get_use_clamp();
+  }
+  if (node->type == ClampNode::get_node_type()) {
+    const ClampNode *c = static_cast<const ClampNode *>(node);
+    const ShaderInput *min_in = const_cast<ClampNode *>(c)->input("Min");
+    const ShaderInput *max_in = const_cast<ClampNode *>(c)->input("Max");
+    return min_in && max_in && min_in->link == nullptr && max_in->link == nullptr &&
+           c->get_min() >= 0.0f && c->get_max() >= 0.0f;
+  }
+  if (node->type == MapRangeNode::get_node_type()) {
+    const MapRangeNode *m = static_cast<const MapRangeNode *>(node);
+    const ShaderInput *to_min_in = const_cast<MapRangeNode *>(m)->input("To Min");
+    const ShaderInput *to_max_in = const_cast<MapRangeNode *>(m)->input("To Max");
+    return m->get_clamp() && to_min_in && to_max_in && to_min_in->link == nullptr &&
+           to_max_in->link == nullptr && m->get_to_min() >= 0.0f && m->get_to_max() >= 0.0f;
+  }
+  if (node->type == MixNode::get_node_type()) {
+    return static_cast<const MixNode *>(node)->get_use_clamp();
+  }
+  if (node->type == MixColorNode::get_node_type()) {
+    return static_cast<const MixColorNode *>(node)->get_use_clamp_result();
+  }
+  if (node->type == RGBRampNode::get_node_type()) {
+    const RGBRampNode *r = static_cast<const RGBRampNode *>(node);
+    if (out->name() == "Alpha") {
+      for (const float a : r->get_ramp_alpha()) {
+        if (!isfinite_safe(a) || a < 0.0f) {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (const packed_float3 &pc : r->get_ramp()) {
+      const float3 c = float3(pc);
+      if (!isfinite_safe(c) || c.x < 0.0f || c.y < 0.0f || c.z < 0.0f) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (node->shader_node_type() == NODE_CONVERT) {
+    ConvertNode *cvt = const_cast<ConvertNode *>(static_cast<const ConvertNode *>(node));
+    if (!cvt->inputs.empty() && cvt->inputs[0]->link != nullptr &&
+        (cvt->convert_type() == NODE_CONVERT_FV || cvt->convert_type() == NODE_CONVERT_NONE))
+    {
+      return bevel_output_is_provably_nonnegative(cvt->inputs[0]->link, depth + 1);
+    }
+  }
+  return false;
+}
+/* BEVEL: BV-SVM-OPT-P2 end */
+
+/* BEVEL: BV-MAT08 begin */
+static inline bool bevel_mat08_device_supported(const Device *dev)
+{
+  if (dev == nullptr) {
+    return true;
+  }
+  if (bevel_device_type_supports_principled_simple(dev->info.type)) {
+    return true;
+  }
+  if (dev->info.type == DEVICE_MULTI) {
+    if (dev->info.multi_devices.empty()) {
+      return false;
+    }
+    for (const DeviceInfo &sub : dev->info.multi_devices) {
+      if (!bevel_device_type_supports_principled_simple(sub.type)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+/* BEVEL: BV-MAT08 end */
 
 /* Texture Mapping */
 
@@ -428,7 +606,10 @@ void ImageTextureNode::update_images(const SVMCompiler &compiler)
   }
 
   const ImageMetaData metadata = handle.metadata(compiler.progress);
-  if (metadata.has_tiles_and_mipmaps && compiler.scene->image_manager->get_use_texture_cache()) {
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming */
+  if (metadata.has_tiles_and_mipmaps &&
+      compiler.scene->image_manager->get_use_texture_cache_for_derivatives())
+  {
     set_need_derivatives();
   }
 }
@@ -626,7 +807,10 @@ void EnvironmentTextureNode::update_images(const SVMCompiler &compiler)
   }
 
   const ImageMetaData metadata = handle.metadata(compiler.progress);
-  if (metadata.has_tiles_and_mipmaps && compiler.scene->image_manager->get_use_texture_cache()) {
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming */
+  if (metadata.has_tiles_and_mipmaps &&
+      compiler.scene->image_manager->get_use_texture_cache_for_derivatives())
+  {
     set_need_derivatives();
   }
 }
@@ -1869,12 +2053,122 @@ void MappingNode::constant_fold(const ConstantFolder &folder)
     folder.make_constant(result);
   }
   else {
+    /* BEVEL: P15-B5b begin */
+    if (bevel_svm_opt_enabled(folder.scene)) {
+      ShaderInput *vector_in = input("Vector");
+      ShaderInput *location_in = input("Location");
+      ShaderInput *rotation_in = input("Rotation");
+      ShaderInput *scale_in = input("Scale");
+
+      /* Lossless identity MappingNode fold for POINT / TEXTURE / VECTOR (never NORMAL, since
+       * NODE_MAPPING_TYPE_NORMAL always normalizes its input even at identity transform). */
+      const bool identity_location = (mapping_type == NODE_MAPPING_TYPE_VECTOR) ||
+                                     (location_in->link == nullptr && location == zero_float3());
+      if (mapping_type != NODE_MAPPING_TYPE_NORMAL && identity_location &&
+          rotation_in->link == nullptr && rotation == zero_float3() &&
+          scale_in->link == nullptr && scale == one_float3())
+      {
+        folder.try_bypass_or_make_constant(vector_in);
+        return;
+      }
+
+      /* Lossless unlinked zero-vector shortcuts when transform inputs are linked:
+       * - VECTOR / NORMAL always evaluate to (0, 0, 0) for vector == 0.
+       * - POINT evaluates to `location` directly for vector == 0.
+       * - TEXTURE with unlinked zero `location` evaluates to (0, 0, 0) for vector == 0. */
+      if (vector_in->link == nullptr && vector == zero_float3()) {
+        if (mapping_type == NODE_MAPPING_TYPE_VECTOR || mapping_type == NODE_MAPPING_TYPE_NORMAL) {
+          folder.make_zero();
+          return;
+        }
+        if (mapping_type == NODE_MAPPING_TYPE_POINT) {
+          folder.try_bypass_or_make_constant(location_in);
+          return;
+        }
+        if (mapping_type == NODE_MAPPING_TYPE_TEXTURE && location_in->link == nullptr &&
+            location == zero_float3())
+        {
+          folder.make_zero();
+          return;
+        }
+      }
+    }
+    /* BEVEL: P15-B5b end */
     folder.fold_mapping(mapping_type);
   }
 }
 
 void MappingNode::compile(SVMCompiler &compiler)
 {
+  /* BEVEL: P15-B5b begin */
+  /* Precompute constant-parameter affine MappingNode (POINT / TEXTURE / VECTOR) into a compact
+   * 3x4 `NODE_TEXTURE_MAPPING` (eliminating runtime `euler_to_transform` 6x trig, switch, and
+   * division while preserving exact `float3` and `dual3` derivative semantics).
+   * `NODE_MAPPING_TYPE_NORMAL` is never lowered because it requires post-transform normalization.
+   */
+  if (bevel_svm_opt_enabled(compiler.scene) && mapping_type != NODE_MAPPING_TYPE_NORMAL) {
+    ShaderInput *vector_in = input("Vector");
+    ShaderInput *location_in = input("Location");
+    ShaderInput *rotation_in = input("Rotation");
+    ShaderInput *scale_in = input("Scale");
+    if (vector_in->link != nullptr && SocketType::is_float3(vector_in->link->type()) &&
+        location_in->link == nullptr && rotation_in->link == nullptr &&
+        scale_in->link == nullptr && isfinite_safe(location) && isfinite_safe(rotation) &&
+        isfinite_safe(scale))
+    {
+      const Transform rot = euler_to_transform(rotation);
+      Transform tfm = transform_identity();
+      bool can_lower = true;
+      if (mapping_type == NODE_MAPPING_TYPE_POINT) {
+        tfm.x = make_float4(rot.x.x * scale.x, rot.x.y * scale.y, rot.x.z * scale.z, location.x);
+        tfm.y = make_float4(rot.y.x * scale.x, rot.y.y * scale.y, rot.y.z * scale.z, location.y);
+        tfm.z = make_float4(rot.z.x * scale.x, rot.z.y * scale.y, rot.z.z * scale.z, location.z);
+      }
+      else if (mapping_type == NODE_MAPPING_TYPE_VECTOR) {
+        tfm.x = make_float4(rot.x.x * scale.x, rot.x.y * scale.y, rot.x.z * scale.z, 0.0f);
+        tfm.y = make_float4(rot.y.x * scale.x, rot.y.y * scale.y, rot.y.z * scale.z, 0.0f);
+        tfm.z = make_float4(rot.z.x * scale.x, rot.z.y * scale.y, rot.z.z * scale.z, 0.0f);
+      }
+      else if (mapping_type == NODE_MAPPING_TYPE_TEXTURE) {
+        const float3 inv_scale = make_float3(scale.x != 0.0f ? 1.0f / scale.x : 0.0f,
+                                             scale.y != 0.0f ? 1.0f / scale.y : 0.0f,
+                                             scale.z != 0.0f ? 1.0f / scale.z : 0.0f);
+        if (!isfinite_safe(inv_scale)) {
+          can_lower = false;
+        }
+        else {
+          const float3 rx = make_float3(rot.x.x, rot.y.x, rot.z.x);
+          const float3 ry = make_float3(rot.x.y, rot.y.y, rot.z.y);
+          const float3 rz = make_float3(rot.x.z, rot.y.z, rot.z.z);
+          const float tx = (location == zero_float3()) ? 0.0f : (-dot(rx, location) * inv_scale.x);
+          const float ty = (location == zero_float3()) ? 0.0f : (-dot(ry, location) * inv_scale.y);
+          const float tz = (location == zero_float3()) ? 0.0f : (-dot(rz, location) * inv_scale.z);
+          tfm.x = make_float4(rx.x * inv_scale.x, rx.y * inv_scale.x, rx.z * inv_scale.x, tx);
+          tfm.y = make_float4(ry.x * inv_scale.y, ry.y * inv_scale.y, ry.z * inv_scale.y, ty);
+          tfm.z = make_float4(rz.x * inv_scale.z, rz.y * inv_scale.z, rz.z * inv_scale.z, tz);
+        }
+      }
+      else {
+        can_lower = false;
+      }
+
+      if (can_lower && isfinite_safe(tfm.x) && isfinite_safe(tfm.y) && isfinite_safe(tfm.z)) {
+        const SVMStackOffset out_offset = compiler.output("Vector");
+        if (out_offset != SVM_STACK_INVALID) {
+          const SVMStackOffset vec_offset = compiler.stack_assign(vector_in);
+          compiler.add_node(this,
+                            NODE_TEXTURE_MAPPING,
+                            SVMNodeTextureMapping{
+                                .vec_offset = vec_offset,
+                                .out_offset = out_offset,
+                                .tfm = tfm,
+                            });
+          return;
+        }
+      }
+    }
+  }
+  /* BEVEL: P15-B5b end */
   compiler.add_node(this,
                     NODE_MAPPING,
                     SVMNodeMapping{
@@ -2303,6 +2597,13 @@ void MetallicBsdfNode::simplify_settings(Scene * /* scene */)
 
 void MetallicBsdfNode::compile(SVMCompiler &compiler)
 {
+  /* BEVEL: Phase 13 begin */
+  if (input("Thin Film Thickness")->link != nullptr ||
+      thin_film_thickness > THINFILM_THICKNESS_CUTOFF)
+  {
+    compiler.bevel_record_principled_lobes(BEVEL_PRINCIPLED_LOBE_THIN_FILM);
+  }
+  /* BEVEL: Phase 13 end */
   compiler.add_bsdf_node(
       SVMNodeClosureBsdf{
           .closure_type = fresnel_type,
@@ -2480,6 +2781,13 @@ void GlassBsdfNode::simplify_settings(Scene * /* scene */)
 
 void GlassBsdfNode::compile(SVMCompiler &compiler)
 {
+  /* BEVEL: Phase 13 begin */
+  if (input("Thin Film Thickness")->link != nullptr ||
+      thin_film_thickness > THINFILM_THICKNESS_CUTOFF)
+  {
+    compiler.bevel_record_principled_lobes(BEVEL_PRINCIPLED_LOBE_THIN_FILM);
+  }
+  /* BEVEL: Phase 13 end */
   closure = distribution;
   BsdfNode::compile(compiler,
                     SVMNodeGlassBsdfData{
@@ -2745,7 +3053,7 @@ PrincipledBsdfNode::PrincipledBsdfNode() : BsdfBaseNode(get_node_type())
   distribution = CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID;
 }
 
-void PrincipledBsdfNode::simplify_settings(Scene * /* scene */)
+void PrincipledBsdfNode::simplify_settings(Scene *scene)
 {
   if (!has_surface_emission()) {
     /* Emission will be zero, so optimize away any connected emission input. */
@@ -2771,6 +3079,13 @@ void PrincipledBsdfNode::simplify_settings(Scene * /* scene */)
     disconnect_unused_input("Coat IOR");
     disconnect_unused_input("Coat Roughness");
     disconnect_unused_input("Coat Tint");
+    /* BEVEL: BV-SVM-OPT begin */
+    if (bevel_svm_opt_enabled(scene) && input("Coat Weight")->link == nullptr &&
+        coat_weight <= 0.0f)
+    {
+      disconnect_unused_input("Coat Normal");
+    }
+    /* BEVEL: BV-SVM-OPT end */
   }
 
   if (!has_nonzero_weight("Sheen Weight")) {
@@ -2866,11 +3181,14 @@ bool PrincipledBsdfNode::has_nonzero_weight(const char *name)
 
 void PrincipledBsdfNode::attributes(Shader *shader, AttributeRequestSet *attributes)
 {
-  if (shader->has_surface_link()) {
-
-    if (!input("Tangent")->link) {
+  if (shader != nullptr && shader->has_surface_link()) {
+    /* BEVEL: BV-SVM-OPT begin */
+    if (!input("Tangent")->link &&
+        (!shader->bevel_svm_opt_active || has_nonzero_weight("Anisotropic")))
+    {
       attributes->add(ATTR_STD_GENERATED);
     }
+    /* BEVEL: BV-SVM-OPT end */
   }
 
   ShaderNode::attributes(shader, attributes);
@@ -2878,6 +3196,212 @@ void PrincipledBsdfNode::attributes(Shader *shader, AttributeRequestSet *attribu
 
 void PrincipledBsdfNode::compile(SVMCompiler &compiler)
 {
+  /* BEVEL: BV-SVM-OPT begin */
+  if (bevel_svm_opt_enabled(compiler.scene)) {
+    const bool opaque_alpha = (input("Alpha")->link == nullptr && alpha >= 1.0f);
+    const bool no_sheen = !has_nonzero_weight("Sheen Weight");
+    const bool no_coat = !has_nonzero_weight("Coat Weight");
+    const bool no_emission =
+        (input("Emission Strength")->link == nullptr && emission_strength == 0.0f) ||
+        (input("Emission Color")->link == nullptr && is_zero(emission_color));
+    const bool no_metallic = !has_nonzero_weight("Metallic");
+    const bool no_transmission = !has_nonzero_weight("Transmission Weight");
+    const bool no_subsurface = !has_nonzero_weight("Subsurface Weight");
+    const bool no_aniso = !has_nonzero_weight("Anisotropic");
+    const bool no_thin_film = (input("Thin Film Thickness")->link == nullptr &&
+                               thin_film_thickness <= THINFILM_THICKNESS_CUTOFF);
+    const bool no_thin_wall = (input("Thin Wall")->link == nullptr && thin_wall == 0);
+    const bool no_specular =
+        ((input("Specular IOR Level")->link == nullptr && specular_ior_level <= 0.0f) ||
+         (input("IOR")->link == nullptr && ior == 1.0f &&
+          input("Specular IOR Level")->link == nullptr)) &&
+        no_thin_film;
+    const bool lambertian_diffuse = (input("Diffuse Roughness")->link == nullptr &&
+                                     diffuse_roughness <= 0.0f);
+    ShaderInput *base_color_in_check = input("Base Color");
+    const bool base_color_nonnegative =
+        (base_color_in_check->link == nullptr) ||
+        bevel_output_is_provably_nonnegative(base_color_in_check->link);
+
+    if (opaque_alpha && no_sheen && no_coat && no_emission && no_metallic && no_transmission &&
+        no_subsurface && no_specular && lambertian_diffuse && base_color_nonnegative)
+    {
+      /* Evaluate all stack-assigned inputs BEFORE adding any SVM node (`added_to_svm` assert). */
+      ShaderInput *base_color_in = input("Base Color");
+      const bool base_color_linked = (base_color_in->link != nullptr);
+      const float3 clamped_base = isfinite_safe(base_color) ? max(base_color, zero_float3()) :
+                                                              zero_float3();
+      const SVMStackOffset base_color_offset = base_color_linked ?
+                                                   compiler.input_link("Base Color") :
+                                                   SVM_STACK_INVALID;
+      const SVMInputFloat3 diffuse_color =
+          base_color_linked ?
+              compiler.input_float3("Base Color") :
+              SVMInputFloat3{
+                  {__float_as_uint(clamped_base.x)},
+                  {__float_as_uint(clamped_base.y)},
+                  {__float_as_uint(clamped_base.z)},
+              };
+      const SVMStackOffset normal_offset = compiler.input_link("Normal");
+
+      if (base_color_linked) {
+        compiler.add_node(this,
+                          NODE_CLOSURE_WEIGHT,
+                          SVMNodeClosureWeight{
+                              .weight_offset = base_color_offset,
+                          });
+      }
+      else {
+        compiler.add_node(this,
+                          NODE_CLOSURE_SET_WEIGHT,
+                          SVMNodeClosureSetWeight{
+                              .rgb = clamped_base,
+                          });
+      }
+
+      compiler.add_bsdf_node(
+          SVMNodeClosureBsdf{
+              .closure_type = CLOSURE_BSDF_DIFFUSE_ID,
+              .mix_weight_offset = compiler.closure_mix_weight_offset(),
+          },
+          SVMNodeDiffuseBsdfData{
+              .color = diffuse_color,
+              .roughness = SVMInputFloat{__float_as_uint(0.0f)},
+              .normal_offset = normal_offset,
+          });
+      return;
+    }
+
+    /* BEVEL: BV-SVM-OPT-P2 begin */
+    /* Pure-metal lowering -> stock `CLOSURE_BSDF_F82_CONDUCTOR` (52 B, all backends). */
+    const bool full_metal = (input("Metallic")->link == nullptr && metallic >= 1.0f);
+    if (opaque_alpha && no_sheen && no_coat && no_emission && no_aniso && no_thin_film &&
+        full_metal)
+    {
+      const ClosureType metal_distribution =
+          (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID) ?
+              CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID :
+              CLOSURE_BSDF_MICROFACET_GGX_ID;
+
+      /* Evaluate all stack-assigned inputs BEFORE adding any SVM node (`added_to_svm` assert). */
+      const SVMInputFloat3 metal_base_color = compiler.input_float3("Base Color");
+      const SVMInputFloat3 metal_edge_tint = compiler.input_float3("Specular Tint");
+      const SVMInputFloat metal_roughness = compiler.input_float("Roughness");
+      const SVMStackOffset metal_normal_offset = compiler.input_link("Normal");
+
+      compiler.add_bsdf_node(
+          SVMNodeClosureBsdf{
+              .closure_type = CLOSURE_BSDF_F82_CONDUCTOR,
+              .mix_weight_offset = compiler.closure_mix_weight_offset(),
+          },
+          SVMNodeMetallicBsdfData{
+              .distribution = metal_distribution,
+              .base_ior = metal_base_color,
+              .edge_tint_k = metal_edge_tint,
+              .roughness = metal_roughness,
+              .anisotropy = SVMInputFloat{__float_as_uint(0.0f)},
+              .rotation = SVMInputFloat{__float_as_uint(0.0f)},
+              .thin_film_thickness = SVMInputFloat{__float_as_uint(0.0f)},
+              .thin_film_ior = SVMInputFloat{__float_as_uint(1.33f)},
+              .normal_offset = metal_normal_offset,
+              .tangent_offset = SVM_STACK_INVALID,
+          });
+      return;
+    }
+
+    /* Compact 48 B Principled BSDF -> `CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID`
+     * (Dielectric PBR + textured/mixed metal on CPU/CUDA/OptiX; surface shaders only; disabled
+     * during baking or when OSL camera/shading is active because GPU uses stock kernels without
+     * Bevel-only closure IDs). */
+    const bool uses_stock_only_kernel = bevel_scene_uses_stock_only_kernel(compiler.scene);
+    if (!uses_stock_only_kernel && compiler.output_type() == SHADER_TYPE_SURFACE &&
+        bevel_device_supports_principled_simple(compiler.scene->device) && opaque_alpha &&
+        no_sheen && no_coat && no_emission && no_transmission && no_subsurface && no_aniso &&
+        no_thin_film && no_thin_wall && lambertian_diffuse)
+    {
+      compiler.bevel_record_principled_lobes(
+          has_nonzero_weight("Metallic") ? BEVEL_PRINCIPLED_LOBE_METALLIC : 0U);
+
+      /* Evaluate all stack-assigned inputs BEFORE adding any SVM node (`added_to_svm` assert). */
+      const SVMInputFloat simple_ior = compiler.input_float("IOR");
+      const SVMInputFloat simple_roughness = compiler.input_float("Roughness");
+      const SVMInputFloat simple_metallic = compiler.input_float("Metallic");
+      const SVMInputFloat simple_specular_ior_level = compiler.input_float("Specular IOR Level");
+      const SVMInputFloat3 simple_base_color = compiler.input_float3("Base Color");
+      const SVMInputFloat3 simple_specular_tint = compiler.input_float3("Specular Tint");
+      const SVMStackOffset simple_normal_offset = compiler.input_link("Normal");
+
+      compiler.add_bsdf_node(
+          SVMNodeClosureBsdf{
+              .closure_type = CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID,
+              .mix_weight_offset = compiler.closure_mix_weight_offset(),
+          },
+          SVMNodePrincipledSimpleBsdfData{
+              .distribution = distribution,
+              .ior = simple_ior,
+              .roughness = simple_roughness,
+              .metallic = simple_metallic,
+              .specular_ior_level = simple_specular_ior_level,
+              .base_color = simple_base_color,
+              .specular_tint = simple_specular_tint,
+              .normal_offset = simple_normal_offset,
+          });
+      return;
+    }
+    /* BEVEL: BV-SVM-OPT-P2 end */
+  }
+  /* BEVEL: BV-SVM-OPT end */
+
+  /* BEVEL: Phase 5A begin */
+  {
+    uint32_t lobes = 0U;
+    if (input("Alpha")->link != nullptr || alpha < 1.0f) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_ALPHA;
+    }
+    if (has_nonzero_weight("Sheen Weight")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_SHEEN;
+    }
+    if (has_nonzero_weight("Coat Weight")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_COAT;
+    }
+    if ((input("Emission Strength")->link != nullptr || emission_strength != 0.0f) &&
+        (input("Emission Color")->link != nullptr || !is_zero(emission_color)))
+    {
+      lobes |= BEVEL_PRINCIPLED_LOBE_EMISSION;
+    }
+    if (has_nonzero_weight("Metallic")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_METALLIC;
+    }
+    if (has_nonzero_weight("Transmission Weight")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_TRANSMISSION;
+    }
+    if (has_nonzero_weight("Subsurface Weight")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_SUBSURFACE;
+    }
+    if (has_nonzero_weight("Anisotropic")) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_ANISOTROPIC;
+    }
+    if (input("Thin Film Thickness")->link != nullptr ||
+        thin_film_thickness > THINFILM_THICKNESS_CUTOFF)
+    {
+      lobes |= BEVEL_PRINCIPLED_LOBE_THIN_FILM;
+    }
+    if (input("Thin Wall")->link != nullptr || thin_wall != 0) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_THIN_WALL;
+    }
+    if (input("Diffuse Roughness")->link != nullptr || diffuse_roughness > 0.0f) {
+      lobes |= BEVEL_PRINCIPLED_LOBE_OREN_NAYAR;
+    }
+    if ((input("Transmission Dispersion Scale")->link != nullptr ||
+         transmission_dispersion_scale > 0.0f) &&
+        has_nonzero_weight("Transmission Weight"))
+    {
+      lobes |= BEVEL_PRINCIPLED_LOBE_DISPERSION;
+    }
+    compiler.bevel_record_principled_lobes(lobes);
+  }
+  /* BEVEL: Phase 5A end */
+
   SVMStackOffset tangent_offset = SVM_STACK_INVALID;
   if (has_nonzero_weight("Anisotropic")) {
     tangent_offset = compiler.input_link("Tangent");
@@ -3264,6 +3788,9 @@ void HoldoutNode::compile(SVMCompiler &compiler)
                     SVMNodeClosureHoldout{
                         .mix_weight_offset = compiler.closure_mix_weight_offset(),
                     });
+  /* BEVEL: Phase 5A begin */
+  compiler.bevel_record_closure(CLOSURE_HOLDOUT_ID);
+  /* BEVEL: Phase 5A end */
 }
 
 void HoldoutNode::compile(OSLCompiler &compiler)
@@ -3369,6 +3896,9 @@ void VolumeNode::compile(SVMCompiler &compiler,
                                     SVMInputFloat{0},
           .mix_weight_offset = mix_weight_ofs,
       });
+  /* BEVEL: Phase 5A begin */
+  compiler.bevel_record_closure(closure);
+  /* BEVEL: Phase 5A end */
 }
 
 void VolumeNode::compile(SVMCompiler &compiler)
@@ -3572,6 +4102,9 @@ void VolumeCoefficientsNode::compile(SVMCompiler &compiler)
                         .param_extra = (param2) ? compiler.input_float(param2) : SVMInputFloat{0},
                         .mix_weight_offset = mix_weight_ofs,
                     });
+  /* BEVEL: Phase 5A begin */
+  compiler.bevel_record_closure(closure);
+  /* BEVEL: Phase 5A end */
 }
 
 void VolumeCoefficientsNode::compile(OSLCompiler &compiler)
@@ -3668,6 +4201,9 @@ void PrincipledVolumeNode::compile(SVMCompiler &compiler)
           .attr_temperature = (int)compiler.attribute_standard(temperature_attribute),
           .mix_weight_offset = compiler.closure_mix_weight_offset(),
       });
+  /* BEVEL: Phase 5A begin */
+  compiler.bevel_record_closure(CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID);
+  /* BEVEL: Phase 5A end */
 }
 
 void PrincipledVolumeNode::compile(OSLCompiler &compiler)
@@ -6222,6 +6758,69 @@ NODE_DEFINE(HSVNode)
 
 HSVNode::HSVNode() : ShaderNode(get_node_type()) {}
 
+/* BEVEL: BV-SVM-OPT-P2 begin */
+void HSVNode::constant_fold(const ConstantFolder &folder)
+{
+  if (!bevel_svm_opt_enabled(folder.scene)) {
+    return;
+  }
+
+  ShaderInput *color_in = input("Color");
+  ShaderInput *hue_in = input("Hue");
+  ShaderInput *sat_in = input("Saturation");
+  ShaderInput *val_in = input("Value");
+  ShaderInput *fac_in = input("Fac");
+
+  if (folder.all_inputs_constant()) {
+    /* Exact match to `kernel/svm/hsv.h` (`svm_node_hsv`). */
+    float3 c = rgb_to_hsv(color);
+    c.x = fractf(c.x + hue + 0.5f);
+    c.y = saturatef(c.y * saturation);
+    c.z *= value;
+    c = hsv_to_rgb(c);
+
+    c.x = fac * c.x + (1.0f - fac) * color.x;
+    c.y = fac * c.y + (1.0f - fac) * color.y;
+    c.z = fac * c.z + (1.0f - fac) * color.z;
+
+    c.x = max(c.x, 0.0f);
+    c.y = max(c.y, 0.0f);
+    c.z = max(c.z, 0.0f);
+
+    folder.make_constant(c);
+    return;
+  }
+
+  if (fac_in->link == nullptr && fac == 0.0f) {
+    if (color_in->link != nullptr) {
+      /* Preserve stock `svm_node_hsv`'s `max(c, 0.0f)` clamp when the linked color may be
+       * negative (e.g. Math Subtract, Attribute, or HDR EXR textures). */
+      if (bevel_output_is_provably_nonnegative(color_in->link)) {
+        folder.bypass(color_in->link);
+      }
+    }
+    else {
+      folder.make_constant(max(color, zero_float3()));
+    }
+    return;
+  }
+
+  if (hue_in->link == nullptr && sat_in->link == nullptr && val_in->link == nullptr &&
+      hue == 0.5f && saturation == 1.0f && value == 1.0f)
+  {
+    if (color_in->link != nullptr) {
+      if (bevel_output_is_provably_nonnegative(color_in->link)) {
+        folder.bypass(color_in->link);
+      }
+    }
+    else {
+      folder.make_constant(max(color, zero_float3()));
+    }
+    return;
+  }
+}
+/* BEVEL: BV-SVM-OPT-P2 end */
+
 void HSVNode::compile(SVMCompiler &compiler)
 {
   compiler.add_node(this,
@@ -6721,6 +7320,72 @@ bool MapRangeNode::is_linear_operation()
          input("To Min")->link == nullptr && input("To Max")->link == nullptr;
 }
 
+/* BEVEL: BV-SVM-OPT-P2 begin */
+void MapRangeNode::constant_fold(const ConstantFolder &folder)
+{
+  if (!bevel_svm_opt_enabled(folder.scene)) {
+    return;
+  }
+
+  ShaderInput *value_in = input("Value");
+  ShaderInput *from_min_in = input("From Min");
+  ShaderInput *from_max_in = input("From Max");
+  ShaderInput *to_min_in = input("To Min");
+  ShaderInput *to_max_in = input("To Max");
+
+  if (folder.all_inputs_constant()) {
+    /* Exact match to `kernel/svm/map_range.h` (`svm_node_map_range`). */
+    float result;
+    if (from_max != from_min) {
+      float factor = value;
+      switch (range_type) {
+        default:
+        case NODE_MAP_RANGE_LINEAR:
+          factor = (value - from_min) / (from_max - from_min);
+          break;
+        case NODE_MAP_RANGE_STEPPED: {
+          factor = (value - from_min) / (from_max - from_min);
+          factor = (steps > 0.0f) ? floorf(factor * (steps + 1.0f)) / steps : 0.0f;
+          break;
+        }
+        case NODE_MAP_RANGE_SMOOTHSTEP: {
+          factor = (from_min > from_max) ? 1.0f - smoothstep(from_max, from_min, factor) :
+                                           smoothstep(from_min, from_max, factor);
+          break;
+        }
+        case NODE_MAP_RANGE_SMOOTHERSTEP: {
+          factor = (from_min > from_max) ?
+                       1.0f - bevel_map_range_smootherstep(from_max, from_min, factor) :
+                       bevel_map_range_smootherstep(from_min, from_max, factor);
+          break;
+        }
+      }
+      result = to_min + factor * (to_max - to_min);
+    }
+    else {
+      result = 0.0f;
+    }
+    folder.make_constant(result);
+    return;
+  }
+
+  /* Degenerate range (`from_max == from_min`): `svm_node_map_range` unconditionally yields 0.0f. */
+  if (from_min_in->link == nullptr && from_max_in->link == nullptr && from_max == from_min) {
+    folder.make_constant(0.0f);
+    return;
+  }
+
+  /* Unlinked identity linear range without clamp bypasses `Value` directly. */
+  if (range_type == NODE_MAP_RANGE_LINEAR && !clamp && from_min_in->link == nullptr &&
+      from_max_in->link == nullptr && to_min_in->link == nullptr && to_max_in->link == nullptr &&
+      from_min == to_min && from_max == to_max && from_min != from_max)
+  {
+    folder.try_bypass_or_make_constant(value_in);
+    return;
+  }
+}
+/* BEVEL: BV-SVM-OPT-P2 end */
+
 void MapRangeNode::compile(SVMCompiler &compiler)
 {
   compiler.add_node(this,
@@ -6781,6 +7446,78 @@ bool VectorMapRangeNode::is_linear_operation()
   return input("From_Min_FLOAT3")->link == nullptr && input("From_Max_FLOAT3")->link == nullptr &&
          input("To_Min_FLOAT3")->link == nullptr && input("To_Max_FLOAT3")->link == nullptr;
 }
+
+/* BEVEL: BV-SVM-OPT-P2 begin */
+void VectorMapRangeNode::constant_fold(const ConstantFolder &folder)
+{
+  if (!bevel_svm_opt_enabled(folder.scene)) {
+    return;
+  }
+
+  ShaderInput *vector_in = input("Vector");
+  ShaderInput *from_min_in = input("From_Min_FLOAT3");
+  ShaderInput *from_max_in = input("From_Max_FLOAT3");
+  ShaderInput *to_min_in = input("To_Min_FLOAT3");
+  ShaderInput *to_max_in = input("To_Max_FLOAT3");
+
+  if (folder.all_inputs_constant()) {
+    /* Exact match to `kernel/svm/map_range.h` (`svm_node_vector_map_range`). */
+    const bool apply_clamp = (range_type == NODE_MAP_RANGE_SMOOTHSTEP ||
+                              range_type == NODE_MAP_RANGE_SMOOTHERSTEP) ?
+                                 false :
+                                 use_clamp;
+    float3 factor = vector;
+    switch (range_type) {
+      default:
+      case NODE_MAP_RANGE_LINEAR:
+        factor = safe_divide((vector - from_min), (from_max - from_min));
+        break;
+      case NODE_MAP_RANGE_STEPPED: {
+        factor = safe_divide((vector - from_min), (from_max - from_min));
+        factor = make_float3(
+            (steps.x > 0.0f) ? floorf(factor.x * (steps.x + 1.0f)) / steps.x : 0.0f,
+            (steps.y > 0.0f) ? floorf(factor.y * (steps.y + 1.0f)) / steps.y : 0.0f,
+            (steps.z > 0.0f) ? floorf(factor.z * (steps.z + 1.0f)) / steps.z : 0.0f);
+        break;
+      }
+      case NODE_MAP_RANGE_SMOOTHSTEP: {
+        factor = safe_divide((vector - from_min), (from_max - from_min));
+        factor = clamp(factor, zero_float3(), one_float3());
+        factor = (make_float3(3.0f, 3.0f, 3.0f) - 2.0f * factor) * (factor * factor);
+        break;
+      }
+      case NODE_MAP_RANGE_SMOOTHERSTEP: {
+        factor = safe_divide((vector - from_min), (from_max - from_min));
+        factor = clamp(factor, zero_float3(), one_float3());
+        factor = factor * factor * factor * (factor * (factor * 6.0f - 15.0f) + 10.0f);
+        break;
+      }
+    }
+    float3 result = to_min + factor * (to_max - to_min);
+    if (apply_clamp) {
+      result.x = (to_min.x > to_max.x) ? clamp(result.x, to_max.x, to_min.x) :
+                                         clamp(result.x, to_min.x, to_max.x);
+      result.y = (to_min.y > to_max.y) ? clamp(result.y, to_max.y, to_min.y) :
+                                         clamp(result.y, to_min.y, to_max.y);
+      result.z = (to_min.z > to_max.z) ? clamp(result.z, to_max.z, to_min.z) :
+                                         clamp(result.z, to_min.z, to_max.z);
+    }
+    folder.make_constant(result);
+    return;
+  }
+
+  /* Unlinked identity linear range without clamp (all 3 components non-degenerate) bypasses
+   * `Vector` directly. */
+  if (range_type == NODE_MAP_RANGE_LINEAR && !use_clamp && from_min_in->link == nullptr &&
+      from_max_in->link == nullptr && to_min_in->link == nullptr && to_max_in->link == nullptr &&
+      from_min == to_min && from_max == to_max && from_min.x != from_max.x &&
+      from_min.y != from_max.y && from_min.z != from_max.z)
+  {
+    folder.try_bypass_or_make_constant(vector_in);
+    return;
+  }
+}
+/* BEVEL: BV-SVM-OPT-P2 end */
 
 void VectorMapRangeNode::compile(SVMCompiler &compiler)
 {
@@ -7441,7 +8178,18 @@ void BumpNode::constant_fold(const ConstantFolder &folder)
 {
   ShaderInput *normal_in = input("Normal");
 
-  if (input("Height")->link == nullptr) {
+  bool bypass_bump = (input("Height")->link == nullptr);
+  /* BEVEL: BV-SVM-OPT begin */
+  if (!bypass_bump && bevel_svm_opt_enabled(folder.scene)) {
+    const bool zero_strength = (input("Strength")->link == nullptr && strength <= 0.0f);
+    const bool zero_distance = (input("Distance")->link == nullptr && distance == 0.0f);
+    if (zero_strength || zero_distance) {
+      bypass_bump = true;
+    }
+  }
+  /* BEVEL: BV-SVM-OPT end */
+
+  if (bypass_bump) {
     if (normal_in->link == nullptr) {
       GeometryNode *geom = folder.graph->create_node<GeometryNode>();
       folder.bypass(geom->output("Normal"));
@@ -7720,6 +8468,40 @@ void RGBRampNode::constant_fold(const ConstantFolder &folder)
       folder.make_constant(alpha);
     }
   }
+  /* BEVEL: BV-SVM-OPT-P2 begin */
+  else if (bevel_svm_opt_enabled(folder.scene)) {
+    if (folder.output == output("Color")) {
+      const float3 first = ramp[0];
+      if (isfinite_safe(first)) {
+        bool all_equal = true;
+        for (size_t i = 1; i < ramp.size(); i++) {
+          if (ramp[i].x != first.x || ramp[i].y != first.y || ramp[i].z != first.z) {
+            all_equal = false;
+            break;
+          }
+        }
+        if (all_equal) {
+          folder.make_constant(first);
+        }
+      }
+    }
+    else if (folder.output == output("Alpha")) {
+      const float first = ramp_alpha[0];
+      if (isfinite_safe(first)) {
+        bool all_equal = true;
+        for (size_t i = 1; i < ramp_alpha.size(); i++) {
+          if (ramp_alpha[i] != first) {
+            all_equal = false;
+            break;
+          }
+        }
+        if (all_equal) {
+          folder.make_constant(first);
+        }
+      }
+    }
+  }
+  /* BEVEL: BV-SVM-OPT-P2 end */
 }
 
 void RGBRampNode::compile(SVMCompiler &compiler)
@@ -7913,9 +8695,59 @@ NODE_DEFINE(NormalMapNode)
 
 NormalMapNode::NormalMapNode() : ShaderNode(get_node_type()) {}
 
+/* BEVEL: BV-SVM-OPT begin */
+static bool bevel_normal_map_is_identity(NormalMapNode *node)
+{
+  /* In `svm_node_normal_map`, tangent space multiplies `color.xy *= strength` without clamping
+   * negative strength to 0, so only `strength == 0` is identity in tangent space (non-tangent
+   * spaces linearly interpolate with `max(strength, 0)` so `strength <= 0` is identity). */
+  const float strength_val = node->get_strength();
+  const bool is_zero_strength =
+      (node->input("Strength")->link == nullptr &&
+       (strength_val == 0.0f ||
+        (strength_val < 0.0f && node->get_space() != NODE_NORMAL_MAP_TANGENT)));
+  if (is_zero_strength) {
+    return true;
+  }
+  const float3 c = node->get_color();
+  const bool is_flat_tangent = (node->get_space() == NODE_NORMAL_MAP_TANGENT &&
+                                node->get_base() == NODE_NORMAL_MAP_BASE_DISPLACED &&
+                                node->input("Color")->link == nullptr &&
+                                fabsf(c.x - 0.5f) <= 1e-4f && fabsf(c.y - 0.5f) <= 1e-4f &&
+                                fabsf(c.z - 1.0f) <= 1e-4f);
+  return is_flat_tangent;
+}
+
+void NormalMapNode::constant_fold(const ConstantFolder &folder)
+{
+  /* In Stock Cycles, tangent-space `svm_node_normal_map` reconstructs the unbumped triangle
+   * normal rather than reading `sd->N`, whereas `Geometry::Normal` returns `sd->N` (which
+   * `bump_from_displacement` overwrites via `SetNormalNode`). Skip the identity fold whenever
+   * Material Output Displacement is linked so Bump / Displacement+Bump shaders match Stock. */
+  const bool has_displacement = (folder.graph != nullptr && folder.graph->output() != nullptr &&
+                                 folder.graph->output()->input("Displacement")->link != nullptr);
+  if (bevel_svm_opt_enabled(folder.scene) && !has_displacement &&
+      bevel_normal_map_is_identity(this))
+  {
+    GeometryNode *geom = folder.graph->create_node<GeometryNode>();
+    folder.bypass(geom->output("Normal"));
+  }
+}
+/* BEVEL: BV-SVM-OPT end */
+
 void NormalMapNode::attributes(Shader *shader, AttributeRequestSet *attributes)
 {
-  if (shader->has_surface_link() && space == NODE_NORMAL_MAP_TANGENT) {
+  /* BEVEL: BV-SVM-OPT begin */
+  const bool has_displacement =
+      (shader != nullptr &&
+       (shader->has_displacement ||
+        (shader->graph != nullptr && shader->graph->output() != nullptr &&
+         shader->graph->output()->input("Displacement")->link != nullptr)));
+  const bool bevel_skip_attrs = (shader != nullptr && shader->bevel_svm_opt_active &&
+                                 !has_displacement && bevel_normal_map_is_identity(this));
+  /* BEVEL: BV-SVM-OPT end */
+
+  if (!bevel_skip_attrs && shader->has_surface_link() && space == NODE_NORMAL_MAP_TANGENT) {
     if (attribute.empty()) {
       /* We don't need the UV ourselves, but we need to compute the tangent from it. */
       attributes->add(ATTR_STD_UV);
@@ -8171,16 +9003,65 @@ NODE_DEFINE(BevelNode)
 
   SOCKET_IN_FLOAT(radius, "Radius", 0.05f);
   SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
+  /* BEVEL: BV-MAT08 begin */
+  SOCKET_BOOLEAN(bevel_ray_free, "Bevel Ray-Free", false);
+  SOCKET_BOOLEAN(bevel_same_object_only, "Bevel Same Object Only", true);
+  /* BEVEL: BV-MAT08 end */
 
   SOCKET_OUT_NORMAL(bevel, "Normal");
 
   return type;
 }
 
-BevelNode::BevelNode() : ShaderNode(get_node_type()) {}
+BevelNode::BevelNode() : ShaderNode(get_node_type())
+{
+  /* BEVEL: BV-MAT08 begin */
+  bevel_ray_free = false;
+  bevel_same_object_only = true;
+  /* BEVEL: BV-MAT08 end */
+}
+
+/* BEVEL: BV-MAT08 begin */
+void BevelNode::attributes(Shader *shader, AttributeRequestSet *attributes)
+{
+  if (bevel_ray_free && bevel_same_object_only && shader->has_surface_link()) {
+    attributes->add(ustring("__bevel_round_n"));
+    attributes->add(ustring("__bevel_edge_n"));
+    attributes->add(ustring("__bevel_edge_data"));
+  }
+  ShaderNode::attributes(shader, attributes);
+}
+/* BEVEL: BV-MAT08 end */
 
 void BevelNode::compile(SVMCompiler &compiler)
 {
+  /* BEVEL: BV-MAT08 begin */
+  const bool bevel_enabled = compiler.scene && compiler.scene->integrator &&
+                             compiler.scene->integrator->get_bevel_enabled();
+  const bool uses_stock_only_kernel = bevel_scene_uses_stock_only_kernel(compiler.scene);
+  if (bevel_enabled && !uses_stock_only_kernel && bevel_ray_free && bevel_same_object_only &&
+      bevel_mat08_device_supported(compiler.scene->device) &&
+      compiler.scene->integrator->get_bevel_mat08_round_edges())
+  {
+    uint8_t flags = BEVEL_NODE_FLAG_RAY_FREE | BEVEL_NODE_FLAG_SAME_OBJECT_ONLY;
+    const uint round_n_attr_id = compiler.attribute(ustring("__bevel_round_n"));
+    const uint edge_data_attr_id = compiler.attribute(ustring("__bevel_edge_data"));
+    const uint edge_n_attr_id = compiler.attribute(ustring("__bevel_edge_n"));
+    compiler.add_node(this,
+                      NODE_BEVEL_ROUND_EDGES,
+                      SVMNodeBevelRoundEdges{
+                          .radius = compiler.input_float("Radius"),
+                          .flags = flags,
+                          .normal_offset = compiler.input_link("Normal"),
+                          .out_offset = compiler.output("Normal"),
+                          ._pad = {0},
+                          .round_n_attr_id = round_n_attr_id,
+                          .edge_data_attr_id = edge_data_attr_id,
+                          .edge_n_attr_id = edge_n_attr_id,
+                      });
+    return;
+  }
+  /* BEVEL: BV-MAT08 end */
   compiler.add_node(this,
                     NODE_BEVEL,
                     SVMNodeBevel{

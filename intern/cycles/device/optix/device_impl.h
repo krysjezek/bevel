@@ -13,9 +13,14 @@
 
 #  include "util/task.h"
 
+#include <atomic> /* BEVEL: BV-P1-2 */
+
 CCL_NAMESPACE_BEGIN
 
 class BVHOptiX;
+/* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+class Geometry;
+/* BEVEL: BV-OPTIX-ASYNC-BVH end */
 struct KernelParamsOptiX;
 
 /* List of OptiX program groups. */
@@ -118,11 +123,55 @@ class OptiXDevice : public CUDADevice {
 
   device_vector<SbtRecord> sbt_data;
   device_only_memory<KernelParamsOptiX> launch_params;
+  /* BEVEL: BV-OPTIX-HW-TRACE begin */
+  /* Dedicated single-GAS, triangle-only subsurface BLAS pipeline (P14-C): isolates
+   * `OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS` from `PIP_INTERSECT` so primary/shadow rays
+   * keep pure `ALLOW_SINGLE_LEVEL_INSTANCING` while non-motion-blur SSS runs direct BLAS. */
+  enum {
+    BEVEL_SUB_PG_RGEN = 0,
+    BEVEL_SUB_PG_MISS = 1,
+    BEVEL_SUB_PG_HITL = 2,
+    BEVEL_SUB_NUM_PROGRAM_GROUPS = 3,
+  };
+  enum {
+    BEVEL_SUB_SBT_RGEN_OFFSET = 0,
+    BEVEL_SUB_SBT_MISS_OFFSET = 1,
+    BEVEL_SUB_SBT_HIT_OFFSET = 2,
+    BEVEL_SUB_SBT_HIT_COUNT = 3,
+    BEVEL_SUB_SBT_NUM_RECORDS = 5,
+  };
+  OptixModule bevel_subsurface_blas_module_ = nullptr;
+  OptixProgramGroup bevel_subsurface_blas_groups_[BEVEL_SUB_NUM_PROGRAM_GROUPS] = {};
+  OptixPipeline bevel_subsurface_blas_pipeline_ = nullptr;
+  device_vector<SbtRecord> bevel_subsurface_blas_sbt_;
+  device_vector<uint64_t> bevel_object_blas_handle;
+  uint32_t bevel_optix_flags_ = 0;
+  bool bevel_has_vis_mask_fallback_ = false;
+  bool bevel_object_blas_valid_ = false;
+  bool bevel_all_meshes_have_direct_blas_ = false;
+  /* BEVEL: BV-OPTIX-HW-TRACE end */
+  /* BEVEL: BV-B10-3 begin */
+  /* The loaded pipeline uses the Bevel variant modules; launches pass only the stock launch
+   * parameters otherwise (OptiX rejects a size larger than the modules declare). */
+  bool bevel_variant_pipeline_ = false;
+  /* BEVEL: P15-B3b begin */
+  /* True when the loaded Bevel OptiX modules bound `data.integrator.transparent_shadows = 0` at
+   * compile time (zero referenced transparent, volume, glass-shadow, or cutout shaders). */
+  bool bevel_bound_transparent_shadows_zero_ = false;
+  /* BEVEL: P15-B3b end */
+  size_t bevel_launch_params_size() const;
+  /* BEVEL: BV-B10-3 end */
 
  private:
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
+  /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+  thread_mutex bvh_build_mutex_;
+  std::atomic<bool> bevel_async_bvh_ = false;
+  unsigned int compute_geom_build_flags(const Geometry *geom) const;
+  bool bevel_async_bvh_active() const;
+  /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
@@ -137,6 +186,16 @@ class OptiXDevice : public CUDADevice {
                            string &ptx_data,
                            OptixModule &module,
                            OptixResult &failure_reason);
+  /* BEVEL: BV-OPTIX-HW-TRACE begin */
+  void create_optix_module(TaskPool &pool,
+                           const OptixModuleCompileOptions &module_options,
+                           const OptixPipelineCompileOptions &pipe_options,
+                           const string &ptx_data,
+                           OptixModule &module,
+                           OptixResult &failure_reason);
+  void bevel_destroy_subsurface_blas_pipeline();
+  void bevel_update_optix_hw_trace_params();
+  /* BEVEL: BV-OPTIX-HW-TRACE end */
 
   bool load_kernels(uint64_t kernel_features) override;
 
@@ -151,6 +210,32 @@ class OptiXDevice : public CUDADevice {
 
   void release_bvh(BVH *bvh) override;
   void free_bvh_memory_delayed();
+
+  /* BEVEL: BV-B9-1 begin */
+  void bevel_flush_delayed_frees() override;
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-P1-2 begin */
+  std::atomic<bool> bevel_async_launch_params_ = false;
+  void set_bevel_async_launch_params(bool enabled) override
+  {
+    bevel_async_launch_params_.store(enabled, std::memory_order_relaxed);
+  }
+  bool bevel_async_launch_params() const
+  {
+    return bevel_async_launch_params_.load(std::memory_order_relaxed);
+  }
+  /* BEVEL: BV-P1-2 end */
+
+  /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+  void set_bevel_async_bvh(bool enabled) override
+  {
+    bevel_async_bvh_.store(enabled, std::memory_order_relaxed);
+  }
+  bool bevel_build_bvh_batch(const vector<BVH *> &bvhs,
+                             const vector<bool> &refits,
+                             Progress &progress) override;
+  /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
   void const_copy_to(const char *name, void *host, const size_t size) override;
 

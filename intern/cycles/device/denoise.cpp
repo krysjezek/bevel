@@ -15,6 +15,10 @@ const char *denoiserTypeToHumanReadable(DenoiserType type)
       return "OpenImageDenoise";
     case DENOISER_DLSS:
       return "DLSS";
+    /* BEVEL: BV-DN05 begin */
+    case DENOISER_METALFX:
+      return "MetalFX";
+    /* BEVEL: BV-DN05 end */
 
     case DENOISER_NUM:
     case DENOISER_NONE:
@@ -33,6 +37,9 @@ const NodeEnum *DenoiseParams::get_type_enum()
     type_enum.insert("optix", DENOISER_OPTIX);
     type_enum.insert("openimagedenoise", DENOISER_OPENIMAGEDENOISE);
     type_enum.insert("dlss", DENOISER_DLSS);
+    /* BEVEL: BV-DN05 begin */
+    type_enum.insert("metalfx", DENOISER_METALFX);
+    /* BEVEL: BV-DN05 end */
   }
 
   return &type_enum;
@@ -84,6 +91,14 @@ NODE_DEFINE(DenoiseParams)
   SOCKET_ENUM(prefilter, "Prefilter", *prefilter_enum, DENOISER_PREFILTER_FAST);
   SOCKET_ENUM(quality, "Quality", *quality_enum, DENOISER_QUALITY_HIGH);
   SOCKET_FLOAT(upscale_factor, "Upscale Factor", 1.0f);
+
+  /* BEVEL: BV-LT02 begin */
+  SOCKET_BOOLEAN(bevel_light_mixer_denoise, "Bevel Light Mixer Denoise", false);
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-PASS-FAST begin */
+  SOCKET_BOOLEAN(bevel_oidn_persistent_cache, "Bevel OIDN Persistent Cache", false);
+  /* BEVEL: BV-PASS-FAST end */
 
   return type;
 }

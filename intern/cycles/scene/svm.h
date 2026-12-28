@@ -24,6 +24,25 @@ class ShaderNode;
 class ShaderOutput;
 struct SVMNodeClosureBsdf;
 
+/* BEVEL: Phase 7B begin */
+/* Per-shader SVM usage and stack/closure stats collected thread-locally during parallel SVM
+ * compilation, then reduced deterministically into per-slot CUDA specialization masks. */
+struct BevelShaderSpecStats {
+  uint64_t surface_svm_lo = 0ULL;
+  uint64_t surface_svm_hi = 0ULL;
+  uint64_t volume_svm_lo = 0ULL;
+  uint64_t volume_svm_hi = 0ULL;
+  int peak_stack_surface = 0;
+  int peak_stack_volume = 0;
+  int max_surface_closures = 0;
+  bool used_emission_node = false;
+};
+/* BEVEL: Phase 7B end */
+
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS begin */
+bool bevel_indirect_detail_bypass_enabled(const Scene *scene);
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS end */
+
 /* Shader Manager */
 
 class SVMShaderManager : public ShaderManager {
@@ -37,11 +56,45 @@ class SVMShaderManager : public ShaderManager {
                               Progress &progress) override;
   void device_free(Device *device, DeviceScene *dscene, Scene *scene) override;
 
+  /* BEVEL: BV-LOOKDEV-CLAY begin */
+  int bevel_get_clay_surface_offset() const
+  {
+    return bevel_clay_surface_offset_;
+  }
+  int bevel_get_wireframe_surface_offset() const
+  {
+    return bevel_wireframe_surface_offset_;
+  }
+  uint64_t bevel_get_lookdev_fast_swaps() const
+  {
+    return bevel_lookdev_fast_swaps_;
+  }
+  /* BEVEL: BV-LOOKDEV-CLAY end */
+
  protected:
   void device_update_shader(Scene *scene,
                             Shader *shader,
                             Progress &progress,
-                            array<int> *svm_nodes);
+                            array<int> *svm_nodes,
+                            BevelShaderSpecStats *spec_stats = nullptr);
+
+  /* BEVEL: BV-LOOKDEV-CLAY begin */
+  bool bevel_can_fast_swap_lookdev(const Scene *scene, const DeviceScene *dscene) const override;
+  void bevel_compile_lookdev_tail_programs(Scene *scene,
+                                           Progress &progress,
+                                           array<int> &out_clay_nodes,
+                                           array<int> &out_wireframe_nodes,
+                                           BevelShaderSpecStats *out_spec_stats = nullptr);
+  void bevel_apply_lookdev_override_in_place(Scene *scene, DeviceScene *dscene);
+  void bevel_reset_lookdev_cache();
+
+  int bevel_clay_surface_offset_ = -1;
+  int bevel_wireframe_surface_offset_ = -1;
+  vector<int> bevel_orig_surface_offsets_;
+  vector<uint> bevel_orig_shader_flags_;
+  vector<int> bevel_orig_shader_pad2_;
+  uint64_t bevel_lookdev_fast_swaps_ = 0;
+  /* BEVEL: BV-LOOKDEV-CLAY end */
 };
 
 /* Graph Compiler */
@@ -103,6 +156,9 @@ class SVMCompiler {
     current_svm_nodes.push_back_slow(resolved_type);
     const int *data = reinterpret_cast<const int *>(&node);
     svm_node_types_used[resolved_type] = true;
+    /* BEVEL: Phase 7B begin */
+    bevel_record_svm_node(resolved_type);
+    /* BEVEL: Phase 7B end */
     for (size_t i = 0; i < sizeof(T) / sizeof(int); i++) {
       current_svm_nodes.push_back_slow(data[i]);
     }
@@ -119,9 +175,21 @@ class SVMCompiler {
   template<typename T> void add_bsdf_node(const SVMNodeClosureBsdf &node, const T &data)
   {
     assert(current_node->shader_node_type() == NODE_CLOSURE_BSDF);
+    /* BEVEL: Phase 5A begin */
+    bevel_record_closure(node.closure_type);
+    /* BEVEL: Phase 5A end */
     add_node(current_node, NODE_CLOSURE_BSDF, node);
     add_node_data(data);
   }
+
+  /* BEVEL: Phase 5A + 7B begin */
+  void bevel_record_closure(ClosureType type);
+  void bevel_record_principled_lobes(uint32_t lobes);
+  void bevel_set_spec_stats(BevelShaderSpecStats *stats)
+  {
+    bevel_stats_ = stats;
+  }
+  /* BEVEL: Phase 5A + 7B end */
 
   /* Add extra node data following add_node. */
   template<typename T>
@@ -278,6 +346,29 @@ class SVMCompiler {
   /* compile */
   void compile_type(Shader *shader, ShaderGraph *graph, ShaderType type);
 
+  /* BEVEL: Phase 7B begin */
+  inline void bevel_record_svm_node(const ShaderNodeType type)
+  {
+    if (bevel_stats_ == nullptr) {
+      return;
+    }
+    const int idx = int(type);
+    const uint64_t lo_bit = (idx >= 0 && idx < 64) ? (1ULL << uint64_t(idx)) : 0ULL;
+    const uint64_t hi_bit = (idx >= 64 && idx < 128) ? (1ULL << uint64_t(idx - 64)) : 0ULL;
+    if (current_type == SHADER_TYPE_SURFACE || current_type == SHADER_TYPE_BUMP) {
+      bevel_stats_->surface_svm_lo |= lo_bit;
+      bevel_stats_->surface_svm_hi |= hi_bit;
+      if (type == NODE_CLOSURE_EMISSION || type == NODE_CLOSURE_BACKGROUND) {
+        bevel_stats_->used_emission_node = true;
+      }
+    }
+    else if (current_type == SHADER_TYPE_VOLUME) {
+      bevel_stats_->volume_svm_lo |= lo_bit;
+      bevel_stats_->volume_svm_hi |= hi_bit;
+    }
+  }
+  /* BEVEL: Phase 7B end */
+
   std::atomic_int *svm_node_types_used;
   array<int> current_svm_nodes;
   ShaderType current_type;
@@ -287,6 +378,9 @@ class SVMCompiler {
   SVMStackOffset mix_weight_offset;
   SVMStackOffset bump_state_offset;
   bool compile_failed;
+  /* BEVEL: Phase 7B begin */
+  BevelShaderSpecStats *bevel_stats_;
+  /* BEVEL: Phase 7B end */
 };
 
 CCL_NAMESPACE_END

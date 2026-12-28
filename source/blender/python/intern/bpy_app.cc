@@ -585,6 +585,30 @@ static int bpy_app_binary_path_set(PyObject * /*self*/, PyObject *value, void * 
   return 0;
 }
 
+/* BEVEL: F0 begin */
+PyDoc_STRVAR(
+    /* Wrap. */
+    bpy_app_bevel_version_doc,
+    "The Bevel version as a tuple of 3 numbers (major, minor, micro) (read-only).\n"
+    "\n"
+    ":type: tuple[int, int, int]\n");
+static PyObject *bpy_app_bevel_version_get(PyObject * /*self*/, void * /*closure*/)
+{
+  return PyC_Tuple_Pack_I32({0, 1, 0});
+}
+
+PyDoc_STRVAR(
+    /* Wrap. */
+    bpy_app_bevel_version_string_doc,
+    "The Bevel version formatted as a string (read-only).\n"
+    "\n"
+    ":type: str\n");
+static PyObject *bpy_app_bevel_version_string_get(PyObject * /*self*/, void * /*closure*/)
+{
+  return PyUnicode_FromString("0.1.0");
+}
+/* BEVEL: F0 end */
+
 static PyGetSetDef bpy_app_getsets[] = {
     {"debug",
      bpy_app_debug_get,
@@ -736,6 +760,15 @@ static PyGetSetDef bpy_app_getsets[] = {
      bpy_app_binary_path_set,
      bpy_app_binary_path_doc,
      nullptr},
+
+    /* BEVEL: F0 begin */
+    {"bevel_version", bpy_app_bevel_version_get, nullptr, bpy_app_bevel_version_doc, nullptr},
+    {"bevel_version_string",
+     bpy_app_bevel_version_string_get,
+     nullptr,
+     bpy_app_bevel_version_string_doc,
+     nullptr},
+    /* BEVEL: F0 end */
 
     {nullptr, nullptr, nullptr, nullptr, nullptr},
 };

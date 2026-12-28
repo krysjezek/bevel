@@ -10,6 +10,21 @@
 set(TEST_INSTALL_DIR ${CMAKE_INSTALL_PREFIX_WITH_CONFIG})
 
 # Path to Blender and Python executables for all platforms.
+# BEVEL: F0 begin
+if(WITH_BEVEL_BRANDING)
+  if(MSVC)
+    set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/bevel.exe)
+  elseif(APPLE)
+    set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/Bevel.app/Contents/MacOS/Bevel)
+  else()
+    if(WITH_INSTALL_PORTABLE)
+      set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/bevel)
+    else()
+      set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/bin/bevel)
+    endif()
+  endif()
+else()
+# BEVEL: F0 end
 if(MSVC)
   set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/blender.exe)
 elseif(APPLE)
@@ -21,6 +36,9 @@ else()
     set(TEST_BLENDER_EXE ${TEST_INSTALL_DIR}/bin/blender)
   endif()
 endif()
+# BEVEL: F0 begin
+endif()
+# BEVEL: F0 end
 
 # The installation directory's Python is the best one to use. However, it can only be there
 # after the install step, which means that Python will never be there on a fresh system.

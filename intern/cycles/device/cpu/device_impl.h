@@ -39,6 +39,8 @@ class CPUDevice : public Device {
  public:
   KernelGlobalsCPU kernel_globals;
   vector<ThreadKernelGlobalsCPU> kernel_thread_globals_;
+  /* BEVEL: BV-B10-3: the Bevel kernel data arrays, copied into every thread's globals. */
+  BevelKernelArraysCPU bevel_arrays_;
 
   unique_ptr<device_vector<KernelImageInfo>> image_info;
   list<unique_ptr<device_vector<KernelImageInfo>>> old_image_infos;
@@ -89,6 +91,10 @@ class CPUDevice : public Device {
 
   vector<ThreadKernelGlobalsCPU> *acquire_cpu_kernel_thread_globals() override;
   void release_cpu_kernel_thread_globals() override;
+
+  /* BEVEL: BV-B10-2 begin */
+  bool bevel_cutout_bake(BevelCutoutBakeImage &job) override;
+  /* BEVEL: BV-B10-2 end */
   OSLGlobals *get_cpu_osl_memory() override;
   void set_image_cache_func(KernelImageLoadRequestedCPU image_load_requested_cpu,
                             KernelImageLoadRequestedGPU image_load_requested_gpu) override;

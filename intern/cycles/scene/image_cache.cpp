@@ -114,6 +114,10 @@ void ImageCache::device_free(DeviceScene &dscene)
 {
   images.clear();
   images_first_free.clear();
+  deferred_updates.clear();
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  bevel_pinned_mask_.clear();
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
   dscene.image_texture_tile_descriptors.free();
   dscene.image_texture_tile_access_state.free();
 
@@ -143,7 +147,7 @@ device_image &ImageCache::alloc_full(Device &device,
 
   images.push_back(std::move(img));
 
-  device_image &mem = *images.back();
+  DeviceImage &mem = *images.back();
   deferred_updates.insert(&mem);
 
   return mem;
@@ -155,6 +159,56 @@ void ImageCache::free_full(const uint image_info_id)
   deferred_updates.erase(images[image_info_id]);
   images.steal(image_info_id);
 }
+
+/* BEVEL: BV-B9-3 begin */
+const void *ImageCache::bevel_full_host_pixels(const uint image_info_id)
+{
+  thread_scoped_lock device_lock(device_mutex);
+  if (image_info_id >= images.size() || images[image_info_id] == nullptr) {
+    return nullptr;
+  }
+  return images[image_info_id]->host_pointer;
+}
+/* BEVEL: BV-B9-3 end */
+
+/* BEVEL: BV-B10-3 begin */
+bool ImageCache::bevel_full_image_dims(const uint image_info_id, int &r_width, int &r_height)
+{
+  thread_scoped_lock device_lock(device_mutex);
+  if (image_info_id >= images.size() || images[image_info_id] == nullptr) {
+    return false;
+  }
+  const KernelImageInfo &info = images[image_info_id]->info;
+  if (info.width == 0 || info.height == 0) {
+    return false;
+  }
+  r_width = int(info.width);
+  r_height = int(info.height);
+  return true;
+}
+/* BEVEL: BV-B10-3 end */
+
+/* BEVEL: Phase 7A begin */
+bool ImageCache::bevel_full_host_image_info(const uint image_info_id, BevelFullHostImageView &out)
+{
+  out = {};
+  thread_scoped_lock device_lock(device_mutex);
+  if (image_info_id >= images.size() || images[image_info_id] == nullptr) {
+    return false;
+  }
+  const DeviceImage *img = images[image_info_id];
+  if (img->host_pointer == nullptr || img->info.width == 0 || img->info.height == 0 ||
+      img->info.data_type >= IMAGE_DATA_TYPE_NANOVDB_FLOAT)
+  {
+    return false;
+  }
+  out.pixels = img->host_pointer;
+  out.width = int(img->info.width);
+  out.height = int(img->info.height);
+  out.data_type = ImageDataType(img->info.data_type);
+  return true;
+}
+/* BEVEL: Phase 7A end */
 
 void ImageCache::free_image(DeviceScene &dscene, const KernelImageTexture &tex)
 {
@@ -187,6 +241,12 @@ void ImageCache::free_tiled_image(DeviceScene &dscene, const KernelImageTexture 
   /* Clear eviction statistics bits for this image's tile descriptor range. */
   const size_t begin = size_t(tex.tile_descriptor_offset) + size_t(tex.tile_levels);
   stats.clear_range(begin, begin + size_t(tex.tile_num));
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  const size_t pinned_end = std::min(begin + size_t(tex.tile_num), bevel_pinned_mask_.size());
+  for (size_t i = begin; i < pinned_end; i++) {
+    bevel_pinned_mask_[i] = 0;
+  }
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 }
 template<TypeDesc::BASETYPE FileFormat, typename StorageType>
 device_image *ImageCache::load_full(Device &device,
@@ -395,6 +455,10 @@ device_image &ImageCache::alloc_tile(Device &device,
     /* Extension doesn't matter as we do it through padding. */
     unique_ptr<DeviceImage> new_img = make_unique<DeviceImage>(
         &device, "tile_image", image_info_id, type, interpolation, EXTENSION_EXTEND);
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+    new_img->is_tiled = true;
+    new_img->dirty_tiles_mask = 0ULL;
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
     img = new_img.get();
     images.replace(image_info_id, std::move(new_img));
 
@@ -421,6 +485,9 @@ device_image &ImageCache::alloc_tile(Device &device,
      *   threads should not perform copies to an old host pointer. */
     img->copy_to_device();
     deferred_updates.erase(img);
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+    img->dirty_tiles_mask = 0ULL;
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
   }
 
   /* Note: deferred update insertion is delayed until after the tile pixels
@@ -458,6 +525,9 @@ void ImageCache::free_tile(const KernelTileDescriptor tile, const bool free_empt
   assert(img && img->image_info_id == image_info_id);
 
   img->occupancy &= ~(uint64_t(1) << tile_offset);
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+  img->dirty_tiles_mask &= ~(uint64_t(1) << tile_offset);
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
 
   /* Reconstruct key to update first_free map. */
   const DeviceImageKey key = img->key();
@@ -565,6 +635,11 @@ void ImageCache::load_image_tiled_descriptors(DeviceScene &dscene,
   }
 
   stats.resize(tile_descriptors.size());
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  if (tile_descriptors.size() > bevel_pinned_mask_.size()) {
+    bevel_pinned_mask_.resize(tile_descriptors.size(), 0);
+  }
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 
   /* Fill mip level information in tile descriptors. */
   for (KernelImageTexture &tex : image_textures) {
@@ -679,7 +754,12 @@ void ImageCache::load_tile(Device &device,
   stats.load_tile(bit_index);
 
   if (!device.has_unified_image_memory_all()) {
-    deferred_updates.insert(&mem);
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+    DeviceImage &tile_img = static_cast<DeviceImage &>(mem);
+    const uint tile_offset = kernel_tile_descriptor_offset(tile_descriptor);
+    tile_img.dirty_tiles_mask |= (uint64_t(1) << tile_offset);
+    deferred_updates.insert(&tile_img);
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
   }
 
   /* Atomic store so render threads reading the descriptor without a lock
@@ -812,7 +892,101 @@ void ImageCache::load_requested_tile(Device &device,
             y,
             bit_index,
             r_tile_descriptor);
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  if (loader.bevel_has_mip_pyramid() && miplevel == tex.tile_levels - 1 && x == 0 && y == 0 &&
+      kernel_tile_descriptor_loaded(atomic_load_uint32(&r_tile_descriptor)))
+  {
+    const thread_scoped_lock device_lock(device_mutex);
+    if (bit_index >= bevel_pinned_mask_.size()) {
+      bevel_pinned_mask_.resize(dscene.image_texture_tile_descriptors.size(), 0);
+    }
+    bevel_pinned_mask_[bit_index] = 1;
+  }
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 }
+
+/* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+bool ImageCache::bevel_preload_coarsest_tile(Device &device,
+                                             DeviceScene &dscene,
+                                             const KernelImageTexture &tex,
+                                             ImageLoader &loader,
+                                             const ImageMetaData &metadata,
+                                             const int miplevel_offset)
+{
+  if (!loader.bevel_has_mip_pyramid()) {
+    return false;
+  }
+  if (tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE || tex.tile_levels <= 0 ||
+      tex.tile_num <= 0)
+  {
+    return false;
+  }
+
+  device_vector<KernelTileDescriptor> &tile_descriptors = dscene.image_texture_tile_descriptors;
+  const size_t base_offset = size_t(tex.tile_descriptor_offset) + size_t(tex.tile_levels);
+  if (base_offset + size_t(tex.tile_num) > tile_descriptors.size()) {
+    return false;
+  }
+
+  const int coarsest_mip = tex.tile_levels - 1;
+  const KernelTileDescriptor *levels = tile_descriptors.data() + tex.tile_descriptor_offset;
+  const size_t level_offset = size_t(levels[coarsest_mip]);
+  if (level_offset < size_t(tex.tile_levels)) {
+    return false;
+  }
+  const size_t level_start = level_offset - size_t(tex.tile_levels);
+  if (level_start >= size_t(tex.tile_num)) {
+    return false;
+  }
+
+  const size_t global_idx = base_offset + level_start;
+  KernelTileDescriptor &descriptor = tile_descriptors[global_idx];
+
+  const auto set_pinned = [&](const uint8_t pinned) {
+    const thread_scoped_lock device_lock(device_mutex);
+    if (global_idx >= bevel_pinned_mask_.size()) {
+      bevel_pinned_mask_.resize(tile_descriptors.size(), 0);
+    }
+    bevel_pinned_mask_[global_idx] = pinned;
+  };
+
+  const KernelTileDescriptor existing = atomic_load_uint32(&descriptor);
+  if (kernel_tile_descriptor_loaded(existing)) {
+    set_pinned(1);
+    return true;
+  }
+  if (existing == KERNEL_TILE_LOAD_FAILED) {
+    return false;
+  }
+
+  if (!image_tile_claim_load(descriptor)) {
+    const KernelTileDescriptor cur = atomic_load_uint32(&descriptor);
+    const bool loaded = kernel_tile_descriptor_loaded(cur);
+    if (loaded) {
+      set_pinned(1);
+    }
+    return loaded;
+  }
+
+  const InterpolationType interpolation = InterpolationType(tex.interpolation);
+  const ExtensionType extension = ExtensionType(tex.extension);
+  load_tile(device,
+            dscene,
+            loader,
+            metadata,
+            interpolation,
+            extension,
+            coarsest_mip + miplevel_offset,
+            0,
+            0,
+            global_idx,
+            descriptor);
+
+  const bool loaded = kernel_tile_descriptor_loaded(atomic_load_uint32(&descriptor));
+  set_pinned(loaded ? 1 : 0);
+  return loaded;
+}
+/* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 
 /* Statistics. */
 
@@ -867,13 +1041,24 @@ void ImageCache::evict_unused(const Device &device,
                               std::span<KernelImageTexture> image_textures,
                               const uint8_t *access_state)
 {
+  const size_t preserve_budget = size_t(DebugFlags().texture_cache.preserve_unused) * 1024 * 1024;
+  evict_unused(device, dscene, image_textures, access_state, preserve_budget);
+}
+
+/* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+size_t ImageCache::evict_unused(const Device &device,
+                                DeviceScene &dscene,
+                                std::span<KernelImageTexture> image_textures,
+                                const uint8_t *access_state,
+                                const size_t preserve_budget_bytes)
+{
   device_vector<KernelTileDescriptor> &tile_descriptors = dscene.image_texture_tile_descriptors;
   if (tile_descriptors.size() == 0) {
-    return;
+    return 0;
   }
 
   const bool cpu_only = (device.info.type == DEVICE_CPU);
-  const size_t preserve_budget = size_t(DebugFlags().texture_cache.preserve_unused) * 1024 * 1024;
+  const size_t preserve_budget = preserve_budget_bytes;
 
   /* Hold the mutex for the entire eviction pass. */
   thread_scoped_lock device_lock(device_mutex);
@@ -912,8 +1097,13 @@ void ImageCache::evict_unused(const Device &device,
       if (!kernel_tile_descriptor_loaded(descriptor)) {
         continue;
       }
-      if (access_state[global_idx] & KERNEL_TILE_ACCESS_USED) {
+      if (access_state && (access_state[global_idx] & KERNEL_TILE_ACCESS_USED)) {
         num_used++;
+        continue;
+      }
+      if (global_idx < bevel_pinned_mask_.size() && bevel_pinned_mask_[global_idx] != 0) {
+        /* Never evict pinned coarsest-mip base tiles during mid-render eviction. */
+        num_preserved++;
         continue;
       }
 
@@ -961,7 +1151,10 @@ void ImageCache::evict_unused(const Device &device,
               << " used, " << num_preserved << " preserved (" << preserved_bytes / (1024 * 1024)
               << " MB).";
   }
+
+  return num_evicted;
 }
+/* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 
 size_t ImageCache::memory_size(DeviceScene &dscene) const
 {
@@ -1010,8 +1203,52 @@ void ImageCache::copy_to_device(DeviceScene &dscene, DeviceQueue &queue)
 
 void ImageCache::copy_images_to_device_no_lock()
 {
-  for (device_image *mem : deferred_updates) {
-    mem->copy_to_device();
+  for (DeviceImage *img : deferred_updates) {
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+    if (img->is_tiled && img->device_pointer != 0 && img->device != nullptr &&
+        img->data_height > 0)
+    {
+      uint64_t mask = img->dirty_tiles_mask;
+      if (mask == 0ULL) {
+        continue;
+      }
+
+      const size_t tile_size_padded = img->data_height;
+      bool subrect_ok = true;
+
+      /* Upload each contiguous run of dirty tile slots as one 2D sub-rectangle. */
+      while (mask != 0ULL) {
+        const uint run_start = bitscan(mask);
+        uint run_end = run_start + 1;
+        while (run_end < TILE_IMAGE_MAX_TILES && ((mask >> run_end) & 1ULL) != 0ULL) {
+          run_end++;
+        }
+
+        const size_t x_offset = size_t(run_start) * tile_size_padded;
+        const size_t width = size_t(run_end - run_start) * tile_size_padded;
+        if (!img->device->bevel_image_copy_to_subrect(
+                *img, x_offset, 0, width, tile_size_padded))
+        {
+          subrect_ok = false;
+          break;
+        }
+
+        const uint run_len = run_end - run_start;
+        const uint64_t run_bits = (run_len >= 64) ? ~uint64_t(0) :
+                                                    ((uint64_t(1) << run_len) - 1ULL) << run_start;
+        mask &= ~run_bits;
+      }
+
+      img->dirty_tiles_mask = 0ULL;
+      if (!subrect_ok) {
+        img->copy_to_device();
+      }
+      continue;
+    }
+
+    img->dirty_tiles_mask = 0ULL;
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
+    img->copy_to_device();
   }
   deferred_updates.clear();
 }

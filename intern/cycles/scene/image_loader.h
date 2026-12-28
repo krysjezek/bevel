@@ -8,6 +8,7 @@
 
 #include "util/param.h"
 #include "util/string.h"
+#include "util/types_float4.h"
 #include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
@@ -22,6 +23,10 @@ struct ImageLoaderParams {
   string texture_cache_path;
   ustring colorspace;
   ImageAlphaType alpha_type;
+  /* BEVEL: BV-P1-1 begin */
+  ExtensionType extension = EXTENSION_REPEAT;
+  bool bevel_compact_grayscale = false;
+  /* BEVEL: BV-P1-1 end */
 
   /* Error reporting. */
   std::atomic<int> &load_failure_num;
@@ -79,6 +84,25 @@ class ImageLoader {
 
   /* Test if this loader will load NanoVDB. */
   virtual bool is_vdb_loader() const;
+
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming begin */
+  virtual bool bevel_supports_packed_streaming() const
+  {
+    return false;
+  }
+  virtual bool bevel_materialize_mip_pyramid(const ImageMetaData & /*metadata*/,
+                                             float4 & /*out_average_color*/,
+                                             int /*tile_size*/ = 64,
+                                             int /*min_miplevel*/ = 0)
+  {
+    return false;
+  }
+  virtual bool bevel_has_mip_pyramid() const
+  {
+    return false;
+  }
+  virtual void bevel_free_mip_pyramid() {}
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming end */
 };
 
 CCL_NAMESPACE_END

@@ -24,11 +24,21 @@ BEGIN
     BEGIN
       VALUE "FileVersion", BLEN_VER_RC_STR
       VALUE "ProductVersion", BLEN_VER_RC_STR
+/* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+      VALUE "CompanyName", "Bevel Contributors"
+      VALUE "FileDescription", "Bevel 0.1.0"
+      VALUE "LegalCopyright", "GPLv3 (Bevel Contributors and Blender Foundation)"
+      VALUE "OriginalFilename", "bevel.exe"
+      VALUE "ProductName", "Bevel"
+#else
       VALUE "CompanyName", "Blender Foundation"
       VALUE "FileDescription", "Blender"
       VALUE "LegalCopyright", "GPLv3 (Blender Foundation)"
       VALUE "OriginalFilename", "blender.exe"
       VALUE "ProductName", "Blender"
+#endif
+/* BEVEL: F0 end */
     END
   END
   BLOCK "VarFileInfo"

@@ -18,6 +18,12 @@ if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
 endif()
 
 set(SRC_BASE
+  # BEVEL: BV-B9-2 begin
+  bevel_session_arbiter.cpp
+  # BEVEL: BV-B9-2 end
+  # BEVEL: BV-B10-2 begin
+  bevel_cutout_cache.cpp
+  # BEVEL: BV-B10-2 end
   device.cpp
   denoise.cpp
   graphics_interop.cpp
@@ -27,6 +33,9 @@ set(SRC_BASE
 )
 
 set(SRC_CPU
+  # BEVEL: BV-B10-2 begin
+  cpu/bevel_cutout_bake.cpp
+  # BEVEL: BV-B10-2 end
   cpu/device.cpp
   cpu/device.h
   cpu/device_impl.cpp
@@ -37,6 +46,22 @@ set(SRC_CPU
 )
 
 set(SRC_CUDA
+  # BEVEL: BV-B1-4 begin
+  cuda/bevel_nvml.cpp
+  cuda/bevel_nvml.h
+  # BEVEL: BV-B1-4 end
+  # BEVEL: BV-B10-2 begin
+  cuda/bevel_cutout_bake.cpp
+  # BEVEL: BV-B10-2 end
+  # BEVEL: Phase 7B begin
+  cuda/bevel_smart_upscale_gpu.cpp
+  # BEVEL: Phase 7B end
+  # BEVEL: Phase 3A begin
+  cuda/bevel_cuda_spec.cpp
+  cuda/bevel_cuda_spec.h
+  cuda/bevel_nvrtc.cpp
+  cuda/bevel_nvrtc.h
+  # BEVEL: Phase 3A end
   cuda/device.cpp
   cuda/device.h
   cuda/device_impl.cpp
@@ -112,6 +137,9 @@ set(SRC_METAL
 )
 
 set(SRC_OPTIX
+  # BEVEL: Phase 12 begin
+  optix/bevel_optix_hw_trace.h
+  # BEVEL: Phase 12 end
   optix/device.cpp
   optix/device.h
   optix/device_impl.cpp
@@ -122,6 +150,28 @@ set(SRC_OPTIX
 )
 
 set(SRC_HEADERS
+  # BEVEL: BV-B9-0 begin
+  bevel_vram_budget.h
+  # BEVEL: BV-B9-0 end
+  # BEVEL: BV-B10-3 begin
+  bevel_kernel_params.h
+  # BEVEL: BV-B10-3 end
+  # BEVEL: BV-B10-2 begin
+  bevel_cutout_bake.h
+  bevel_cutout_cache.h
+  # BEVEL: BV-B10-2 end
+  # BEVEL: BV-B1-4 begin
+  bevel_device_memory.h
+  # BEVEL: BV-B1-4 end
+  # BEVEL: BV-B9-1 begin
+  bevel_vram_reclaim.h
+  # BEVEL: BV-B9-1 end
+  # BEVEL: BV-B9-2 begin
+  bevel_session_arbiter.h
+  # BEVEL: BV-B9-2 end
+  # BEVEL: Phase 7B begin
+  bevel_smart_upscale_gpu.h
+  # BEVEL: Phase 7B end
   device.h
   denoise.h
   graphics_interop.h

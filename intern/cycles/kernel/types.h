@@ -301,7 +301,31 @@ enum PathRayFlag : uint32_t {
 
   /* Path has associated wavelength. */
   PATH_RAY_SPECTRAL = (1U << 27U),
+
+  /* BEVEL: BV-B2-1 begin */
+  /* The first-hit bumped normal was written in full to the denoising normal pass for this sample,
+   * so later hits skip the normal (Bevel denoising feature writer only). */
+  PATH_RAY_BEVEL_DENOISING_NORMAL_DONE = (1U << 28U),
+  /* BEVEL: BV-B2-1 end */
+  /* BEVEL: BV-GLASS-SHADOW begin */
+  /* Multi-round shadow traversal already accumulated transparent shortcut hits in Round 1. */
+  PATH_RAY_BEVEL_SHADOW_ACCUM_DONE = (1U << 29U),
+  /* BEVEL: BV-GLASS-SHADOW end */
+  /* BEVEL: BV-LT03 begin */
+  /* Primary camera path transmitted through clear glass (smooth or low-roughness) so emissive
+   * surfaces behind glass remain visible in the Emission light pass. */
+  PATH_RAY_BEVEL_CLEAR_TRANSMIT = (1U << 31U),
+  /* BEVEL: BV-LT03 end */
 };
+
+/* BEVEL: BV-B2-1 begin */
+static_assert(PATH_RAY_BEVEL_DENOISING_NORMAL_DONE > PATH_RAY_SPECTRAL,
+              "Bevel path flags must stay above the stock path flags");
+static_assert(PATH_RAY_BEVEL_SHADOW_ACCUM_DONE > PATH_RAY_BEVEL_DENOISING_NORMAL_DONE,
+              "Bevel shadow accum flag must stay above earlier path flags");
+static_assert(PATH_RAY_BEVEL_CLEAR_TRANSMIT > PATH_RAY_BEVEL_SHADOW_ACCUM_DONE,
+              "Bevel clear transmit flag must stay above earlier path flags");
+/* BEVEL: BV-B2-1 end */
 
 // 8bit enum, just in case we need to move more variables in it
 enum PathRayMNEE {
@@ -363,6 +387,10 @@ enum ClosureLabel {
   LABEL_SUBSURFACE_SCATTER = 256,
   LABEL_RAY_PORTAL = 512,
   LABEL_CACHE_MISS = 1024,
+  /* BEVEL: BV-LT03 begin */
+  /* Clear glass transmission label for behind-glass Emission pass visibility. */
+  LABEL_BEVEL_CLEAR_TRANSMIT = 2048,
+  /* BEVEL: BV-LT03 end */
 };
 
 /* Render Passes */
@@ -476,16 +504,33 @@ enum CryptomatteType {
 };
 
 struct BsdfEval {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  /* BEVEL: Phase 15 P15-B1: Slim 3-register BsdfEval when light passes and BV-LT04 are inactive. */
+  Spectrum sum;
+#else
   Spectrum diffuse;
   Spectrum glossy;
   Spectrum sum;
+#endif
 };
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+static_assert(sizeof(BsdfEval) == sizeof(Spectrum),
+              "BEVEL_SPEC_NO_LIGHT_PASSES requires slim 3-register BsdfEval");
+#endif
 
 enum DenoisingPassFlag {
   /* Whether to follow reflections for the denoising passes. */
   DENOISING_PASS_FOLLOW_REFLECTIONS = (1 << 0),
   /* Whether to use roughness-based weighting for the albedo or split by the BSDF type. */
   DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING = (1 << 1),
+  /* BEVEL: BV-B2-1 begin */
+  /* Use the Bevel writer that captures the first-hit bumped normal on smooth bumped metal. */
+  DENOISING_PASS_BEVEL_BUMP_NORMAL = (1 << 2),
+  /* BEVEL: BV-B2-1 end */
+  /* BEVEL: Phase 4A begin */
+  /* Master denoiser is active on this render (distinct from user-requested auxiliary passes). */
+  DENOISING_PASS_BEVEL_DENOISE_ACTIVE = (1 << 3),
+  /* BEVEL: Phase 4A end */
 };
 
 /* Closure Filter */
@@ -786,6 +831,12 @@ enum AttributeElement {
   ATTR_ELEMENT_IS_MOTION = (1 << 8),
   ATTR_ELEMENT_IS_NORMAL = (1 << 9),
   ATTR_ELEMENT_IS_BYTE = (1 << 10),
+  /* BEVEL: Phase 5B begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  ATTR_ELEMENT_IS_OCT_TANGENT = (1 << 11),
+  ATTR_ELEMENT_IS_UNORM16 = (1 << 12),
+#endif
+  /* BEVEL: Phase 5B end */
 
   /* Only these combinations are supported by the kernel and can be
    * created on geometry. */
@@ -793,6 +844,12 @@ enum AttributeElement {
 
   ATTR_ELEMENT_CORNER_BYTE = ATTR_ELEMENT_CORNER | ATTR_ELEMENT_IS_BYTE,
   ATTR_ELEMENT_CORNER_NORMAL = ATTR_ELEMENT_CORNER | ATTR_ELEMENT_IS_NORMAL,
+  /* BEVEL: Phase 5B begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  ATTR_ELEMENT_CORNER_OCT_TANGENT = ATTR_ELEMENT_CORNER | ATTR_ELEMENT_IS_OCT_TANGENT,
+  ATTR_ELEMENT_CORNER_UNORM16 = ATTR_ELEMENT_CORNER | ATTR_ELEMENT_IS_UNORM16,
+#endif
+  /* BEVEL: Phase 5B end */
 
   ATTR_ELEMENT_CURVE_KEY_NORMAL = ATTR_ELEMENT_CURVE_KEY | ATTR_ELEMENT_IS_NORMAL,
 };
@@ -889,7 +946,13 @@ struct AttributeMap {
 #  define MAX_VOLUME_STACK_SIZE __MAX_VOLUME_STACK_SIZE__
 #endif
 
-#define MAX_VOLUME_CLOSURE 8  // NOLINT
+/* BEVEL: BV-VOL-SLOT3-L1 begin */
+#ifdef BEVEL_SPEC_MAX_VOLUME_CLOSURE
+#  define MAX_VOLUME_CLOSURE BEVEL_SPEC_MAX_VOLUME_CLOSURE
+#else
+#  define MAX_VOLUME_CLOSURE 8  // NOLINT
+#endif
+/* BEVEL: BV-VOL-SLOT3-L1 end */
 /* Set the maximal resolution to be 128 (2^7) to limit traversing overhead. */
 #define VOLUME_OCTREE_MAX_DEPTH 7
 
@@ -925,8 +988,17 @@ struct ccl_align(16) ShaderClosure {
 
   /* Extra space for closures to store data, somewhat arbitrary but closures
    * assert that their size fits. */
+#if defined(__KERNEL_GPU__) && defined(BEVEL_SPEC_SLIM_CLOSURE)
+  /* BEVEL: Phase 12 BV-SPEC-LMEM-SLIM: 64-byte slim ShaderClosure when isotropic & no BSSRDF/Hair/Sheen. */
+  char pad[32];
+#else
   char pad[sizeof(Spectrum) * 2 + sizeof(float) * 4];
+#endif
 };
+#if defined(__KERNEL_GPU__) && defined(BEVEL_SPEC_SLIM_CLOSURE)
+static_assert(sizeof(ShaderClosure) == 64,
+              "BEVEL_SPEC_SLIM_CLOSURE requires sizeof(ShaderClosure) == 64");
+#endif
 
 /* Shader Data
  *
@@ -974,6 +1046,12 @@ enum ShaderRuntimeFlag {
 
 /* Shader flags that are set after compiling the shaders. */
 enum ShaderDataFlag {
+  /* BEVEL: BV-B2-1 begin */
+  /* The surface graph has a transparent closure (Principled Alpha linked or < 1, Transparent
+   * BSDF, thin-wall glass, Ray Portal), whatever the material's Transparent Shadows option.
+   * Read only by the Bevel denoising normal writer. */
+  SD_BEVEL_HAS_SURFACE_TRANSPARENT = (1 << 11),
+  /* BEVEL: BV-B2-1 end */
   /* If the shader is wavelength-dependent. */
   SD_REQUIRES_WAVELENGTH = (1 << 12),
   /* If Light Path Node is present in the shader graph. */
@@ -1017,6 +1095,11 @@ enum ShaderDataFlag {
   SD_MIS_BACK = (1 << 31),
 };
 
+/* BEVEL: BV-B2-1 begin */
+static_assert(SD_BEVEL_HAS_SURFACE_TRANSPARENT < SD_REQUIRES_WAVELENGTH,
+              "Bevel shader flags must stay below the stock shader flags");
+/* BEVEL: BV-B2-1 end */
+
 /* Object flags. */
 enum ShaderDataObjectFlag : uint {
   /* Holdout for camera rays. */
@@ -1045,6 +1128,19 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+
+  /* BEVEL: BV-LT03 begin */
+  /* Flat architectural glass slab eligible for BV-LT03 clean Fresnel glass shadows.
+   * Deliberately NOT included in `SD_OBJECT_FLAGS` so stock object flag masks stay verbatim. */
+  SD_OBJECT_BEVEL_ARCH_GLASS = (1u << 14),
+  /* BEVEL: BV-LT03 end */
+
+  /* BEVEL: P15-B3 begin */
+  /* Object has at least one shader with SD_HAS_TRANSPARENT_SHADOW (or volume/hair/pointcloud),
+   * enabling opaque-triangle fast exit in OptiX shadow-all anyhit without global shader loads.
+   * Deliberately NOT included in `SD_OBJECT_FLAGS` so stock object flag masks stay verbatim. */
+  SD_OBJECT_BEVEL_HAS_TRANSPARENT_SHADOW = (1u << 15),
+  /* BEVEL: P15-B3 end */
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1147,6 +1243,22 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderDataTinyStorage {
   char pad[sizeof(ShaderData) - sizeof(ShaderClosure) * MAX_CLOSURE];
 };
+
+#  ifdef __KERNEL_BEVEL_VARIANT__
+/* BEVEL: BV-VOL-FAST begin */
+/* ShaderDataVolumeStorage holds only MAX_VOLUME_CLOSURE slots (8) instead of MAX_CLOSURE,
+ * saving (MAX_CLOSURE - MAX_VOLUME_CLOSURE) * sizeof(ShaderClosure) bytes of per-thread GPU local
+ * memory (-4,480 B/thread at MAX_CLOSURE=64). */
+#    if (defined(__VOLUME__) && \
+         (!defined(BEVEL_SPEC_SLOT) || (BEVEL_SPEC_SLOT == 0) || (BEVEL_SPEC_SLOT == 3))) || \
+        (MAX_CLOSURE >= MAX_VOLUME_CLOSURE)
+static_assert(MAX_CLOSURE >= MAX_VOLUME_CLOSURE, "MAX_CLOSURE must be >= MAX_VOLUME_CLOSURE");
+struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderDataVolumeStorage {
+  char pad[sizeof(ShaderData) - sizeof(ShaderClosure) * (MAX_CLOSURE - MAX_VOLUME_CLOSURE)];
+};
+#    endif
+/* BEVEL: BV-VOL-FAST end */
+#  endif
 
 /* ShaderDataCausticsStorage needs the same alignment as ShaderData, or else
  * the pointer cast in AS_SHADER_DATA invokes undefined behavior. */
@@ -1280,6 +1392,14 @@ struct KernelCamera {
    * blur and motion pass output for perspective camera. */
   ProjectionTransform perspective_pre;
   ProjectionTransform perspective_post;
+
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  /* World-to-raster projection matrices at t_center - 1 and t_center + 1 when simultaneous
+   * motion blur + 1-frame motion pass is active (avoids colliding with perspective_pre/post,
+   * which store raster-to-camera matrices for FOV zoom blur under MOTION_BLUR). */
+  ProjectionTransform bevel_motion_pass_worldtoraster_pre;
+  ProjectionTransform bevel_motion_pass_worldtoraster_post;
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   /* Transforms for motion pass. */
   Transform motion_pass_pre;
@@ -1589,6 +1709,23 @@ struct KernelLight {
   };
 };
 static_assert_align(KernelLight, 16);
+
+/* BEVEL: BV-LT04 begin */
+#define BEVEL_LT04_WORLD_SLOT 1
+
+struct ccl_align(16) KernelBevelLightMult {
+  float camera;
+  float diffuse;
+  float glossy;
+  float transmission;
+  float volume;
+  float shadow_opacity;
+  float pad0;
+  float pad1;
+};
+static_assert(sizeof(KernelBevelLightMult) == 32, "KernelBevelLightMult must be 32 bytes");
+static_assert_align(KernelBevelLightMult, 16);
+/* BEVEL: BV-LT04 end */
 
 struct KernelLightDistribution {
   float totarea;

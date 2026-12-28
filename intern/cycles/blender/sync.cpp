@@ -7,6 +7,7 @@
 #include "BKE_object_types.hh"
 #include "BKE_scene.hh"
 #include "DEG_depsgraph_query.hh"
+#include "DNA_camera_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_userdef_types.h"
 #include "DNA_world_types.h"
@@ -29,6 +30,7 @@
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 
+#include "device/bevel_vram_budget.h" /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming */
 #include "device/device.h"
 
 #include "blender/device.h"
@@ -36,12 +38,35 @@
 #include "blender/sync.h"
 #include "blender/util.h"
 
+/* BEVEL: BV-B1-4 begin */
+#include "integrator/bevel_path_pool.h"
+/* BEVEL: BV-B1-4 end */
+/* BEVEL: BV-B2-1 begin */
+#include "integrator/bevel_denoise_guides.h"
+/* BEVEL: BV-B2-1 end */
+/* BEVEL: BV-B3-3 begin */
+#include "blender/bevel_temporal_session.h"
+/* BEVEL: BV-B3-3 end */
+/* BEVEL: BV-B5-5 begin */
+#include "blender/bevel_seed.h"
+/* BEVEL: BV-B5-5 end */
+/* BEVEL: BV-B5-1 begin */
+#include "session/bevel_tiles.h"
+/* BEVEL: BV-B5-1 end */
+/* BEVEL: BV-DN05 begin */
+#include "integrator/bevel_metalfx_config.h"
+/* BEVEL: BV-DN05 end */
 #include "integrator/denoiser.h"
 
 #include "util/debug.h"
 
 #include "util/hash.h"
 #include "util/log.h"
+
+/* BEVEL: BV-VP-BLUENOISE begin */
+#include <cstdlib>
+#include <cstring>
+/* BEVEL: BV-VP-BLUENOISE end */
 
 CCL_NAMESPACE_BEGIN
 
@@ -363,6 +388,39 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
 
   Integrator *integrator = scene->integrator;
 
+  /* BEVEL: F0 begin */
+  const int bevel_mode = get_enum(cscene, "bevel_mode", 2, 0);
+  integrator->set_bevel_enabled(bevel_mode == 0);
+  /* BEVEL: F0 end */
+
+  /* BEVEL: BV-VP-1 begin */
+  integrator->set_bevel_viewport_mode(!background);
+  /* BEVEL: BV-VP-1 end */
+
+  /* BEVEL: BV-P1-1 begin */
+  /* Compact 1-channel BYTE upload for opaque grayscale packed/builtin images (Bevel mode only;
+   * strictly off in Stock Cycles mode). Runs before `sync_shaders` and `builtin_images_load`. */
+  scene->image_manager->set_bevel_compact_grayscale(bevel_mode == 0);
+  /* BEVEL: BV-P1-1 end */
+
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming begin */
+  /* Pressure-triggered mip/tile streaming for packed/builtin images (Bevel mode only; strictly
+   * off in Stock Cycles mode). Runs before `sync_shaders` and `builtin_images_load`. */
+  {
+    BevelPackedStreamPolicy packed_stream_policy = BEVEL_PACKED_STREAM_OFF;
+    if (bevel_mode == 0) {
+      const bool enabled = !RNA_struct_find_property(&cscene, "bevel_packed_mip_streaming") ||
+                           get_boolean(cscene, "bevel_packed_mip_streaming");
+      packed_stream_policy = enabled ? BEVEL_PACKED_STREAM_AUTO : BEVEL_PACKED_STREAM_OFF;
+      bevel_packed_stream_env_policy(packed_stream_policy);
+    }
+    scene->image_manager->set_bevel_packed_streaming_policy(packed_stream_policy);
+    if (packed_stream_policy == BEVEL_PACKED_STREAM_OFF) {
+      scene->image_manager->bevel_revert_packed_tiled(scene);
+    }
+  }
+  /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming end */
+
   integrator->set_min_bounce(get_int(cscene, "min_light_bounces"));
   integrator->set_max_bounce(get_int(cscene, "max_bounces"));
 
@@ -404,8 +462,25 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   }
   integrator->set_use_custom_pixel_jitter_sample(use_custom_pixel_jitter_sample);
 
+  /* BEVEL: BV-B3-3 begin */
+  /* Temporal denoising takes part only in final animation renders in Bevel mode under a temporal
+   * stage set by the temporal operator/CLI; everything else stays stock. */
+  bevel_temporal_sync_activation(
+      bevel_temporal_inputs(b_view_layer, background, denoise_device_info));
+  /* BEVEL: BV-B3-3 end */
+
   int seed = get_int(cscene, "seed");
-  if (get_boolean(cscene, "use_animated_seed")) {
+  if (get_boolean(cscene, "use_animated_seed") /* BEVEL: BV-B3-3 begin */ ||
+      bevel_temporal_bake_active() /* BEVEL: BV-B3-3 end */
+      /* BEVEL: BV-B5-5 begin */
+      /* Per-frame noise in Bevel final renders; the saved checkbox is not read or changed. */
+      || bevel_animated_seed_active(bevel_mode == 0,
+                                    get_boolean(cscene, "bevel_animated_seed"),
+                                    !background,
+                                    (b_engine->flag & blender::RE_ENGINE_PREVIEW) != 0,
+                                    b_bake_target != nullptr)
+      /* BEVEL: BV-B5-5 end */)
+  {
     seed = hash_uint2(b_scene->r.cfra, get_int(cscene, "seed"));
     if (b_scene->r.subframe != 0.0f) {
       /* TODO(sergey): Ideally should be some sort of hash_merge,
@@ -458,6 +533,25 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
       break;
   }
 
+  /* BEVEL: BV-VP-BLUENOISE begin */
+  /* Upgrade legacy `TABULATED_SOBOL` scenes to 1-SPP-optimized blue-noise (`BLUE_NOISE_FIRST`)
+   * strictly in interactive Bevel viewport renders (unless `BEVEL_DISABLE_VP_BLUENOISE` is set).
+   * Never alter F12 background renders, material previews, baking, or Stock Cycles mode. */
+  {
+    const bool is_engine_preview = (b_engine->flag & blender::RE_ENGINE_PREVIEW) != 0;
+    if (bevel_mode == 0 && !background && !is_engine_preview && b_bake_target == nullptr &&
+        sampling_pattern == SAMPLING_PATTERN_TABULATED_SOBOL)
+    {
+      const char *env_disable = std::getenv("BEVEL_DISABLE_VP_BLUENOISE");
+      const bool disabled = (env_disable != nullptr && env_disable[0] != '\0' &&
+                             std::strcmp(env_disable, "0") != 0);
+      if (!disabled) {
+        sampling_pattern = SAMPLING_PATTERN_BLUE_NOISE_FIRST;
+      }
+    }
+  }
+  /* BEVEL: BV-VP-BLUENOISE end */
+
   const bool is_vertex_baking = b_bake_target &&
                                 b_scene->r.bake.target != blender::R_BAKE_TARGET_IMAGE_TEXTURES;
   scene->bake_manager->set_use_seed(is_vertex_baking);
@@ -485,6 +579,149 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
     integrator->set_adaptive_threshold(get_float(cscene, "adaptive_threshold"));
     integrator->set_adaptive_min_samples(get_int(cscene, "adaptive_min_samples"));
   }
+
+  /* BEVEL: BV-B1-1 / BV-VP-1 begin */
+  /* Final renders and interactive viewport in Bevel mode; material previews and Stock Cycles mode
+   * keep the stock minimum. */
+  const bool engine_preview = (b_engine->flag & blender::RE_ENGINE_PREVIEW) != 0;
+  integrator->set_bevel_adaptive_budget(bevel_mode == 0 && !engine_preview &&
+                                        get_boolean(cscene, "bevel_adaptive_budget"));
+  /* BEVEL: BV-B1-1 / BV-VP-1 end */
+
+  /* BEVEL: BV-B1-4 / BV-VP-1 begin */
+  /* Final renders use the full pool factor (4x); interactive viewport caps at 2x max so VRAM
+   * headroom stays safe; material previews and Stock Cycles mode keep the stock pool (1x). */
+  const int path_pool_factor = (bevel_mode == 0 && !engine_preview &&
+                                get_boolean(cscene, "bevel_path_pool")) ?
+                                   (preview ? min(BEVEL_PATH_POOL_FACTOR, 2) :
+                                              BEVEL_PATH_POOL_FACTOR) :
+                                   1;
+  integrator->set_bevel_path_pool_factor(path_pool_factor);
+  /* BEVEL: BV-B1-4 / BV-VP-1 end */
+
+  /* BEVEL: BV-B10-1 begin */
+  /* Fast Cut-Out Shadows inputs. The switch and debug overrides read as off outside Bevel mode;
+   * baking is a mode-independent host input. Works in both final renders and rendered viewport. */
+  {
+    const bool cutout_switch = bevel_mode == 0 && get_boolean(cscene, "bevel_omm");
+    integrator->set_bevel_cutout_switch(cutout_switch);
+    integrator->set_bevel_cutout_baking(b_bake_target != nullptr);
+    integrator->set_bevel_cutout_debug_mode(
+        cutout_switch ? clamp(get_int(cscene, "debug_bevel_cutout_mode"), 0, 2) : 0);
+    integrator->set_bevel_cutout_debug_block_shift(
+        cutout_switch ? clamp(get_int(cscene, "debug_bevel_cutout_block_shift"), 0, 3) : 0);
+    integrator->set_bevel_cutout_verify(cutout_switch &&
+                                        get_boolean(cscene, "debug_bevel_cutout_verify"));
+    integrator->set_bevel_cutout_cap_mb(
+        cutout_switch ? max(get_int(cscene, "debug_bevel_cutout_cap_mb"), 0) : 0);
+  }
+  /* BEVEL: BV-B10-1 end */
+
+  /* BEVEL: BV-P1-4 begin */
+  /* Bounded VNDF GGX sampling: active in Bevel mode when enabled; forced off in Stock mode. */
+  integrator->set_bevel_bounded_vndf(bevel_mode == 0 &&
+                                     get_boolean(cscene, "bevel_bounded_vndf"));
+  /* BEVEL: BV-P1-4 end */
+
+  /* BEVEL: BV-LT02 begin */
+  bool bevel_light_mixer_denoise = false;
+  if (bevel_mode == 0 && b_bake_target == nullptr && background && !preview && !engine_preview &&
+      RNA_struct_find_property(&cscene, "bevel_light_mixer_denoise"))
+  {
+    bevel_light_mixer_denoise = get_boolean(cscene, "bevel_light_mixer_denoise");
+  }
+  integrator->set_bevel_light_mixer_denoise(bevel_light_mixer_denoise);
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-DISP begin */
+  bool bevel_disp_shot_freeze = false;
+  int bevel_disp_vram_budget_mb = 1024;
+  if (bevel_mode == 0 && b_bake_target == nullptr) {
+    bevel_disp_shot_freeze = RNA_struct_find_property(&cscene, "bevel_disp_shot_freeze") ?
+                                 get_boolean(cscene, "bevel_disp_shot_freeze") :
+                                 false;
+    bevel_disp_vram_budget_mb =
+        RNA_struct_find_property(&cscene, "bevel_disp_vram_budget_mb") ?
+            clamp(get_int(cscene, "bevel_disp_vram_budget_mb"), 128, 16384) :
+            1024;
+  }
+  integrator->set_bevel_disp_shot_freeze(bevel_disp_shot_freeze);
+  integrator->set_bevel_disp_vram_budget_mb(bevel_disp_vram_budget_mb);
+  /* BEVEL: BV-DISP end */
+
+  /* BEVEL: Phase 2B begin */
+  integrator->set_bevel_glass_shadow(
+      bevel_mode == 0 && RNA_struct_find_property(&cscene, "bevel_glass_shadow") &&
+      get_boolean(cscene, "bevel_glass_shadow"));
+  integrator->set_bevel_turbo_transport(
+      bevel_mode == 0 && RNA_struct_find_property(&cscene, "bevel_turbo_transport") &&
+      get_boolean(cscene, "bevel_turbo_transport"));
+  integrator->set_bevel_fast_volume_indirect(
+      bevel_mode == 0 && RNA_struct_find_property(&cscene, "bevel_fast_volume_indirect") &&
+      get_boolean(cscene, "bevel_fast_volume_indirect"));
+  /* BEVEL: Phase 2B end */
+
+  /* BEVEL: Phase 2C begin */
+  integrator->set_bevel_lt03_glass_shadows(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_lt03_glass_shadows") &&
+      get_boolean(cscene, "bevel_lt03_glass_shadows"));
+  integrator->set_bevel_mat08_round_edges(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_mat08_round_edges") &&
+      get_boolean(cscene, "bevel_mat08_round_edges"));
+  /* BEVEL: Phase 2C end */
+
+  /* BEVEL: Phase 4A begin */
+  integrator->set_bevel_shadow_direct(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_shadow_direct") &&
+      get_boolean(cscene, "bevel_shadow_direct"));
+  integrator->set_bevel_perceptual_as(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_perceptual_as") &&
+      get_boolean(cscene, "bevel_perceptual_as"));
+  integrator->set_bevel_optix_upscale2x_sharpen(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_optix_upscale2x_sharpen") &&
+      get_boolean(cscene, "bevel_optix_upscale2x_sharpen"));
+  /* BEVEL: Phase 4A end */
+
+  /* BEVEL: BV-MG01 begin */
+  integrator->set_bevel_multi_work_steal(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_multi_work_steal") &&
+      get_boolean(cscene, "bevel_multi_work_steal"));
+  /* BEVEL: BV-MG01 end */
+
+  /* BEVEL: Phase 5A begin */
+  integrator->set_bevel_auto_portals(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_auto_portals") &&
+      get_boolean(cscene, "bevel_auto_portals"));
+  integrator->set_bevel_smart_clamp(
+      bevel_mode == 0 && b_bake_target == nullptr &&
+      RNA_struct_find_property(&cscene, "bevel_smart_clamp") &&
+      get_boolean(cscene, "bevel_smart_clamp"));
+  /* BEVEL: Phase 5A end */
+
+  /* BEVEL: BV-LOOKDEV-CLAY begin */
+  /* Strictly viewport-only and Bevel-mode-only: force OFF in Stock Cycles mode, F12 background
+   * renders, material previews, and baking. Routes through `ShaderManager` without touching
+   * `scene->integrator` so toggling never triggers BVH/mesh/image re-sync. */
+  {
+    BevelLookdevOverride lookdev_override = BEVEL_LOOKDEV_OFF;
+    if (bevel_mode == 0 && !background && !engine_preview && b_bake_target == nullptr &&
+        RNA_struct_find_property(&cscene, "bevel_lookdev_override"))
+    {
+      lookdev_override = static_cast<BevelLookdevOverride>(
+          get_enum(cscene, "bevel_lookdev_override", BEVEL_LOOKDEV_NUM, BEVEL_LOOKDEV_OFF));
+    }
+    if (scene->shader_manager != nullptr) {
+      scene->shader_manager->set_bevel_lookdev_override(scene, lookdev_override);
+    }
+  }
+  /* BEVEL: BV-LOOKDEV-CLAY end */
 
   if (get_boolean(cscene, "use_fast_gi")) {
     if (preview) {
@@ -536,6 +773,19 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
     denoise_params.use = false;
   }
 
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+  /* Disable F12 Smart Upscale during temporal BAKE/REPLAY using `bevel_temporal_stage()` in
+   * addition to `bevel_temporal_bake_active()`, because frame 0 hashes denoise params before
+   * `bevel_temporal_bake_active()` flips true — mismatching frame 1+ and resetting manifest.json. */
+  if ((denoise_params.type == DENOISER_OPTIX ||
+       denoise_params.type == DENOISER_OPENIMAGEDENOISE) &&
+      (bevel_mode != 0 || engine_preview || b_bake_target != nullptr ||
+       bevel_temporal_bake_active() || bevel_temporal_stage() != BEVEL_TEMPORAL_NONE))
+  {
+    denoise_params.upscale_factor = 1.0f;
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
+
   integrator->set_use_denoise(denoise_params.use);
 
   /* Only update denoiser parameters if the denoiser is actually used. This allows to tweak
@@ -550,6 +800,29 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
     integrator->set_denoiser_quality(denoise_params.quality);
     integrator->set_denoiser_upscale_factor(denoise_params.upscale_factor);
   }
+
+  /* BEVEL: BV-B2-1 / BV-VP-1 begin */
+  /* OpenImageDenoise final renders and interactive viewport in Bevel mode; material previews,
+   * baking, other denoisers and Stock Cycles mode keep the stock denoising guides. */
+  {
+    BevelDenoiseGuideInputs guide_inputs;
+    guide_inputs.bevel_mode = (bevel_mode == 0);
+    guide_inputs.background = background;
+    guide_inputs.engine_preview = engine_preview;
+    guide_inputs.baking = (b_bake_target != nullptr);
+    guide_inputs.denoise_use = denoise_params.use;
+    guide_inputs.type = denoise_params.type;
+    guide_inputs.passes = denoise_params.passes;
+    guide_inputs.sw_bump_normal = get_boolean(cscene, "bevel_denoise_bump_normal");
+    BevelDenoiseGuideFlags guide_flags = bevel_denoise_guide_flags(guide_inputs);
+    if (!background) {
+      BevelDenoiseGuideInputs viewport_inputs = guide_inputs;
+      viewport_inputs.background = true;
+      guide_flags = bevel_denoise_guide_flags(viewport_inputs);
+    }
+    scene->film->set_bevel_denoise_bump_normal(guide_flags.bump_normal);
+  }
+  /* BEVEL: BV-B2-1 / BV-VP-1 end */
 
   float scrambling_distance = get_float(cscene, "scrambling_distance");
   const bool auto_scrambling_distance = get_boolean(cscene, "auto_scrambling_distance");
@@ -579,7 +852,12 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   const bool preview_scrambling_distance = get_boolean(cscene, "preview_scrambling_distance");
   if ((preview && !preview_scrambling_distance) ||
       sampling_pattern != SAMPLING_PATTERN_TABULATED_SOBOL ||
-      (denoise_params.use && denoise_params.type == DENOISER_DLSS))
+      (denoise_params.use &&
+       (denoise_params.type == DENOISER_DLSS
+        /* BEVEL: BV-DN05 begin */
+        || denoise_params.type == DENOISER_METALFX
+        /* BEVEL: BV-DN05 end */
+        )))
   {
     scrambling_distance = 1.0f;
   }
@@ -1137,6 +1415,14 @@ SessionParams BlenderSync::get_session_params(blender::RenderEngine &b_engine,
     params.use_auto_tile = false;
   }
 
+  /* BEVEL: BV-B5-1 begin */
+  /* Final renders in Bevel mode only: off in Stock mode, the viewport and material previews. */
+  params.bevel_balanced_tiles = background && (b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 &&
+                                get_enum(cscene, "bevel_mode", 2, 0) == 0 &&
+                                get_boolean(cscene, "bevel_balanced_tiles");
+  params.bevel_untile_at_default = params.bevel_balanced_tiles && BEVEL_TILES_UNTILE_AT_DEFAULT;
+  /* BEVEL: BV-B5-1 end */
+
   return params;
 }
 
@@ -1190,6 +1476,90 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
         denoising.use = false;
       }
     }
+
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+    const int bevel_mode_bg = get_enum(cscene, "bevel_mode", 2, 0);
+    if (bevel_mode_bg == 0 && denoising.use && !bevel_temporal_bake_active() &&
+        bevel_temporal_stage() == BEVEL_TEMPORAL_NONE)
+    {
+      enum BevelSmartUpscaleMode {
+        BEVEL_SMART_UPSCALE_OFF = 0,
+        BEVEL_SMART_UPSCALE_QUALITY = 1,
+        BEVEL_SMART_UPSCALE_PERFORMANCE = 2,
+        BEVEL_SMART_UPSCALE_OPTIX_2X = 3,
+        BEVEL_SMART_UPSCALE_NUM,
+      };
+      int smart_upscale_mode = BEVEL_SMART_UPSCALE_OFF;
+      if (RNA_struct_find_property(&cscene, "bevel_smart_upscale")) {
+        smart_upscale_mode = get_enum(
+            cscene, "bevel_smart_upscale", BEVEL_SMART_UPSCALE_NUM, BEVEL_SMART_UPSCALE_OFF);
+      }
+      if (smart_upscale_mode == BEVEL_SMART_UPSCALE_OFF && denoising.type == DENOISER_OPTIX &&
+          RNA_struct_find_property(&cscene, "bevel_optix_upscale2x") &&
+          get_boolean(cscene, "bevel_optix_upscale2x"))
+      {
+        smart_upscale_mode = BEVEL_SMART_UPSCALE_OPTIX_2X;
+      }
+
+      bool bevel_camera_has_dof = false;
+      if (b_scene.camera != nullptr && b_scene.camera->type == blender::OB_CAMERA &&
+          b_scene.camera->data != nullptr)
+      {
+        const auto *b_cam = reinterpret_cast<const blender::Camera *>(b_scene.camera->data);
+        bevel_camera_has_dof = (b_cam->dof.flag & blender::CAM_DOF_ENABLED) != 0 &&
+                               b_cam->dof.aperture_fstop > 0.0f;
+      }
+
+      switch (smart_upscale_mode) {
+        case BEVEL_SMART_UPSCALE_QUALITY:
+          denoising.type = DENOISER_OPENIMAGEDENOISE;
+          denoising.upscale_factor = 1.5f;
+          if (input_passes != DENOISER_INPUT_RGB &&
+              denoising.prefilter != DENOISER_PREFILTER_ACCURATE)
+          {
+            denoising.prefilter = DENOISER_PREFILTER_ACCURATE;
+          }
+          break;
+        case BEVEL_SMART_UPSCALE_PERFORMANCE:
+          denoising.type = DENOISER_OPENIMAGEDENOISE;
+          denoising.upscale_factor = 2.0f;
+          if (input_passes != DENOISER_INPUT_RGB &&
+              denoising.prefilter != DENOISER_PREFILTER_ACCURATE)
+          {
+            denoising.prefilter = DENOISER_PREFILTER_ACCURATE;
+          }
+          break;
+        case BEVEL_SMART_UPSCALE_OPTIX_2X:
+          if (Denoiser::is_device_supported(DENOISER_OPTIX, denoise_device_info)) {
+            denoising.type = DENOISER_OPTIX;
+            denoising.upscale_factor = 2.0f;
+            if (bevel_camera_has_dof) {
+              /* NVIDIA's UPSCALE2X internal albedo demodulation rings into spiderweb artifacts on
+               * bright DoF bokeh discs over dark backgrounds; run RGB-only when DoF is enabled. */
+              input_passes = DENOISER_INPUT_RGB;
+            }
+          }
+          else {
+            LOG_WARNING << "Bevel Smart Upscale (OptiX 2x) is not supported on device '"
+                        << denoise_device_info.description
+                        << "'; falling back to Smart Upscale Performance (OIDN 2.0x) while "
+                           "preserving GPU denoising.";
+            if (denoising.type == DENOISER_OPTIX || denoising.type == DENOISER_NONE) {
+              denoising.type = DENOISER_OPENIMAGEDENOISE;
+            }
+            denoising.upscale_factor = (denoising.type == DENOISER_OPENIMAGEDENOISE) ? 2.0f : 1.0f;
+            if (denoising.upscale_factor > 1.0f && input_passes != DENOISER_INPUT_RGB &&
+                denoising.prefilter != DENOISER_PREFILTER_ACCURATE)
+            {
+              denoising.prefilter = DENOISER_PREFILTER_ACCURATE;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
   }
   else {
     /* Viewport Denoising */
@@ -1255,6 +1625,37 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
                          DENOISER_PASS_BACKWARD_MOTION | DENOISER_PASS_SPECULAR_MOTION;
       return denoising;
     }
+
+    /* BEVEL: BV-DN05 begin */
+    if (denoising.type == DENOISER_METALFX) {
+      const int bevel_mode_vp = get_enum(cscene, "bevel_mode", 2, 0);
+      if (bevel_mode_vp != 0) {
+        /* Stock Cycles mode: MetalFX is a Bevel feature; fall back cleanly to Stock automatic
+         * viewport denoiser selection. */
+        denoising.type = Denoiser::automatic_viewport_denoiser_type(denoise_device_info);
+        if (denoising.type == DENOISER_NONE) {
+          denoising.use = false;
+        }
+      }
+      else {
+        /* Disable denoising when MetalFX is not supported on the active device. */
+        if (!Denoiser::is_device_supported(denoising.type, denoise_device_info)) {
+          denoising.use = false;
+        }
+
+        denoising.start_sample = 0;
+
+        const int upscale_quality_enum = get_enum(cscene,
+                                                  "preview_denoising_upscale_quality",
+                                                  DENOISER_UPSCALE_NUM,
+                                                  DENOISER_UPSCALE_BALANCED);
+        bevel_metalfx_upscale_from_quality(
+            upscale_quality_enum, denoising.quality, denoising.upscale_factor);
+        denoising.passes = bevel_metalfx_required_passes();
+        return denoising;
+      }
+    }
+    /* BEVEL: BV-DN05 end */
   }
 
   switch (input_passes) {
@@ -1274,6 +1675,16 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
       LOG_ERROR << "Unhandled input passes enum " << input_passes;
       break;
   }
+
+  /* BEVEL: BV-LT02 begin */
+  const int bevel_mode = get_enum(cscene, "bevel_mode", 2, 0);
+  denoising.bevel_light_mixer_denoise = false;
+  if (bevel_mode == 0 && background &&
+      RNA_struct_find_property(&cscene, "bevel_light_mixer_denoise"))
+  {
+    denoising.bevel_light_mixer_denoise = get_boolean(cscene, "bevel_light_mixer_denoise");
+  }
+  /* BEVEL: BV-LT02 end */
 
   return denoising;
 }

@@ -42,7 +42,13 @@ template<typename T> struct kernel_array {
 struct KernelGlobalsCPU {
 #define KERNEL_DATA_ARRAY(type, name) kernel_array<const type> name;
 #define KERNEL_DATA_ARRAY_WRITABLE(type, name) kernel_array<type> name;
+/* BEVEL: BV-B10-3 begin */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+  /* BEVEL: BV-B10-3 end */
 
   KernelData data = {};
 
@@ -50,6 +56,20 @@ struct KernelGlobalsCPU {
 
   ProfilingState profiler;
 };
+
+/* BEVEL: BV-B10-3 begin */
+/* Bevel kernel data arrays (`kernel/bevel_data_arrays.h`), stored as the final member of
+ * `ThreadKernelGlobalsCPU` rather than `KernelGlobalsCPU` so every stock member of both structs
+ * retains its stock offset. Bound by name via `bevel_kernel_global_memory_copy` and copied into
+ * each thread's globals. */
+struct BevelKernelArraysCPU {
+#define KERNEL_DATA_ARRAY(type, name) kernel_array<const type> name;
+#define KERNEL_DATA_ARRAY_WRITABLE(type, name) kernel_array<type> name;
+#include "kernel/bevel_data_arrays.h"
+#undef KERNEL_DATA_ARRAY
+#undef KERNEL_DATA_ARRAY_WRITABLE
+};
+/* BEVEL: BV-B10-3 end */
 
 /* Per-thread global state.
  *
@@ -91,6 +111,12 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
 
  protected:
   Profiler &cpu_profiler_;
+
+  /* BEVEL: BV-B10-3 begin */
+ public:
+  /* Placed after every stock member of ThreadKernelGlobalsCPU (see BevelKernelArraysCPU). */
+  BevelKernelArraysCPU bevel;
+  /* BEVEL: BV-B10-3 end */
 };
 
 using KernelGlobals = const ThreadKernelGlobalsCPU *;
@@ -98,6 +124,8 @@ using KernelGlobals = const ThreadKernelGlobalsCPU *;
 /* Abstraction macros */
 #define kernel_data_fetch(name, index) (kg->name.fetch(index))
 #define kernel_data_array(name) (kg->name.data)
+/* BEVEL: BV-B10-3: Bevel arrays live in `kg->bevel` on CPU. */
+#define bevel_kernel_data_fetch(name, index) (kg->bevel.name.fetch(index))
 #define kernel_data (kg->data)
 #if defined(WITH_PATH_GUIDING)
 #  define guiding_guiding_field kg->opgl_guiding_field

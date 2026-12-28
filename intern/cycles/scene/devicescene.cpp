@@ -72,7 +72,16 @@ DeviceScene::DeviceScene(Device *device)
                                       "image_texture_tile_access_state",
                                       MEM_GLOBAL,
                                       MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
-      image_texture_udims(device, "image_texture_udims", MEM_GLOBAL)
+      image_texture_udims(device, "image_texture_udims", MEM_GLOBAL),
+      /* BEVEL: BV-B10-3 begin */
+      bevel_cutout_shader(device, "bevel_cutout_shader", MEM_GLOBAL),
+      bevel_cutout_object(device, "bevel_cutout_object", MEM_GLOBAL),
+      bevel_cutout_grid(device, "bevel_cutout_grid", MEM_GLOBAL),
+      bevel_cutout_states(device, "bevel_cutout_states", MEM_GLOBAL),
+      /* BEVEL: BV-B10-3 end */
+      /* BEVEL: BV-LT04 begin */
+      bevel_light_mults(device, "bevel_light_mults", MEM_GLOBAL)
+/* BEVEL: BV-LT04 end */
 {
   memset((void *)&data, 0, sizeof(data));
 }

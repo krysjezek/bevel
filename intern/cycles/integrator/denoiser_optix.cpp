@@ -15,12 +15,20 @@
 CCL_NAMESPACE_BEGIN
 
 OptiXDenoiser::OptiXDenoiser(Device *denoiser_device, const DenoiseParams &params)
-    : DenoiserGPU(denoiser_device, params), state_(denoiser_device, "__denoiser_state", true)
+    : DenoiserGPU(denoiser_device, params),
+      state_(denoiser_device, "__denoiser_state", true),
+      /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+      upscale_input_(denoiser_device, "__denoiser_upscale_input", true)
+      /* BEVEL: BV-OPTIX-UPSCALE2X end */
 {
 }
 
 OptiXDenoiser::~OptiXDenoiser()
 {
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  upscale_input_.free();
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
   /* It is important that the OptixDenoiser handle is destroyed before the OptixDeviceContext
    * handle, which is guaranteed since the local denoising device owning the OptiX device context
    * is deleted as part of the Denoiser class destructor call after this. */
@@ -61,7 +69,17 @@ bool OptiXDenoiser::denoise_create_if_needed(DenoiseContext &context)
   const bool use_pass_normal = (context.denoise_params.passes & DENOISER_PASS_NORMAL) != 0;
   const bool use_pass_motion = context.denoise_params.temporally_stable &&
                                context.guiding_params.pass_flow != PASS_UNUSED;
-  const bool use_upscale_model = context.denoise_params.upscale_factor == 2.0f;
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  const bool dimensions_upscaled_2x =
+      (context.buffer_params.width > 0) && (context.buffer_params.height > 0) &&
+      (context.denoised_buffer_params.width == context.buffer_params.width * 2) &&
+      (context.denoised_buffer_params.height == context.buffer_params.height * 2);
+  const bool use_upscale_model = (context.denoise_params.upscale_factor == 2.0f) &&
+                                 dimensions_upscaled_2x;
+  if (!use_upscale_model && upscale_input_.device_pointer != 0) {
+    upscale_input_.free();
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
   const bool recreate_denoiser = (optix_denoiser_ == nullptr) ||
                                  (use_pass_albedo_ != use_pass_albedo) ||
@@ -169,6 +187,106 @@ bool OptiXDenoiser::denoise_configure_if_needed(DenoiseContext &context)
   return true;
 }
 
+/* BEVEL: BV-OPTIX-UPSCALE2X begin */
+void OptiXDenoiser::denoise_color_read(const DenoiseContext &context, const DenoisePass &pass)
+{
+  if (!use_upscale_model_) {
+    DenoiserGPU::denoise_color_read(context, pass);
+    return;
+  }
+
+  const size_t num_floats = static_cast<size_t>(context.buffer_params.width) *
+                            static_cast<size_t>(context.buffer_params.height) *
+                            static_cast<size_t>(pass.num_components);
+  if (upscale_input_.data_size != num_floats || upscale_input_.device_pointer == 0) {
+    if (upscale_input_.device_pointer == 0) {
+      upscale_input_.data_size = 0;
+    }
+    upscale_input_.device = denoiser_device_;
+    upscale_input_.alloc_to_device(num_floats);
+  }
+  if (upscale_input_.device_pointer == 0) {
+    return;
+  }
+
+  PassAccessor::PassAccessInfo pass_access_info;
+  pass_access_info.type = pass.type;
+  pass_access_info.mode = PassMode::NOISY;
+  pass_access_info.offset = pass.noisy_offset;
+  pass_access_info.use_approximate_shadow_catcher = false;
+  pass_access_info.use_approximate_shadow_catcher_background = false;
+  pass_access_info.show_active_pixels = false;
+
+  const PassAccessorGPU pass_accessor(
+      denoiser_queue_.get(), pass_access_info, 1.0f, context.num_samples);
+
+  PassAccessor::Destination destination(pass_access_info.type, pass_access_info.mode);
+  destination.d_pixels = upscale_input_.device_pointer;
+  destination.num_components = pass.num_components;
+  destination.pixel_offset = 0;
+  destination.pixel_stride = pass.num_components;
+
+  BufferParams buffer_params = context.buffer_params;
+  buffer_params.window_x = 0;
+  buffer_params.window_y = 0;
+  buffer_params.window_width = buffer_params.width;
+  buffer_params.window_height = buffer_params.height;
+
+  pass_accessor.get_render_tile_pixels(context.render_buffers, buffer_params, destination);
+}
+
+bool OptiXDenoiser::denoise_filter_color_preprocess(const DenoiseContext &context,
+                                                    const DenoisePass &pass)
+{
+  if (!use_upscale_model_) {
+    return DenoiserGPU::denoise_filter_color_preprocess(context, pass);
+  }
+
+  if (upscale_input_.device_pointer == 0) {
+    return false;
+  }
+
+  const int width = context.buffer_params.width;
+  const int height = context.buffer_params.height;
+  const int zero = 0;
+  const int pass_stride = pass.num_components;
+
+  if (!context.denoise_params.temporally_stable) {
+    const int flip_work_size = width * (height / 2);
+    if (flip_work_size > 0) {
+      const DeviceKernelArguments flip_args(&upscale_input_.device_pointer,
+                                            &zero,
+                                            &zero,
+                                            &width,
+                                            &height,
+                                            &zero,
+                                            &width,
+                                            &pass_stride,
+                                            &zero,
+                                            &pass.num_components);
+      if (!denoiser_queue_->enqueue(
+              DEVICE_KERNEL_FILTER_COLOR_FLIP_Y, flip_work_size, flip_args))
+      {
+        return false;
+      }
+    }
+  }
+
+  const int work_size = width * height;
+  const DeviceKernelArguments args(&upscale_input_.device_pointer,
+                                   &zero,
+                                   &zero,
+                                   &width,
+                                   &height,
+                                   &zero,
+                                   &width,
+                                   &pass_stride,
+                                   &zero);
+
+  return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args);
+}
+/* BEVEL: BV-OPTIX-UPSCALE2X end */
+
 bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass &pass)
 {
   /* Set up input and output layer information. */
@@ -180,20 +298,52 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
   OptixImage2D output_layer = {0};
   OptixImage2D prev_output_layer = {0};
 
-  /* Color pass. */
+  /* Color pass and output pass. */
   {
     const int pass_denoised = pass.denoised_offset;
     const int64_t pass_stride_in_bytes = context.buffer_params.pass_stride * sizeof(float);
 
-    color_layer.data = context.render_buffers->buffer.device_pointer +
-                       pass_denoised * sizeof(float);
-    color_layer.width = context.buffer_params.width;
-    color_layer.height = context.buffer_params.height;
-    color_layer.rowStrideInBytes = pass_stride_in_bytes * context.buffer_params.stride;
-    color_layer.pixelStrideInBytes = pass_stride_in_bytes;
-    color_layer.format = pass.num_components > 3 && use_upscale_model_ ?
-                             OPTIX_PIXEL_FORMAT_FLOAT4 :
-                             OPTIX_PIXEL_FORMAT_FLOAT3;
+    /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+    if (use_upscale_model_) {
+      if (upscale_input_.device_pointer == 0) {
+        return false;
+      }
+      const int64_t input_pixel_stride_in_bytes = pass.num_components * sizeof(float);
+      color_layer.data = upscale_input_.device_pointer;
+      color_layer.width = context.buffer_params.width;
+      color_layer.height = context.buffer_params.height;
+      color_layer.rowStrideInBytes = input_pixel_stride_in_bytes * context.buffer_params.width;
+      color_layer.pixelStrideInBytes = input_pixel_stride_in_bytes;
+      color_layer.format = pass.num_components > 3 ? OPTIX_PIXEL_FORMAT_FLOAT4 :
+                                                     OPTIX_PIXEL_FORMAT_FLOAT3;
+
+      const int64_t out_pass_stride_in_bytes = context.denoised_buffer_params.pass_stride *
+                                               sizeof(float);
+      output_layer.data = context.render_buffers->buffer.device_pointer +
+                          pass_denoised * sizeof(float);
+      output_layer.width = context.denoised_buffer_params.width;
+      output_layer.height = context.denoised_buffer_params.height;
+      output_layer.pixelStrideInBytes = out_pass_stride_in_bytes;
+      output_layer.rowStrideInBytes = out_pass_stride_in_bytes *
+                                      context.denoised_buffer_params.stride;
+      output_layer.format = color_layer.format;
+    }
+    else {
+      color_layer.data = context.render_buffers->buffer.device_pointer +
+                         pass_denoised * sizeof(float);
+      color_layer.width = context.buffer_params.width;
+      color_layer.height = context.buffer_params.height;
+      color_layer.rowStrideInBytes = pass_stride_in_bytes * context.buffer_params.stride;
+      color_layer.pixelStrideInBytes = pass_stride_in_bytes;
+      color_layer.format = OPTIX_PIXEL_FORMAT_FLOAT3;
+
+      output_layer = color_layer;
+      output_layer.width = context.denoised_buffer_params.width;
+      output_layer.height = context.denoised_buffer_params.height;
+      output_layer.rowStrideInBytes = output_layer.pixelStrideInBytes *
+                                      context.denoised_buffer_params.stride;
+    }
+    /* BEVEL: BV-OPTIX-UPSCALE2X end */
   }
 
   /* Previous output. */
@@ -241,17 +391,6 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
     flow_layer.format = OPTIX_PIXEL_FORMAT_FLOAT2;
   }
 
-  /* Denoise in-place of the noisy input in the render buffers.
-   * TODO: This is not valid for alpha with OPTIX_DENOISER_MODEL_KIND_UPSCALE2X +
-   * OPTIX_DENOISER_ALPHA_MODE_COPY, since concurrent alpha reads/writes overlap. */
-  {
-    output_layer = color_layer;
-    output_layer.width = context.denoised_buffer_params.width;
-    output_layer.height = context.denoised_buffer_params.height;
-    output_layer.rowStrideInBytes = output_layer.pixelStrideInBytes *
-                                    context.denoised_buffer_params.stride;
-  }
-
   OptixDenoiserGuideLayer guide_layers = {};
   guide_layers.albedo = albedo_layer;
   guide_layers.normal = normal_layer;
@@ -281,7 +420,7 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
                           configured_size_.x,
                           configured_size_.y));
 
-  return true;
+  return !denoiser_device_->have_error();
 }
 
 CCL_NAMESPACE_END

@@ -57,6 +57,9 @@ class RenderStats;
 class SceneUpdateStats;
 class Volume;
 class VolumeManager;
+/* BEVEL: BV-B10-1 begin */
+class BevelCutoutManager;
+/* BEVEL: BV-B10-1 end */
 
 /* Scene Parameters */
 
@@ -173,6 +176,10 @@ class Scene : public NodeOwner {
   unique_ptr<BakeManager> bake_manager;
   unique_ptr<ProceduralManager> procedural_manager;
   unique_ptr<VolumeManager> volume_manager;
+  /* BEVEL: BV-B10-1 begin */
+  /* Fast Cut-Out Shadows policy and texture-space grid manager (`scene/bevel_cutout.h`). */
+  unique_ptr<BevelCutoutManager> bevel_cutout;
+  /* BEVEL: BV-B10-1 end */
 
   /* default shaders */
   Shader *default_surface;
@@ -201,12 +208,33 @@ class Scene : public NodeOwner {
 
   void device_update(Device *device, Progress &progress);
 
+  /* BEVEL: BV-VP-CAMFAST begin */
+  /* Returns true when `Scene::device_update()` can safely execute the camera-only fast path
+   * (updating only `camera`, volume-inside-camera flags, and `dscene.data` constant memory,
+   * skipping all other managers, kernel feature scans, and `optimize_for_scene()`).
+   * Strictly gated on `integrator->get_bevel_enabled()` so Stock Cycles stays 100% untouched. */
+  bool bevel_can_use_camera_only_device_update() const;
+  bool bevel_try_camera_only_device_update(Progress &progress);
+  uint64_t bevel_get_camera_only_updates() const
+  {
+    return bevel_camera_only_updates_;
+  }
+  /* BEVEL: BV-VP-CAMFAST end */
+
   bool need_global_attribute(AttributeStandard std) const;
   void need_global_attributes(AttributeRequestSet &attributes);
 
   enum MotionType { MOTION_NONE = 0, MOTION_PASS, MOTION_BLUR, MOTION_PASS_INTERACTIVE };
   MotionType need_motion() const;
   float motion_shutter_time();
+
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  /* Set by BevelTemporalBake when baking a motion-blurred animation so Cycles evaluates
+   * shutter-center (t = 0.5) 1-frame motion vectors alongside MOTION_BLUR. Strictly false in
+   * Stock Cycles and all non-temporal renders. */
+  bool bevel_temporal_motion_pass = false;
+  bool bevel_need_motion_pass_with_blur() const;
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   bool need_update();
   bool need_reset(const bool check_camera = true);
@@ -263,7 +291,11 @@ class Scene : public NodeOwner {
   /* Check if some heavy data worth logging was updated.
    * Mainly used to suppress extra annoying logging.
    */
-  bool need_data_update();
+  bool need_data_update() const;
+
+  /* BEVEL: BV-VP-CAMFAST begin */
+  uint64_t bevel_camera_only_updates_ = 0;
+  /* BEVEL: BV-VP-CAMFAST end */
 
   void free_memory(bool final);
 

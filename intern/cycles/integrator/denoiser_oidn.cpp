@@ -5,9 +5,16 @@
 #include "integrator/denoiser_oidn.h"
 
 #include <array>
+/* BEVEL: BV-LT02 begin */
+#include <limits>
+#include <vector>
+/* BEVEL: BV-LT02 end */
 
 #include "device/device.h"
 #include "device/queue.h"
+/* BEVEL: BV-LT02 begin */
+#include "integrator/bevel_light_mixer_denoise.h"
+/* BEVEL: BV-LT02 end */
 #include "integrator/pass_accessor_cpu.h"
 #include "session/buffers.h"
 #include "util/array.h"
@@ -670,10 +677,34 @@ static void copy_render_buffers_to_device(unique_ptr<DeviceQueue> &queue,
   }
 }
 
+/* BEVEL: BV-LT02 begin */
+#if OIDN_VERSION_MAJOR < 2
+#  define bevel_oidn_set_filter_float oidnSetFilter1f
+#  define bevel_oidn_unset_filter_image oidnRemoveFilterImage
+#else
+#  define bevel_oidn_set_filter_float oidnSetFilterFloat
+#  define bevel_oidn_unset_filter_image oidnUnsetFilterImage
+#endif
+
+static bool bevel_light_mixer_is_constant_buffer(const float *buf, const size_t count)
+{
+  if (buf == nullptr || count == 0) {
+    return true;
+  }
+  const float ref = buf[0];
+  for (size_t i = 1; i < count; ++i) {
+    if (buf[i] != ref) {
+      return false;
+    }
+  }
+  return true;
+}
+/* BEVEL: BV-LT02 end */
+
 #endif
 
 bool OIDNDenoiser::denoise_buffer(const BufferParams &buffer_params,
-                                  const BufferParams & /*denoised_buffer_params*/,
+                                  const BufferParams &denoised_buffer_params,
                                   RenderBuffers *render_buffers,
                                   const int num_samples,
                                   const bool allow_inplace_modification,
@@ -689,8 +720,20 @@ bool OIDNDenoiser::denoise_buffer(const BufferParams &buffer_params,
   unique_ptr<DeviceQueue> queue = create_device_queue(render_buffers);
   copy_render_buffers_from_device(queue, render_buffers);
 
-  OIDNDenoiseContext context(
-      this, params_, buffer_params, render_buffers, num_samples, allow_inplace_modification);
+  /* BEVEL: BV-LT02 begin */
+  const bool run_light_mixer =
+      bevel_light_mixer_denoise_should_run(
+          params_, bevel_light_mixer_count_passes(buffer_params)) &&
+      (buffer_params.width == denoised_buffer_params.width) &&
+      (buffer_params.height == denoised_buffer_params.height);
+
+  OIDNDenoiseContext context(this,
+                             params_,
+                             buffer_params,
+                             render_buffers,
+                             num_samples,
+                             allow_inplace_modification && !run_light_mixer);
+  /* BEVEL: BV-LT02 end */
 
   if (context.need_denoising()) {
     context.read_guiding_passes();
@@ -723,12 +766,179 @@ bool OIDNDenoiser::denoise_buffer(const BufferParams &buffer_params,
       }
     }
 
+    /* BEVEL: BV-LT02 begin */
+    if (run_light_mixer && base_.oidn_filter_) {
+      const int width = buffer_params.width;
+      const int height = buffer_params.height;
+      const size_t num_floats = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+      OIDNFilter filter = base_.oidn_filter_;
+      const DenoiserPrefilter prefilter_mode = params_.prefilter;
+
+      std::vector<float> filtered_albedo;
+      std::vector<float> filtered_normal;
+      const float *cached_albedo_src = nullptr;
+      const float *cached_normal_src = nullptr;
+      const float *cached_albedo_ptr = nullptr;
+      const float *cached_normal_ptr = nullptr;
+      bool cached_albedo_clean = false;
+      bool cached_normal_clean = false;
+
+      const BevelLightGroupOIDNExecFn exec_oidn =
+          [&](float *color_rgb,
+              const float *albedo_rgb,
+              const float *normal_rgb,
+              const float input_scale,
+              const bool clean_aux) -> bool {
+        if (albedo_rgb != nullptr) {
+          if (cached_albedo_src != albedo_rgb) {
+            cached_albedo_src = albedo_rgb;
+            cached_albedo_ptr = albedo_rgb;
+            if (prefilter_mode == DENOISER_PREFILTER_ACCURATE) {
+              if (bevel_light_mixer_is_constant_buffer(albedo_rgb, num_floats)) {
+                cached_albedo_clean = true;
+              }
+              else if (base_.albedo_filter_ != nullptr) {
+                filtered_albedo.resize(num_floats);
+                oidnSetSharedFilterImage(base_.albedo_filter_,
+                                         "albedo",
+                                         const_cast<float *>(albedo_rgb),
+                                         OIDN_FORMAT_FLOAT3,
+                                         width,
+                                         height,
+                                         0,
+                                         0,
+                                         0);
+                oidnSetSharedFilterImage(base_.albedo_filter_,
+                                         "output",
+                                         filtered_albedo.data(),
+                                         OIDN_FORMAT_FLOAT3,
+                                         width,
+                                         height,
+                                         0,
+                                         0,
+                                         0);
+                if (!commit_and_execute_filter(base_.albedo_filter_) || is_cancelled()) {
+                  return false;
+                }
+                cached_albedo_ptr = filtered_albedo.data();
+                cached_albedo_clean = true;
+              }
+              else {
+                cached_albedo_clean = false;
+              }
+            }
+            else {
+              cached_albedo_clean = (prefilter_mode == DENOISER_PREFILTER_NONE);
+            }
+          }
+          oidnSetSharedFilterImage(filter,
+                                   "albedo",
+                                   const_cast<float *>(cached_albedo_ptr),
+                                   OIDN_FORMAT_FLOAT3,
+                                   width,
+                                   height,
+                                   0,
+                                   0,
+                                   0);
+        }
+        else {
+          bevel_oidn_unset_filter_image(filter, "albedo");
+        }
+
+        if (normal_rgb != nullptr) {
+          if (cached_normal_src != normal_rgb) {
+            cached_normal_src = normal_rgb;
+            cached_normal_ptr = normal_rgb;
+            if (prefilter_mode == DENOISER_PREFILTER_ACCURATE) {
+              if (bevel_light_mixer_is_constant_buffer(normal_rgb, num_floats)) {
+                cached_normal_clean = true;
+              }
+              else if (base_.normal_filter_ != nullptr) {
+                filtered_normal.resize(num_floats);
+                oidnSetSharedFilterImage(base_.normal_filter_,
+                                         "normal",
+                                         const_cast<float *>(normal_rgb),
+                                         OIDN_FORMAT_FLOAT3,
+                                         width,
+                                         height,
+                                         0,
+                                         0,
+                                         0);
+                oidnSetSharedFilterImage(base_.normal_filter_,
+                                         "output",
+                                         filtered_normal.data(),
+                                         OIDN_FORMAT_FLOAT3,
+                                         width,
+                                         height,
+                                         0,
+                                         0,
+                                         0);
+                if (!commit_and_execute_filter(base_.normal_filter_) || is_cancelled()) {
+                  return false;
+                }
+                cached_normal_ptr = filtered_normal.data();
+                cached_normal_clean = true;
+              }
+              else {
+                cached_normal_clean = false;
+              }
+            }
+            else {
+              cached_normal_clean = (prefilter_mode == DENOISER_PREFILTER_NONE);
+            }
+          }
+          oidnSetSharedFilterImage(filter,
+                                   "normal",
+                                   const_cast<float *>(cached_normal_ptr),
+                                   OIDN_FORMAT_FLOAT3,
+                                   width,
+                                   height,
+                                   0,
+                                   0,
+                                   0);
+        }
+        else {
+          bevel_oidn_unset_filter_image(filter, "normal");
+        }
+
+        oidnSetSharedFilterImage(
+            filter, "color", color_rgb, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+        oidnSetSharedFilterImage(
+            filter, "output", color_rgb, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+
+        const bool effective_clean_aux = clean_aux &&
+                                         ((albedo_rgb == nullptr) || cached_albedo_clean) &&
+                                         ((normal_rgb == nullptr) || cached_normal_clean);
+        oidnSetFilterInt(filter, "cleanAux", effective_clean_aux ? 1 : 0);
+        bevel_oidn_set_filter_float(filter, "inputScale", input_scale);
+
+        const bool ok = commit_and_execute_filter(filter);
+
+        /* Always reset inputScale back to NAN (auto) so stock passes are never polluted. */
+        bevel_oidn_set_filter_float(filter, "inputScale", std::numeric_limits<float>::quiet_NaN());
+        return ok;
+      };
+
+      if (!bevel_light_mixer_denoise_buffer_cpu(buffer_params,
+                                                denoised_buffer_params,
+                                                render_buffers,
+                                                num_samples,
+                                                params_,
+                                                exec_oidn,
+                                                [this]() { return is_cancelled(); }))
+      {
+        return false;
+      }
+    }
+    /* BEVEL: BV-LT02 end */
+
     /* TODO: It may be possible to avoid this copy, but we have to ensure that when other code
      * copies data from the device it doesn't overwrite the denoiser buffers. */
     copy_render_buffers_to_device(queue, render_buffers);
   }
 #else
   (void)buffer_params;
+  (void)denoised_buffer_params;
   (void)render_buffers;
   (void)num_samples;
   (void)allow_inplace_modification;

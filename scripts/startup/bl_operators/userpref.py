@@ -186,6 +186,327 @@ class PREFERENCES_OT_copy_prev(Operator):
         return {'FINISHED'}
 
 
+# BEVEL: Import Blender Preferences begin
+_BEVEL_BLENDER_VERSION_ITEMS_CACHE = []
+
+
+def _bevel_default_blender_base_dir():
+    """Return the platform-specific root directory where Stock Blender stores per-version configs."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        if not appdata:
+            return ""
+        return os.path.join(appdata, "Blender Foundation", "Blender")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Blender")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg_config, "blender")
+
+
+def _bevel_dir_has_entries(path):
+    import os
+
+    if not os.path.isdir(path):
+        return False
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def find_blender_versions(base_dir=None, max_version=None):
+    """Discover installed Stock Blender user configuration directories.
+
+    Returns a list of ``((major, minor), path)`` tuples sorted newest first,
+    filtered to versions ``<= bpy.app.version[:2]`` (or ``max_version``) that
+    contain at least ``config/userpref.blend``, ``config/startup.blend``, or a
+    non-empty ``scripts`` / ``extensions`` directory. Never fails if ``base_dir``
+    does not exist.
+    """
+    import os
+    import re
+
+    root = _bevel_default_blender_base_dir() if base_dir is None else base_dir
+    if not root or not os.path.isdir(root):
+        return []
+
+    if max_version is None:
+        max_ver = tuple(bpy.app.version[:2])
+    else:
+        max_ver = (int(max_version[0]), int(max_version[1]))
+
+    version_re = re.compile(r"^(\d+)\.(\d+)$")
+    found = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return []
+
+    for entry in entries:
+        match = version_re.match(entry.name)
+        if not match:
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+
+        ver = (int(match.group(1)), int(match.group(2)))
+        if ver > max_ver:
+            continue
+
+        ver_path = entry.path
+        has_userpref = os.path.isfile(os.path.join(ver_path, "config", "userpref.blend"))
+        has_startup = os.path.isfile(os.path.join(ver_path, "config", "startup.blend"))
+        has_scripts = _bevel_dir_has_entries(os.path.join(ver_path, "scripts"))
+        has_extensions = _bevel_dir_has_entries(os.path.join(ver_path, "extensions"))
+        if has_userpref or has_startup or has_scripts or has_extensions:
+            found.append((ver, ver_path))
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found
+
+
+def copy_blender_user_config(
+    src_dir,
+    dst_dir,
+    *,
+    import_config=True,
+    import_scripts=True,
+    import_extensions=True,
+    import_datafiles=True,
+):
+    """Copy selected Stock Blender user subdirectories into Bevel's isolated user directory.
+
+    Strictly read-only on ``src_dir``. Raises ``ValueError`` if ``src_dir`` is missing
+    or resolves to the same path as ``dst_dir``. Individual file copy errors are
+    collected gracefully so a locked file or broken symlink does not abort the import.
+    """
+    import os
+    import shutil
+
+    if not src_dir or not os.path.isdir(src_dir):
+        raise ValueError(f"Source Blender config directory does not exist: {src_dir!r}")
+    if not dst_dir:
+        raise ValueError("Destination Bevel config directory is empty")
+
+    src_real = os.path.normcase(os.path.realpath(os.path.abspath(src_dir)))
+    dst_real = os.path.normcase(os.path.realpath(os.path.abspath(dst_dir)))
+    if src_real == dst_real:
+        raise ValueError("Source Blender directory and destination Bevel directory are identical")
+
+    os.makedirs(dst_dir, exist_ok=True)
+
+    categories = (
+        ("config", bool(import_config)),
+        ("scripts", bool(import_scripts)),
+        ("extensions", bool(import_extensions)),
+        ("datafiles", bool(import_datafiles)),
+    )
+
+    copied = []
+    errors = []
+
+    for subdir, enabled in categories:
+        if not enabled:
+            continue
+        sub_src = os.path.join(src_dir, subdir)
+        if not os.path.isdir(sub_src):
+            continue
+        sub_dst = os.path.join(dst_dir, subdir)
+        try:
+            shutil.copytree(sub_src, sub_dst, dirs_exist_ok=True, symlinks=True)
+            copied.append(subdir)
+        except shutil.Error as exc:
+            for item in exc.args[0]:
+                errors.append(str(item))
+            if os.path.isdir(sub_dst):
+                copied.append(subdir)
+        except OSError as exc:
+            errors.append(f"{sub_src}: {exc}")
+
+    return {"copied": copied, "errors": errors}
+
+
+def _bevel_blender_version_items(_self, _context):
+    global _BEVEL_BLENDER_VERSION_ITEMS_CACHE
+    versions = PREFERENCES_OT_bevel_import_blender.find_blender_versions()
+    if versions:
+        items = [
+            (
+                f"{ver[0]}.{ver[1]}",
+                f"Blender {ver[0]}.{ver[1]}",
+                f"Import settings from {path}",
+            )
+            for ver, path in versions
+        ]
+    else:
+        items = [("NONE", "None Found", "No stock Blender configuration found")]
+    _BEVEL_BLENDER_VERSION_ITEMS_CACHE = items
+    return _BEVEL_BLENDER_VERSION_ITEMS_CACHE
+
+
+class PREFERENCES_OT_bevel_import_blender(Operator):
+    """Import preferences, add-ons, extensions, and startup settings from Stock Blender into Bevel"""
+    bl_idname = "preferences.bevel_import_blender"
+    bl_label = "Import Blender Preferences"
+
+    version: EnumProperty(
+        name="Blender Version",
+        description="Installed Stock Blender version to import settings from",
+        items=_bevel_blender_version_items,
+    )
+    import_config: BoolProperty(
+        name="Preferences & Startup File",
+        default=True,
+        description="Copy userpref.blend, startup.blend, bookmarks, and recent files",
+    )
+    import_scripts: BoolProperty(
+        name="Add-ons & Scripts",
+        default=True,
+        description="Copy installed legacy add-ons, presets, and custom scripts",
+    )
+    import_extensions: BoolProperty(
+        name="Extensions",
+        default=True,
+        description="Copy installed Blender extensions",
+    )
+    import_datafiles: BoolProperty(
+        name="Datafiles & Themes",
+        default=True,
+        description="Copy custom datafiles, icons, and studio lights",
+    )
+    show_dialog: BoolProperty(
+        default=True,
+        options={'HIDDEN', 'SKIP_SAVE'},
+    )
+
+    find_blender_versions = staticmethod(find_blender_versions)
+
+    @classmethod
+    def poll(cls, _context):
+        import os
+
+        dst = bpy.utils.resource_path('USER')
+        userconfig_path = os.path.normpath(bpy.utils.user_resource('CONFIG'))
+        dst_userconfig_path = os.path.normpath(os.path.join(dst, "config"))
+        if userconfig_path != dst_userconfig_path:
+            return False
+
+        versions = cls.find_blender_versions()
+        if not versions:
+            return False
+
+        dst_real = os.path.normcase(os.path.realpath(os.path.abspath(dst)))
+        return any(
+            os.path.normcase(os.path.realpath(os.path.abspath(path))) != dst_real
+            for _ver, path in versions
+        )
+
+    def invoke(self, context, _event):
+        if self.show_dialog:
+            return context.window_manager.invoke_props_dialog(self, width=380)
+        return self.execute(context)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.use_property_split = False
+        layout.prop(self, "version")
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.label(text="Items to Import:")
+        col.prop(self, "import_config")
+        col.prop(self, "import_scripts")
+        col.prop(self, "import_extensions")
+        col.prop(self, "import_datafiles")
+
+        layout.separator()
+        box = layout.box()
+        box.label(text="Copies into Bevel's isolated config folder.", icon='INFO')
+        box.label(text="Stock Blender is never modified.")
+
+    def execute(self, _context):
+        versions = self.find_blender_versions()
+        version_map = {f"{ver[0]}.{ver[1]}": path for ver, path in versions}
+        src_dir = version_map.get(self.version)
+        if not src_dir:
+            self.report({'WARNING'}, "No stock Blender configuration found to import")
+            return {'CANCELLED'}
+
+        if not (self.import_config or self.import_scripts or self.import_extensions or self.import_datafiles):
+            self.report({'WARNING'}, "Select at least one item to import")
+            return {'CANCELLED'}
+
+        dst_dir = bpy.utils.resource_path('USER')
+        try:
+            result = copy_blender_user_config(
+                src_dir,
+                dst_dir,
+                import_config=self.import_config,
+                import_scripts=self.import_scripts,
+                import_extensions=self.import_extensions,
+                import_datafiles=self.import_datafiles,
+            )
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+        copied = result["copied"]
+        errors = result["errors"]
+
+        reloaded_home = False
+        if self.import_config and ("config" in copied):
+            bpy.ops.wm.read_userpref()
+            bpy.ops.wm.read_history()
+            bpy.ops.wm.operator_presets_cleanup()
+
+            if bpy.data.is_saved is bpy.data.is_dirty is False:
+                bpy.ops.wm.read_homefile()
+                reloaded_home = True
+
+        if ("scripts" in copied) or ("extensions" in copied):
+            try:
+                import addon_utils
+
+                addon_utils.modules_refresh()
+            except Exception:
+                pass
+
+        if errors:
+            for err in errors:
+                print(f"[Bevel Import] Skipped item during copy: {err}")
+
+        if not copied:
+            self.report({'WARNING'}, f"Blender {self.version} had no matching items to import")
+            return {'CANCELLED'}
+
+        summary = ", ".join(copied)
+        err_suffix = f" ({len(errors)} item(s) skipped)" if errors else ""
+        if not reloaded_home:
+            self.report(
+                {'INFO'},
+                f"Imported Blender {self.version} ({summary}){err_suffix}. "
+                "Reload Start-Up file or restart Bevel to apply all settings.",
+            )
+        elif ("scripts" in copied) or ("extensions" in copied):
+            self.report(
+                {'INFO'},
+                f"Imported Blender {self.version} ({summary}){err_suffix}. "
+                "Restart Bevel if newly imported add-ons or extensions need reloading.",
+            )
+        else:
+            self.report({'INFO'}, f"Imported Blender {self.version} ({summary}){err_suffix}")
+
+        return {'FINISHED'}
+# BEVEL: Import Blender Preferences end
+
+
 class PREFERENCES_OT_keyconfig_test(Operator):
     """Test key configuration for conflicts"""
     bl_idname = "preferences.keyconfig_test"
@@ -1331,6 +1652,7 @@ classes = (
     PREFERENCES_OT_addon_remove,
     PREFERENCES_OT_addon_show,
     PREFERENCES_OT_app_template_install,
+    PREFERENCES_OT_bevel_import_blender,
     PREFERENCES_OT_copy_prev,
     PREFERENCES_OT_keyconfig_activate,
     PREFERENCES_OT_keyconfig_export,

@@ -605,6 +605,15 @@ device_ptr Device::mem_device_ptr(const device_memory &mem, Device *sub_device)
   return mem.device_pointer;
 }
 
+/* BEVEL: BV-B9-1 begin */
+void Device::bevel_flush_delayed_frees() {}
+
+size_t Device::bevel_reclaim_host_memory(const BevelVramReclaimBudget & /*budget*/)
+{
+  return 0;
+}
+/* BEVEL: BV-B9-1 end */
+
 GPUDevice::~GPUDevice() noexcept(false) = default;
 
 bool GPUDevice::load_image_info(DeviceQueue *queue)
@@ -884,7 +893,14 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
         mem.host_pointer != shared_pointer)
     {
       memcpy(shared_pointer, mem.host_pointer, size);
-      host_free(mem.type, mem.host_pointer, mem.memory_size());
+      /* BEVEL: BV-P2B-1 begin */
+      if (mem.bevel_host_pinned_allocated_) {
+        mem.host_only_free();
+      }
+      else {
+        host_free(mem.type, mem.host_pointer, mem.memory_size());
+      }
+      /* BEVEL: BV-P2B-1 end */
       mem.host_pointer = shared_pointer;
     }
     mem.shared_pointer = shared_pointer;

@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a rendering issue, crash, or regression in Bevel.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **Bevel**! Please do **not** report Bevel issues to Blender's tracker (`projects.blender.org`).
+  - type: input
+    id: version
+    attributes:
+      label: Bevel Version
+      placeholder: "e.g. Bevel 0.1.0 (Blender 5.3)"
+    validations:
+      required: true
+  - type: dropdown
+    id: stock_repro
+    attributes:
+      label: Does this happen in `Stock Cycles` mode?
+      description: Switch to `Stock Cycles` in the top Bevel panel in Render Properties and re-test.
+      options:
+        - "No — happens in Bevel Engine only"
+        - "Yes — reproduces identically in Stock Cycles"
+        - "Not sure / crash before render"
+    validations:
+      required: true
+  - type: textarea
+    id: system_info
+    attributes:
+      label: System Info
+      description: Paste the output of `Bevel -> Copy System Info` (OS, GPU, driver, backend).
+      placeholder: "Windows 11, RTX 4070 Ti SUPER, Driver 57x.xx, OptiX"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps (and optionally a small CC0 `.blend` file) to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

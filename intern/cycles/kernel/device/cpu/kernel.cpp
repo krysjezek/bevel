@@ -77,11 +77,34 @@ void kernel_global_memory_copy(KernelGlobalsCPU *kg,
     kg->tname.data = (type *)mem; \
     kg->tname.width = size; \
   }
+/* BEVEL: BV-B10-3: Bevel arrays are bound via `bevel_kernel_global_memory_copy` below. */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
 #include "kernel/data_arrays.h"
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
 
   else {
     assert(0);
   }
 }
+
+/* BEVEL: BV-B10-3 begin */
+bool bevel_kernel_global_memory_copy(BevelKernelArraysCPU *arrays,
+                                     const char *name,
+                                     void *mem,
+                                     const size_t size)
+{
+#define KERNEL_DATA_ARRAY(type, tname) \
+  if (strcmp(name, #tname) == 0) { \
+    arrays->tname.data = (type *)mem; \
+    arrays->tname.width = size; \
+    return true; \
+  }
+#define KERNEL_DATA_ARRAY_WRITABLE(type, tname) KERNEL_DATA_ARRAY(type, tname)
+#include "kernel/bevel_data_arrays.h"
+#undef KERNEL_DATA_ARRAY
+#undef KERNEL_DATA_ARRAY_WRITABLE
+  return false;
+}
+/* BEVEL: BV-B10-3 end */
 
 CCL_NAMESPACE_END

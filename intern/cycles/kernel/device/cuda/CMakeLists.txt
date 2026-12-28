@@ -12,6 +12,10 @@ set(INC_SYS
 
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
+  # BEVEL: BV-B10-3
+  kernel_bevel.cu
+  # BEVEL: Phase 3A
+  bevel_shade_specialized.cu
 )
 
 set(SRC_KERNEL_DEVICE_CUDA_HEADERS
@@ -181,6 +185,19 @@ function(cuda_add_common_flags cuda_version arch in_flags out_flags)
     set(flags ${flags} --force-cl-env-setup)
   endif()
 
+  # BEVEL: P0-OPTIX-OSL-DUAL-CUDA begin
+  # When building CUDA 12.x PTX kernels with MSVC 14.5x+ (VS 2026) STL headers,
+  # force-include the version-scoped compatibility shim so `static_assert(false)`
+  # inside uninstantiated STL templates does not break CUDA 12.x's EDG parser.
+  if(WIN32 AND MSVC AND "${cuda_version}" VERSION_LESS "13.0" AND MSVC_VERSION GREATER_EQUAL 1950)
+    set(_bevel_nvcc12_compat "${CMAKE_SOURCE_DIR}/build_files/bevel/nvcc12_msvc_compat.h")
+    if(EXISTS "${_bevel_nvcc12_compat}")
+      set(flags ${flags} -Xcompiler "/FI${_bevel_nvcc12_compat}")
+    endif()
+    unset(_bevel_nvcc12_compat)
+  endif()
+  # BEVEL: P0-OPTIX-OSL-DUAL-CUDA end
+
   set(flags ${flags}
     # Helps with compatibility when using recent clang host compiler.
     "-std=c++17"
@@ -310,6 +327,9 @@ if(WITH_CYCLES_CUDA_BINARIES)
 
       # Compile regular kernel
       cycles_cuda_kernel_add(${arch} ${prev_arch} kernel "" "${cuda_sources}" FALSE)
+      # BEVEL: BV-B10-3 -- Bevel kernel variant (loaded only when KERNEL_FEATURE_BEVEL_VARIANT_MASK
+      # is requested).
+      cycles_cuda_kernel_add(${arch} ${prev_arch} kernel_bevel "" "${cuda_sources};kernel_bevel.cu" FALSE)
 
       if(WITH_CYCLES_CUDA_BUILD_SERIAL)
         set(prev_arch ${arch})

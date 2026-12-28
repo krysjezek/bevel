@@ -203,6 +203,21 @@ void CPUDevice::global_alloc(device_memory &mem)
             << string_human_readable_number(mem.memory_size()) << " bytes. ("
             << string_human_readable_size(mem.memory_size()) << ")";
 
+  /* BEVEL: BV-B10-3 begin */
+  /* The Bevel arrays: the device's copy and every thread's (kernel/device/cpu/globals.h). */
+  if (bevel_kernel_global_memory_copy(
+          &bevel_arrays_, mem.global_name(), mem.host_pointer, mem.data_size))
+  {
+    for (ThreadKernelGlobalsCPU &kg : kernel_thread_globals_) {
+      kg.bevel = bevel_arrays_;
+    }
+    mem.device_pointer = (device_ptr)mem.host_pointer;
+    mem.device_size = mem.memory_size();
+    stats.mem_alloc(mem.device_size);
+    return;
+  }
+  /* BEVEL: BV-B10-3 end */
+
   /* Update both the main one, and the per-thread globals in case of updates during
    * render from e.g. the texture cache. */
   kernel_global_memory_copy(&kernel_globals, mem.global_name(), mem.host_pointer, mem.data_size);
@@ -218,6 +233,13 @@ void CPUDevice::global_alloc(device_memory &mem)
 void CPUDevice::global_free(device_memory &mem)
 {
   if (mem.device_pointer) {
+    /* BEVEL: BV-B10-3 begin */
+    if (bevel_kernel_global_memory_copy(&bevel_arrays_, mem.global_name(), nullptr, 0)) {
+      for (ThreadKernelGlobalsCPU &kg : kernel_thread_globals_) {
+        kg.bevel = bevel_arrays_;
+      }
+    }
+    /* BEVEL: BV-B10-3 end */
     mem.device_pointer = 0;
     stats.mem_free(mem.device_size);
     mem.device_size = 0;
@@ -334,6 +356,8 @@ vector<ThreadKernelGlobalsCPU> *CPUDevice::acquire_cpu_kernel_thread_globals()
   OSLGlobals *osl_globals = get_cpu_osl_memory();
   for (int i = 0; i < info.cpu_threads; i++) {
     kernel_thread_globals_.emplace_back(kernel_globals, osl_globals, profiler, i);
+    /* BEVEL: BV-B10-3 */
+    kernel_thread_globals_.back().bevel = bevel_arrays_;
   }
 
   return &kernel_thread_globals_;

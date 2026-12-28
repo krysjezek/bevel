@@ -38,7 +38,11 @@ struct SVMInputFloat3 {
 
 // NOLINTBEGIN
 /* SVM stack has a fixed size */
-#define SVM_STACK_SIZE 255
+#ifdef BEVEL_SPEC_SVM_STACK_SIZE
+#  define SVM_STACK_SIZE BEVEL_SPEC_SVM_STACK_SIZE
+#else
+#  define SVM_STACK_SIZE 255
+#endif
 /* SVM stack offsets with this value indicate that it's not on the stack */
 #define SVM_STACK_INVALID SVMStackOffset(255)
 
@@ -451,6 +455,14 @@ enum NodeImageFlags {
   NODE_IMAGE_ALPHA_UNASSOCIATE = 2,
 };
 
+/* BEVEL: BV-MAT08 begin */
+enum BevelNodeFlags : uint8_t {
+  BEVEL_NODE_FLAG_NONE = 0,
+  BEVEL_NODE_FLAG_RAY_FREE = (1 << 0),
+  BEVEL_NODE_FLAG_SAME_OBJECT_ONLY = (1 << 1),
+};
+/* BEVEL: BV-MAT08 end */
+
 enum NodeEnvironmentProjection : uint {
   NODE_ENVIRONMENT_EQUIRECTANGULAR = 0,
   NODE_ENVIRONMENT_MIRROR_BALL = 1,
@@ -561,10 +573,21 @@ enum ClosureType : uint {
 
   CLOSURE_BSDF_PRINCIPLED_ID,
 
-  NBUILTIN_CLOSURES
+  NBUILTIN_CLOSURES,
+/* BEVEL: BV-SVM-OPT-P2 begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID,
+  BEVEL_NBUILTIN_CLOSURES,
+#endif
+  /* BEVEL: BV-SVM-OPT-P2 end */
 };
 
 static_assert(NBUILTIN_CLOSURES < 256, "Too many Closure types (need to change SVM packing)");
+/* BEVEL: BV-SVM-OPT-P2 begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+static_assert(BEVEL_NBUILTIN_CLOSURES < 256, "Too many Closure types (need to change SVM packing)");
+#endif
+/* BEVEL: BV-SVM-OPT-P2 end */
 
 /* watch this, being lazy with memory usage */
 #define CLOSURE_IS_BSDF(type) (type != CLOSURE_NONE_ID && type <= CLOSURE_BSDF_TRANSPARENT_ID)

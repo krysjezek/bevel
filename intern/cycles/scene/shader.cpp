@@ -5,6 +5,12 @@
 #include "device/device.h"
 
 #include "scene/background.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+/* BEVEL: BV-DISP end */
+/* BEVEL: Phase 2C begin */
+#include "kernel/bevel_shader_flags.h"
+/* BEVEL: Phase 2C end */
 #include "scene/camera.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
@@ -78,6 +84,18 @@ NODE_DEFINE(Shader)
 
   SOCKET_INT(pass_id, "Pass ID", 0);
 
+  /* BEVEL: BV-DISP begin */
+  SOCKET_BOOLEAN(bevel_disp_one_switch, "Bevel Displacement One-Switch", false);
+  SOCKET_BOOLEAN(bevel_disp_linked, "Bevel Displacement Linked", false);
+  SOCKET_INT(bevel_disp_max_subdivisions, "Bevel Displacement Max Subdivisions", 10);
+  SOCKET_FLOAT(bevel_disp_dicing_rate, "Bevel Displacement Dicing Rate", 1.0f);
+  SOCKET_BOOLEAN(bevel_disp_residual_bump, "Bevel Displacement Residual Bump", true);
+  /* BEVEL: BV-DISP end */
+
+  /* BEVEL: BV-MAT08 begin */
+  SOCKET_BOOLEAN(bevel_round_edges_cache, "Bevel Round Edges Cache", false);
+  /* BEVEL: BV-MAT08 end */
+
   return type;
 }
 
@@ -107,6 +125,21 @@ Shader::Shader() : Node(get_node_type())
   has_time_dependency = false;
   has_dispersion = false;
 
+  /* BEVEL: Phase 2C begin */
+  bevel_is_arch_glass = false;
+  bevel_has_rough_glass = false;
+  bevel_forced_transparent = false;
+  /* BEVEL: Phase 2C end */
+
+  /* BEVEL: BV-LOOKDEV-CLAY begin */
+  bevel_has_glass = false;
+  bevel_has_lookdev_transparency = false;
+  /* BEVEL: BV-LOOKDEV-CLAY end */
+
+  /* BEVEL: BV-SVM-OPT begin */
+  bevel_svm_opt_active = false;
+  /* BEVEL: BV-SVM-OPT end */
+
   emission_estimate = zero_float3();
   emission_sampling = EMISSION_SAMPLING_NONE;
   emission_is_constant = true;
@@ -120,6 +153,9 @@ Shader::Shader() : Node(get_node_type())
   need_update_displacement = true;
   need_update_shadow_transparency = true;
   shadow_transparency_needs_realloc = true;
+  /* BEVEL: BV-DISP begin */
+  bevel_disp_active = false;
+  /* BEVEL: BV-DISP end */
 }
 
 static float3 output_estimate_emission(ShaderOutput *output, bool &is_constant)
@@ -286,16 +322,20 @@ void Shader::set_graph(unique_ptr<ShaderGraph> &&graph_)
   /* do this here already so that we can detect if mesh or object attributes
    * are needed, since the node attribute callbacks check if their sockets
    * are connected but proxy nodes should not count */
+  /* BEVEL: BV-DISP begin */
+  const bool want_disp_hash = (displacement_method != DISPLACE_BUMP) ||
+                              (bevel_disp_one_switch && bevel_disp_linked);
+  /* BEVEL: BV-DISP end */
   if (graph_) {
     graph_->remove_proxy_nodes();
 
-    if (displacement_method != DISPLACE_BUMP) {
+    if (want_disp_hash) {
       graph_->compute_displacement_hash();
     }
   }
 
   /* update geometry if displacement changed */
-  if (displacement_method != DISPLACE_BUMP) {
+  if (want_disp_hash) {
     const char *old_hash = (graph) ? graph->displacement_hash.c_str() : "";
     const char *new_hash = (graph_) ? graph_->displacement_hash.c_str() : "";
 
@@ -389,6 +429,12 @@ void Shader::tag_update(Scene *scene)
   const AttributeRequestSet prev_attributes = attributes;
   const AttributeRequestSet prev_global_attributes = global_attributes;
 
+  /* BEVEL: BV-SVM-OPT begin */
+  bevel_svm_opt_active = (scene != nullptr && scene->integrator != nullptr &&
+                          scene->integrator->get_bevel_enabled() &&
+                          scene->shader_manager != nullptr && !scene->shader_manager->use_osl());
+  /* BEVEL: BV-SVM-OPT end */
+
   attributes.clear();
   global_attributes.clear();
   for (ShaderNode *node : graph->nodes) {
@@ -396,17 +442,24 @@ void Shader::tag_update(Scene *scene)
     node->global_attributes(this, &global_attributes);
   }
 
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled_now = scene->integrator && scene->integrator->get_bevel_enabled();
   if (has_displacement) {
-    if (displacement_method == DISPLACE_BOTH) {
+    if (bevel_disp_effective_method(this, bevel_enabled_now) == DISPLACE_BOTH) {
       attributes.add(ATTR_STD_POSITION_UNDISPLACED);
       attributes.add(ATTR_STD_NORMAL_UNDISPLACED);
     }
-    if (displacement_method_is_modified()) {
+    if (displacement_method_is_modified() || bevel_disp_one_switch_is_modified() ||
+        bevel_disp_linked_is_modified() || bevel_disp_max_subdivisions_is_modified() ||
+        bevel_disp_dicing_rate_is_modified() || bevel_disp_residual_bump_is_modified())
+    {
       need_update_displacement = true;
       scene->geometry_manager->tag_update(scene, GeometryManager::SHADER_DISPLACEMENT_MODIFIED);
       scene->object_manager->need_flags_update = true;
     }
   }
+  bevel_disp_set_shader_active(this, bevel_disp_shader_wants_true_disp(this, bevel_enabled_now));
+  /* BEVEL: BV-DISP end */
 
   /* compare if the attributes changed, mesh manager will check
    * need_update_attribute, update the relevant meshes and clear it. */
@@ -419,6 +472,11 @@ void Shader::tag_update(Scene *scene)
   if (prev_has_surface_shadow_transparency != has_surface_shadow_transparency()) {
     prev_has_surface_shadow_transparency = !prev_has_surface_shadow_transparency;
     shadow_transparency_needs_realloc = true;
+    /* BEVEL: P15-B3 begin */
+    if (scene->object_manager) {
+      scene->object_manager->need_flags_update = true;
+    }
+    /* BEVEL: P15-B3 end */
   }
 
   need_update_shadow_transparency = prev_has_surface_shadow_transparency;
@@ -529,6 +587,14 @@ void ShaderManager::device_update_pre(Device * /*device*/,
     return;
   }
 
+  /* BEVEL: BV-LOOKDEV-CLAY begin */
+  /* Fast-path: when only the viewport lookdev override mode changed and the SVM jump-table
+   * and clay/wireframe tail programs are already compiled, skip all graph finalization. */
+  if (update_flags == SHADER_LOOKDEV_OVERRIDE && bevel_can_fast_swap_lookdev(scene, dscene)) {
+    return;
+  }
+  /* BEVEL: BV-LOOKDEV-CLAY end */
+
   uint id = 0;
   for (Shader *shader : scene->shaders) {
     shader->id = id++;
@@ -544,18 +610,35 @@ void ShaderManager::device_update_pre(Device * /*device*/,
 
   /* Preprocess shader graph. */
   bool has_volumes = false;
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
+  /* BEVEL: BV-LT03 begin */
+  const bool bevel_lt03_on = bevel_enabled && scene->integrator->get_bevel_lt03_glass_shadows();
+  /* BEVEL: BV-LT03 end */
 
   for (Shader *shader : scene->shaders) {
+    /* BEVEL: P15-B3 begin */
+    const bool prev_shadow_trans = shader->has_surface_shadow_transparency();
+    const bool prev_forced_trans = shader->bevel_forced_transparent;
+    const bool prev_surf_trans = shader->has_surface_transparent;
+    /* BEVEL: P15-B3 end */
+    /* BEVEL: BV-SVM-OPT begin */
+    shader->bevel_svm_opt_active = bevel_enabled && !use_osl();
+    /* BEVEL: BV-SVM-OPT end */
     if (shader->is_modified()) {
       ShaderNode *output = shader->graph->output();
-      shader->has_bump_from_displacement = (shader->get_displacement_method() != DISPLACE_TRUE) &&
+      /* BEVEL: BV-DISP begin */
+      shader->has_displacement = output->input("Displacement")->link != nullptr;
+      const DisplacementMethod disp_method = bevel_disp_effective_method(shader, bevel_enabled);
+      shader->has_bump_from_displacement = (disp_method != DISPLACE_TRUE) &&
                                            output->input("Surface")->link &&
                                            output->input("Displacement")->link;
       shader->has_bssrdf_bump = shader->has_bump_from_displacement;
 
-      shader->graph->finalize(scene,
-                              shader->has_bump_from_displacement,
-                              shader->get_displacement_method() == DISPLACE_BOTH);
+      shader->graph->finalize(
+          scene, shader->has_bump_from_displacement, disp_method == DISPLACE_BOTH);
+      /* BEVEL: BV-DISP end */
 
       shader->has_surface = output->input("Surface")->link != nullptr;
       shader->has_surface_transparent = false;
@@ -585,7 +668,138 @@ void ShaderManager::device_update_pre(Device * /*device*/,
           shader->has_time_dependency = true;
         }
       }
+
+      /* BEVEL: BV-LIGHT-RAY-FAST begin */
+      /* Compute emission sampling after graph finalization so `LightManager::bevel_should_use_light_tree()`
+       * (invoked in `Scene::update_kernel_features()` before `ShaderManager::device_update_post()`)
+       * counts active emissive mesh triangles accurately on the first render. */
+      if (bevel_enabled && !use_osl()) {
+        shader->estimate_emission();
+      }
+      /* BEVEL: BV-LIGHT-RAY-FAST end */
     }
+
+    /* BEVEL: BV-DISP begin */
+    bevel_disp_set_shader_active(shader, bevel_disp_shader_wants_true_disp(shader, bevel_enabled));
+    /* BEVEL: BV-DISP end */
+
+    /* BEVEL: BV-LT03 begin */
+    const bool prev_arch_glass = shader->bevel_is_arch_glass;
+    shader->bevel_is_arch_glass = false;
+    shader->bevel_has_rough_glass = false;
+    if (shader->bevel_forced_transparent && shader->graph) {
+      bool truly_transparent = false;
+      for (ShaderNode *node : shader->graph->nodes) {
+        if (node->has_surface_transparent()) {
+          truly_transparent = true;
+          break;
+        }
+      }
+      shader->has_surface_transparent = truly_transparent;
+      shader->bevel_forced_transparent = false;
+    }
+
+    if (bevel_enabled && shader->graph && shader->has_surface) {
+      bool has_true_transparent = false;
+      bool has_glass_or_refraction = false;
+      bool has_rough_glass = false;
+
+      for (ShaderNode *node : shader->graph->nodes) {
+        if (node->has_surface_transparent()) {
+          has_true_transparent = true;
+        }
+        if (node->type == GlassBsdfNode::get_node_type()) {
+          has_glass_or_refraction = true;
+          ShaderInput *rough_in = node->input("Roughness");
+          const bool rough_linked = (rough_in && rough_in->link != nullptr);
+          const float r_val = static_cast<const GlassBsdfNode *>(node)->get_roughness();
+          if (rough_linked || r_val > 0.0f) {
+            has_rough_glass = true;
+          }
+        }
+        else if (node->type == RefractionBsdfNode::get_node_type()) {
+          has_glass_or_refraction = true;
+          ShaderInput *rough_in = node->input("Roughness");
+          const bool rough_linked = (rough_in && rough_in->link != nullptr);
+          const float r_val = static_cast<const RefractionBsdfNode *>(node)->get_roughness();
+          if (rough_linked || r_val > 0.0f) {
+            has_rough_glass = true;
+          }
+        }
+        else if (node->type == PrincipledBsdfNode::get_node_type()) {
+          const PrincipledBsdfNode *principled = static_cast<const PrincipledBsdfNode *>(node);
+          ShaderInput *tw_in = node->input("Transmission Weight");
+          const bool has_tx = (principled->get_transmission_weight() > 0.0f) ||
+                              (tw_in && tw_in->link && principled->get_transmission_weight() >= 0.0f);
+          ShaderInput *rough_in = node->input("Roughness");
+          const bool rough_linked = (rough_in && rough_in->link != nullptr);
+          const float rough_val = principled->get_roughness();
+          if (has_tx) {
+            has_glass_or_refraction = true;
+            if (rough_linked || rough_val > 0.0f) {
+              has_rough_glass = true;
+            }
+          }
+        }
+      }
+
+      shader->bevel_has_rough_glass = has_rough_glass;
+      if (bevel_lt03_on && has_glass_or_refraction && shader->get_use_transparent_shadow()) {
+        shader->bevel_is_arch_glass = true;
+        if (!shader->has_surface_transparent && !has_true_transparent) {
+          shader->has_surface_transparent = true;
+          shader->bevel_forced_transparent = true;
+        }
+      }
+    }
+
+    if ((shader->bevel_is_arch_glass != prev_arch_glass ||
+         shader->has_surface_shadow_transparency() != prev_shadow_trans ||
+         shader->bevel_forced_transparent != prev_forced_trans ||
+         shader->has_surface_transparent != prev_surf_trans) &&
+        scene->object_manager)
+    {
+      scene->object_manager->need_flags_update = true;
+    }
+    /* BEVEL: BV-LT03 end */
+
+    /* BEVEL: BV-LOOKDEV-CLAY begin */
+    /* Independent of BV-LT03 so CLAY_PRESERVE_GLASS preserves glass and transparent windows even
+     * when BV-LT03 is disabled. Deliberately avoids blindly trusting `has_surface_transparent`,
+     * which triggers on opaque PBR library materials authored with unlinked `Alpha = 0.9999`
+     * (below `1 - CLOSURE_WEIGHT_CUTOFF`) and on Huang hair shaders. */
+    shader->bevel_has_glass = false;
+    shader->bevel_has_lookdev_transparency = false;
+    if (shader->graph && shader->has_surface) {
+      for (ShaderNode *node : shader->graph->nodes) {
+        if (node->type == GlassBsdfNode::get_node_type() ||
+            node->type == RefractionBsdfNode::get_node_type())
+        {
+          shader->bevel_has_glass = true;
+        }
+        else if (node->type == TransparentBsdfNode::get_node_type() ||
+                 node->type == RayPortalBsdfNode::get_node_type())
+        {
+          shader->bevel_has_lookdev_transparency = true;
+        }
+        else if (node->type == PrincipledBsdfNode::get_node_type()) {
+          const PrincipledBsdfNode *principled = static_cast<const PrincipledBsdfNode *>(node);
+          const ShaderInput *tw_in = node->input("Transmission Weight");
+          if (principled->get_transmission_weight() > 0.01f ||
+              (tw_in != nullptr && tw_in->link != nullptr))
+          {
+            shader->bevel_has_glass = true;
+          }
+          const ShaderInput *alpha_in = node->input("Alpha");
+          if ((alpha_in != nullptr && alpha_in->link != nullptr) ||
+              principled->get_alpha() < 0.99f)
+          {
+            shader->bevel_has_lookdev_transparency = true;
+          }
+        }
+      }
+    }
+    /* BEVEL: BV-LOOKDEV-CLAY end */
 
     if (shader->reference_count()) {
       has_volumes |= shader->has_volume;
@@ -612,19 +826,220 @@ void ShaderManager::device_update_post(Device *device,
   dscene->svm_nodes.copy_to_device_if_modified();
 }
 
+/* BEVEL: BV-VOL-FAST begin */
+namespace {
+
+bool bevel_scene_has_non_voxel_attr(const Scene *scene, const ustring name)
+{
+  if (name.empty()) {
+    return false;
+  }
+  if (scene == nullptr) {
+    return true;
+  }
+  for (const Object *object : scene->objects) {
+    for (const ParamValue &param : object->attributes) {
+      if (param.name() == name) {
+        return true;
+      }
+    }
+  }
+  const AttributeStandard std_attr = Attribute::name_standard(name);
+  for (const Geometry *geom : scene->geometry) {
+    const Attribute *attr = geom->attributes.find(name);
+    if (attr == nullptr && std_attr != ATTR_STD_NONE) {
+      attr = geom->attributes.find(std_attr);
+    }
+    if (attr != nullptr &&
+        (attr->element == ATTR_ELEMENT_MESH || attr->element == ATTR_ELEMENT_OBJECT))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Walk a finalized homogeneous volume subgraph from `output->input("Volume")->link` and compute
+ * its exact constant extinction `sigma_t` matching `kernel/svm/closure.h`. Returns `false` on any
+ * linked/unsupported/negative/spatial-varying node so the kernel falls back to exact SVM. */
+bool bevel_extract_constant_volume_extinction(ShaderOutput *out,
+                                              float3 &sigma_t,
+                                              const Scene *scene,
+                                              const int depth = 0)
+{
+  if (out == nullptr || out->parent == nullptr || depth > 32) {
+    return false;
+  }
+
+  ShaderNode *node = out->parent;
+  const NodeType *type = node->type;
+
+  if (type == AbsorptionVolumeNode::get_node_type()) {
+    if (node->input("Color")->link != nullptr || node->input("Density")->link != nullptr) {
+      return false;
+    }
+    const auto *vol = static_cast<const AbsorptionVolumeNode *>(node);
+    const float d = fmaxf(vol->get_density(), 0.0f);
+    const float3 color = vol->get_color();
+    if (d > 0.0f && (color.x > 1.0f || color.y > 1.0f || color.z > 1.0f)) {
+      return false;
+    }
+    sigma_t = (one_float3() - color) * d;
+    return true;
+  }
+
+  if (type == ScatterVolumeNode::get_node_type()) {
+    if (node->input("Color")->link != nullptr || node->input("Density")->link != nullptr) {
+      return false;
+    }
+    const auto *vol = static_cast<const ScatterVolumeNode *>(node);
+    const float d = fmaxf(vol->get_density(), 0.0f);
+    const float3 color = vol->get_color();
+    if (d > 0.0f && (color.x < 0.0f || color.y < 0.0f || color.z < 0.0f)) {
+      return false;
+    }
+    sigma_t = color * d;
+    return true;
+  }
+
+  if (type == VolumeCoefficientsNode::get_node_type()) {
+    if (node->input("Scatter Coefficients")->link != nullptr ||
+        node->input("Absorption Coefficients")->link != nullptr)
+    {
+      return false;
+    }
+    const auto *vol = static_cast<const VolumeCoefficientsNode *>(node);
+    const float3 sum = vol->get_scatter_coeffs() + vol->get_absorption_coeffs();
+    if (sum.x < 0.0f || sum.y < 0.0f || sum.z < 0.0f) {
+      return false;
+    }
+    sigma_t = sum;
+    return true;
+  }
+
+  if (type == PrincipledVolumeNode::get_node_type()) {
+    if (node->input("Density")->link != nullptr || node->input("Color")->link != nullptr ||
+        node->input("Absorption Color")->link != nullptr)
+    {
+      return false;
+    }
+    const auto *pvol = static_cast<const PrincipledVolumeNode *>(node);
+    const float d = fmaxf(pvol->get_density(), 0.0f);
+    if (d <= 0.0f) {
+      sigma_t = zero_float3();
+      return true;
+    }
+    if (bevel_scene_has_non_voxel_attr(scene, pvol->get_density_attribute()) ||
+        bevel_scene_has_non_voxel_attr(scene, pvol->get_color_attribute()))
+    {
+      return false;
+    }
+    const float3 color = pvol->get_color();
+    const float3 raw_abs_color = pvol->get_absorption_color();
+    if (color.x < 0.0f || color.y < 0.0f || color.z < 0.0f || raw_abs_color.x < 0.0f ||
+        raw_abs_color.y < 0.0f || raw_abs_color.z < 0.0f)
+    {
+      return false;
+    }
+    const float3 abs_color = make_float3(
+        sqrtf(raw_abs_color.x), sqrtf(raw_abs_color.y), sqrtf(raw_abs_color.z));
+    const float3 absorption = max(one_float3() - color, zero_float3()) *
+                              max(one_float3() - abs_color, zero_float3());
+    sigma_t = (color + absorption) * d;
+    return true;
+  }
+
+  if (type == EmissionNode::get_node_type()) {
+    sigma_t = zero_float3();
+    return true;
+  }
+
+  if (type == AddClosureNode::get_node_type()) {
+    ShaderInput *cl1 = node->input("Closure1");
+    ShaderInput *cl2 = node->input("Closure2");
+    float3 s1 = zero_float3();
+    float3 s2 = zero_float3();
+    if (cl1 != nullptr && cl1->link != nullptr &&
+        !bevel_extract_constant_volume_extinction(cl1->link, s1, scene, depth + 1))
+    {
+      return false;
+    }
+    if (cl2 != nullptr && cl2->link != nullptr &&
+        !bevel_extract_constant_volume_extinction(cl2->link, s2, scene, depth + 1))
+    {
+      return false;
+    }
+    sigma_t = s1 + s2;
+    return true;
+  }
+
+  if (type == MixClosureNode::get_node_type()) {
+    ShaderInput *fac_in = node->input("Fac");
+    if (fac_in != nullptr && fac_in->link != nullptr) {
+      return false;
+    }
+    const auto *mix_node = static_cast<const MixClosureNode *>(node);
+    const float fac = saturatef(mix_node->get_fac());
+    ShaderInput *cl1 = node->input("Closure1");
+    ShaderInput *cl2 = node->input("Closure2");
+    float3 s1 = zero_float3();
+    float3 s2 = zero_float3();
+    if (fac < 1.0f && cl1 != nullptr && cl1->link != nullptr &&
+        !bevel_extract_constant_volume_extinction(cl1->link, s1, scene, depth + 1))
+    {
+      return false;
+    }
+    if (fac > 0.0f && cl2 != nullptr && cl2->link != nullptr &&
+        !bevel_extract_constant_volume_extinction(cl2->link, s2, scene, depth + 1))
+    {
+      return false;
+    }
+    sigma_t = (1.0f - fac) * s1 + fac * s2;
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace
+/* BEVEL: BV-VOL-FAST end */
+
 void ShaderManager::device_update_common(Device * /*device*/,
                                          DeviceScene *dscene,
                                          Scene *scene,
                                          Progress & /*progress*/)
 {
+  /* BEVEL: P15-B3 begin */
+  /* Record prior per-shader SD_HAS_TRANSPARENT_SHADOW bits before freeing `dscene->shaders` so
+   * interactive shader edits (e.g. Principled Alpha 1.0 <-> 0.5, volume/arch-glass changes)
+   * refresh `SD_OBJECT_BEVEL_HAS_TRANSPARENT_SHADOW` via `object_manager->need_flags_update`
+   * without triggering a spurious full geometry/BVH rebuild. */
+  vector<uint8_t> prev_transparent_shadow;
+  const bool had_prev_shaders = (dscene->shaders.size() > 0);
+  if (had_prev_shaders) {
+    prev_transparent_shadow.resize(dscene->shaders.size());
+    const KernelShader *prev_kshader = dscene->shaders.data();
+    for (size_t i = 0; i < dscene->shaders.size(); ++i) {
+      prev_transparent_shadow[i] = (prev_kshader[i].flags & SD_HAS_TRANSPARENT_SHADOW) != 0;
+    }
+  }
+  bool transparent_shadow_flags_changed = false;
+  /* BEVEL: P15-B3 end */
+
   dscene->shaders.free();
 
   if (scene->shaders.empty()) {
+    /* BEVEL: P15-B3 begin */
+    if (had_prev_shaders && scene->object_manager) {
+      scene->object_manager->need_flags_update = true;
+    }
+    /* BEVEL: P15-B3 end */
     return;
   }
 
   KernelShader *kshader = dscene->shaders.alloc(scene->shaders.size());
   bool has_transparent_shadow = false;
+  size_t shader_idx = 0;
 
   for (Shader *shader : scene->shaders) {
     uint flag = 0;
@@ -642,9 +1057,20 @@ void ShaderManager::device_update_common(Device * /*device*/,
     if (!is_zero(shader->emission_estimate)) {
       flag |= SD_HAS_EMISSION;
     }
-    if (shader->has_surface_transparent && shader->get_use_transparent_shadow()) {
+    if ((shader->has_surface_transparent ||
+         /* BEVEL: BV-LT03 begin */
+         shader->bevel_is_arch_glass
+         /* BEVEL: BV-LT03 end */
+         ) &&
+        shader->get_use_transparent_shadow())
+    {
       flag |= SD_HAS_TRANSPARENT_SHADOW;
     }
+    /* BEVEL: BV-B2-1 begin */
+    if (shader->has_surface_transparent && !shader->bevel_forced_transparent) {
+      flag |= SD_BEVEL_HAS_SURFACE_TRANSPARENT;
+    }
+    /* BEVEL: BV-B2-1 end */
     if (shader->has_surface_raytrace) {
       flag |= SD_HAS_RAYTRACE;
     }
@@ -683,9 +1109,12 @@ void ShaderManager::device_update_common(Device * /*device*/,
     if (shader->has_bump_from_surface) {
       flag |= SD_HAS_BUMP_FROM_SURFACE;
     }
-    if (shader->get_displacement_method() != DISPLACE_BUMP) {
+    /* BEVEL: BV-DISP begin */
+    const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+    if (bevel_disp_effective_method(shader, bevel_enabled) != DISPLACE_BUMP) {
       flag |= SD_HAS_DISPLACEMENT;
     }
+    /* BEVEL: BV-DISP end */
     if (shader->get_use_bump_map_correction()) {
       flag |= SD_USE_BUMP_MAP_CORRECTION;
     }
@@ -712,10 +1141,63 @@ void ShaderManager::device_update_common(Device * /*device*/,
     kshader->constant_emission[1] = shader->emission_estimate.y;
     kshader->constant_emission[2] = shader->emission_estimate.z;
     kshader->cryptomatte_id = util_hash_to_float(cryptomatte_id);
+    /* BEVEL: Phase 2C begin */
+    uint16_t bevel_flags = BEVEL_SHADER_FLAG_NONE;
+    int bevel_pad3 = 0;
+    if (bevel_enabled) {
+      if (shader->bevel_is_arch_glass) {
+        bevel_flags |= BEVEL_SHADER_FLAG_ARCH_GLASS;
+      }
+      if (shader->bevel_has_rough_glass) {
+        bevel_flags |= BEVEL_SHADER_FLAG_ROUGH_GLASS;
+      }
+      if (shader->get_bevel_round_edges_cache()) {
+        bevel_flags |= BEVEL_SHADER_FLAG_ROUND_EDGES;
+      }
+      /* BEVEL: BV-VOL-FAST begin */
+      if (!use_osl() && shader->graph && shader->has_volume &&
+          !shader->has_volume_spatial_varying && !shader->has_light_path_node)
+      {
+        ShaderOutput *vol_out = shader->graph->output()->input("Volume")->link;
+        float3 sigma_t = zero_float3();
+        uint16_t vol_flag = BEVEL_SHADER_FLAG_NONE;
+        int vol_packed = 0;
+        if (bevel_extract_constant_volume_extinction(vol_out, sigma_t, scene) &&
+            bevel_vol_pack_extinction(sigma_t, &vol_flag, &vol_packed))
+        {
+          bevel_flags |= vol_flag;
+          bevel_pad3 = vol_packed;
+        }
+      }
+      /* BEVEL: BV-VOL-FAST end */
+    }
+    kshader->pad2 = static_cast<int>(bevel_shader_pack_meta(bevel_flags, 0));
+    kshader->pad3 = bevel_pad3;
+    /* BEVEL: Phase 2C end */
     kshader++;
 
     has_transparent_shadow |= (flag & SD_HAS_TRANSPARENT_SHADOW) != 0;
+
+    /* BEVEL: P15-B3 begin */
+    const uint8_t cur_transparent_shadow = (flag & SD_HAS_TRANSPARENT_SHADOW) != 0;
+    if (had_prev_shaders &&
+        (shader_idx >= prev_transparent_shadow.size() ||
+         prev_transparent_shadow[shader_idx] != cur_transparent_shadow))
+    {
+      transparent_shadow_flags_changed = true;
+    }
+    ++shader_idx;
+    /* BEVEL: P15-B3 end */
   }
+
+  /* BEVEL: P15-B3 begin */
+  if (had_prev_shaders && prev_transparent_shadow.size() != scene->shaders.size()) {
+    transparent_shadow_flags_changed = true;
+  }
+  if (transparent_shadow_flags_changed && scene->object_manager) {
+    scene->object_manager->need_flags_update = true;
+  }
+  /* BEVEL: P15-B3 end */
 
   /* lookup tables */
   KernelTables *ktables = &dscene->data.tables;
@@ -887,6 +1369,9 @@ uint64_t ShaderManager::get_graph_kernel_features(ShaderGraph *graph)
 uint64_t ShaderManager::get_kernel_features(Scene *scene)
 {
   uint64_t kernel_features = KERNEL_FEATURE_NODE_BSDF | KERNEL_FEATURE_NODE_EMISSION;
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
   for (int i = 0; i < scene->shaders.size(); i++) {
     Shader *shader = scene->shaders[i];
     if (!shader->reference_count()) {
@@ -898,15 +1383,22 @@ uint64_t ShaderManager::get_kernel_features(Scene *scene)
     ShaderNode *output_node = shader->graph->output();
     if (output_node->input("Displacement")->link != nullptr) {
       kernel_features |= KERNEL_FEATURE_NODE_BUMP;
-      if (shader->get_displacement_method() == DISPLACE_BOTH) {
+      /* BEVEL: BV-DISP begin */
+      if (bevel_disp_effective_method(shader, bevel_enabled) == DISPLACE_BOTH) {
         kernel_features |= KERNEL_FEATURE_NODE_BUMP_STATE;
       }
+      /* BEVEL: BV-DISP end */
     }
     /* On top of volume nodes, also check if we need volume sampling because
      * e.g. an Emission node would slip through the KERNEL_FEATURE_NODE_VOLUME check */
     if (shader->has_volume_connected) {
       kernel_features |= KERNEL_FEATURE_VOLUME;
     }
+    /* BEVEL: BV-LT03 begin */
+    if (shader->bevel_is_arch_glass && shader->get_use_transparent_shadow()) {
+      kernel_features |= KERNEL_FEATURE_TRANSPARENT;
+    }
+    /* BEVEL: BV-LT03 end */
   }
 
   if (use_osl()) {
@@ -948,6 +1440,25 @@ void ShaderManager::tag_update(Scene * /*scene*/, uint32_t /*flag*/)
   /* update everything for now */
   update_flags = ShaderManager::UPDATE_ALL;
 }
+
+/* BEVEL: BV-LOOKDEV-CLAY begin */
+void ShaderManager::set_bevel_lookdev_override(Scene * /*scene*/, BevelLookdevOverride mode)
+{
+  if (use_osl()) {
+    /* Safe no-op when OSL shading is active. */
+    return;
+  }
+  if (mode < BEVEL_LOOKDEV_OFF || mode >= BEVEL_LOOKDEV_NUM) {
+    mode = BEVEL_LOOKDEV_OFF;
+  }
+  if (mode != bevel_lookdev_override_) {
+    bevel_lookdev_override_ = mode;
+    /* Tag ONLY `SHADER_LOOKDEV_OVERRIDE` (never `SHADER_MODIFIED`) so `SVMShaderManager`
+     * takes the `< 0.2 ms` in-place jump-table hot-swap path without recompiling graphs. */
+    update_flags |= SHADER_LOOKDEV_OVERRIDE;
+  }
+}
+/* BEVEL: BV-LOOKDEV-CLAY end */
 
 bool ShaderManager::need_update() const
 {

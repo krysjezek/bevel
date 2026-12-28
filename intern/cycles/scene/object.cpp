@@ -41,6 +41,9 @@ struct UpdateObjectTransformState {
 
   /* Type of the motion required by the scene settings. */
   Scene::MotionType need_motion;
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  bool bevel_motion_pass_with_blur = false;
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   /* Mapping from particle system to a index in packed particle array.
    * Only used for read.
@@ -707,6 +710,22 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
       flag |= SD_OBJECT_MOTION;
       state->have_motion = true;
     }
+
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    if (state->bevel_motion_pass_with_blur && object_motion_pass != nullptr) {
+      Transform mp_pre = transform_identity();
+      Transform mp_post = transform_identity();
+      if (ob->bevel_has_motion_pass_pre && ob->bevel_motion_pass_pre != tfm) {
+        mp_pre = ob->bevel_motion_pass_pre * itfm;
+      }
+      if (ob->bevel_has_motion_pass_post && ob->bevel_motion_pass_post != tfm) {
+        mp_post = ob->bevel_motion_pass_post * itfm;
+      }
+      const int motion_pass_offset = ob->index * OBJECT_MOTION_PASS_SIZE;
+      object_motion_pass[motion_pass_offset + 0] = mp_pre;
+      object_motion_pass[motion_pass_offset + 1] = mp_post;
+    }
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
 
   /* Dupli object coords and motion info. */
@@ -819,6 +838,9 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
 {
   UpdateObjectTransformState state;
   state.need_motion = scene->need_motion();
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  state.bevel_motion_pass_with_blur = scene->bevel_need_motion_pass_with_blur();
+  /* BEVEL: BV-MB-TEMPORAL end */
   state.have_motion = false;
   state.have_curves = false;
   state.have_points = false;
@@ -852,6 +874,12 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
     }
 
     state.object_motion = dscene->object_motion.alloc(motion_offset);
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    if (state.bevel_motion_pass_with_blur) {
+      state.object_motion_pass = dscene->object_motion_pass.alloc(OBJECT_MOTION_PASS_SIZE *
+                                                                  scene->objects.size());
+    }
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
 
   /* Particle system device offsets
@@ -889,6 +917,11 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
   }
   else if (state.need_motion == Scene::MOTION_BLUR) {
     dscene->object_motion.copy_to_device();
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    if (state.bevel_motion_pass_with_blur) {
+      dscene->object_motion_pass.copy_to_device();
+    }
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
 
   dscene->data.bvh.have_motion = state.have_motion;
@@ -990,6 +1023,176 @@ void ObjectManager::device_update(Device *device,
   }
 }
 
+/* BEVEL: BV-LT03 begin */
+/* Bit 16 of `ShaderDataObjectFlag` (outside `SD_OBJECT_FLAGS`, matching
+ * `kernel/closure/bevel_glass_shadow.h`): distinguishes open single-sided flat glass sheets
+ * from closed 2-sided thin glass slabs. */
+#ifndef SD_OBJECT_BEVEL_ARCH_GLASS_SINGLE_SIDED
+#  define SD_OBJECT_BEVEL_ARCH_GLASS_SINGLE_SIDED (1u << 16)
+#endif
+
+enum BevelArchGlassClass {
+  BEVEL_ARCH_GLASS_NONE = 0,
+  BEVEL_ARCH_GLASS_TWO_SIDED = 1,
+  BEVEL_ARCH_GLASS_SINGLE_SIDED = 2,
+};
+
+static BevelArchGlassClass bevel_classify_arch_glass_mesh(const Object *object)
+{
+  const Geometry *geom = object ? object->get_geometry() : nullptr;
+  if (!geom || !geom->is_mesh()) {
+    return BEVEL_ARCH_GLASS_NONE;
+  }
+  const Mesh *mesh = static_cast<const Mesh *>(geom);
+  for (const bool is_smooth : mesh->get_subd_smooth()) {
+    if (is_smooth) {
+      return BEVEL_ARCH_GLASS_NONE;
+    }
+  }
+  const array<int> &triangles = mesh->get_triangles();
+  const packed_float3 *verts = mesh->get_position();
+  const size_t nverts = mesh->num_verts();
+  const size_t num_tris = mesh->num_triangles();
+  if (num_tris == 0 || triangles.size() < num_tris * 3 || verts == nullptr || nverts == 0) {
+    return BEVEL_ARCH_GLASS_NONE;
+  }
+
+  /* Filter to triangles assigned an arch-glass shader so multi-material window meshes
+   * (e.g. opaque 3D frame + flat glass pane) evaluate only the glass faces. */
+  const array<Node *> &used_shaders = mesh->get_used_shaders();
+  const array<int> &tri_shader = mesh->get_shader();
+  const bool has_per_tri_shader = (tri_shader.size() >= num_tris && !used_shaders.empty());
+  auto tri_is_arch_glass = [&](const size_t ti) -> bool {
+    if (!has_per_tri_shader) {
+      return true;
+    }
+    const int slot = tri_shader[ti];
+    if (slot < 0 || static_cast<size_t>(slot) >= used_shaders.size()) {
+      return false;
+    }
+    const Shader *s = static_cast<const Shader *>(used_shaders[slot]);
+    return (s != nullptr && s->bevel_is_arch_glass);
+  };
+
+  /* Evaluate triangle normals and areas in world space so non-uniformly scaled primitives
+   * (e.g. default Cube scaled thin along one axis into a window pane) are classified accurately
+   * while thick solid cubes, flat-shaded icospheres, crystals, prisms, and curved lenses are
+   * rejected regardless of per-triangle `smooth` shading flags. */
+  const bool apply_tfm = !mesh->transform_applied;
+  const Transform tfm = apply_tfm ? object->get_tfm() : transform_identity();
+
+  auto tri_normal_and_area = [&](const size_t ti, float3 &r_n, float &r_area) -> bool {
+    const int i0 = triangles[ti * 3 + 0];
+    const int i1 = triangles[ti * 3 + 1];
+    const int i2 = triangles[ti * 3 + 2];
+    if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= nverts ||
+        static_cast<size_t>(i1) >= nverts || static_cast<size_t>(i2) >= nverts)
+    {
+      return false;
+    }
+    float3 p0 = make_float3(verts[i0].x, verts[i0].y, verts[i0].z);
+    float3 p1 = make_float3(verts[i1].x, verts[i1].y, verts[i1].z);
+    float3 p2 = make_float3(verts[i2].x, verts[i2].y, verts[i2].z);
+    if (apply_tfm) {
+      p0 = transform_point(&tfm, p0);
+      p1 = transform_point(&tfm, p1);
+      p2 = transform_point(&tfm, p2);
+    }
+    const float3 cr = cross(p1 - p0, p2 - p0);
+    const float cr_len = len(cr);
+    if (cr_len <= 1e-12f || !isfinite_safe(cr_len)) {
+      return false;
+    }
+    r_n = cr / cr_len;
+    r_area = 0.5f * cr_len;
+    return true;
+  };
+
+  /* Pass 1: Area-weighted Boyer-Moore majority vote for the dominant undirected normal axis.
+   * Any planar sheet or thin slab with >= 75% (> 50%) of glass area along one axis is
+   * guaranteed to elect that axis regardless of triangle ordering. */
+  float3 dom_axis = zero_float3();
+  float dom_weight = 0.0f;
+  for (size_t ti = 0; ti < num_tris; ++ti) {
+    if (!tri_is_arch_glass(ti)) {
+      continue;
+    }
+    float3 n;
+    float area;
+    if (!tri_normal_and_area(ti, n, area)) {
+      continue;
+    }
+    if (dom_weight == 0.0f) {
+      dom_axis = n;
+      dom_weight = area;
+    }
+    else if (fabsf(dot(dom_axis, n)) >= 0.9995f) {
+      dom_weight += area;
+    }
+    else if (area > dom_weight) {
+      dom_axis = n;
+      dom_weight = area - dom_weight;
+    }
+    else {
+      dom_weight -= area;
+    }
+  }
+  if (dom_weight <= 0.0f) {
+    return BEVEL_ARCH_GLASS_NONE;
+  }
+
+  /* Pass 2: Accumulate primary (parallel to `dom_axis`), orthogonal rim, and oblique areas
+   * across ALL glass triangles (both flat-shaded and smooth-shaded). */
+  double total_area = 0.0;
+  double area_pos = 0.0;
+  double area_neg = 0.0;
+  double area_oblique = 0.0;
+  for (size_t ti = 0; ti < num_tris; ++ti) {
+    if (!tri_is_arch_glass(ti)) {
+      continue;
+    }
+    float3 n;
+    float area;
+    if (!tri_normal_and_area(ti, n, area)) {
+      continue;
+    }
+    total_area += double(area);
+    const float d = dot(dom_axis, n);
+    const float abs_d = fabsf(d);
+    if (abs_d >= 0.9995f) {
+      if (d >= 0.0f) {
+        area_pos += double(area);
+      }
+      else {
+        area_neg += double(area);
+      }
+    }
+    else if (abs_d > 0.05f) {
+      area_oblique += double(area);
+    }
+  }
+
+  if (total_area <= 0.0) {
+    return BEVEL_ARCH_GLASS_NONE;
+  }
+
+  const double area_primary = area_pos + area_neg;
+  /* Require primary flat faces to dominate (>= 75% of glass area, rejecting thick solid cubes)
+   * and oblique/curved faces to remain negligible (<= 5% of glass area, allowing tiny chamfered
+   * edges while rejecting flat- or smooth-shaded icospheres, crystals, prisms, and vessels). */
+  if (area_primary < 0.75 * total_area || area_oblique > 0.05 * total_area) {
+    return BEVEL_ARCH_GLASS_NONE;
+  }
+
+  const double minor_side = min(area_pos, area_neg);
+  const double major_side = max(area_pos, area_neg);
+  if (minor_side <= 0.1 * major_side) {
+    return BEVEL_ARCH_GLASS_SINGLE_SIDED;
+  }
+  return BEVEL_ARCH_GLASS_TWO_SIDED;
+}
+/* BEVEL: BV-LT03 end */
+
 void ObjectManager::device_update_flags(Device * /*unused*/,
                                         DeviceScene *dscene,
                                         Scene *scene,
@@ -1037,6 +1240,25 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
       has_volume_objects = true;
     }
   }
+
+  /* BEVEL: BV-LT03 begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  const bool bevel_lt03_on = bevel_enabled && scene->integrator->get_bevel_lt03_glass_shadows();
+  /* BEVEL: BV-LT03 end */
+  /* BEVEL: P15-B3 begin */
+  /* Exact match to `SD_HAS_TRANSPARENT_SHADOW` in `ShaderManager::device_update_common`. */
+  auto shader_has_transparent_shadow = [](const Shader *shader) -> bool {
+    if (shader == nullptr) {
+      return true;
+    }
+    return ((shader->has_surface_transparent || shader->bevel_is_arch_glass) &&
+            shader->get_use_transparent_shadow()) ||
+           shader->has_volume;
+  };
+  const bool default_surface_has_transparent_shadow =
+      (scene->default_surface == nullptr) ||
+      shader_has_transparent_shadow(scene->default_surface);
+  /* BEVEL: P15-B3 end */
 
   for (Object *object : scene->objects) {
     if (object->geometry->has_volume) {
@@ -1087,6 +1309,69 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
        */
       object_flag[object->index] |= SD_OBJECT_INTERSECTS_VOLUME;
     }
+
+    /* BEVEL: BV-LT03 begin */
+    object_flag[object->index] &= ~(SD_OBJECT_BEVEL_ARCH_GLASS |
+                                    SD_OBJECT_BEVEL_ARCH_GLASS_SINGLE_SIDED);
+    if (bevel_lt03_on && !object->is_caustics_caster && object->geometry &&
+        !object->geometry->is_light())
+    {
+      bool has_arch_glass = false;
+      for (const Node *node : object->geometry->get_used_shaders()) {
+        const Shader *shader = static_cast<const Shader *>(node);
+        if (shader && shader->bevel_is_arch_glass) {
+          has_arch_glass = true;
+          break;
+        }
+      }
+      if (has_arch_glass) {
+        /* Flat architectural glass pane: handle via BV-LT03 smooth Fresnel glass shadows.
+         * Curved and faceted solid glass (spheres, flat-shaded icospheres, crystals, prisms,
+         * thick cubes, vessels) stays on physical refraction so flat-slab transparent shadows
+         * never over-transmit through solid volumes. */
+        const BevelArchGlassClass arch_class = bevel_classify_arch_glass_mesh(object);
+        if (arch_class == BEVEL_ARCH_GLASS_TWO_SIDED) {
+          object_flag[object->index] |= SD_OBJECT_BEVEL_ARCH_GLASS;
+        }
+        else if (arch_class == BEVEL_ARCH_GLASS_SINGLE_SIDED) {
+          object_flag[object->index] |= (SD_OBJECT_BEVEL_ARCH_GLASS |
+                                         SD_OBJECT_BEVEL_ARCH_GLASS_SINGLE_SIDED);
+        }
+      }
+    }
+    /* BEVEL: BV-LT03 end */
+
+    /* BEVEL: P15-B3 begin */
+    /* Per-object conservative transparent-shadow summary bit (Bevel mode only; Stock stays 0).
+     * Enables O(1) opaque-triangle early exit in `__anyhit__kernel_optix_shadow_all_hit` without
+     * global `tri_shader`/`shaders` loads when clear. */
+    object_flag[object->index] &= ~SD_OBJECT_BEVEL_HAS_TRANSPARENT_SHADOW;
+    if (bevel_enabled) {
+      const Geometry *geom = object->geometry;
+      bool has_transparent_shadow =
+          (geom == nullptr) || !geom->is_mesh() ||
+          ((object_flag[object->index] &
+            (SD_OBJECT_HAS_VOLUME | SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_BEVEL_ARCH_GLASS)) !=
+           0u);
+      if (!has_transparent_shadow) {
+        if (default_surface_has_transparent_shadow) {
+          has_transparent_shadow = true;
+        }
+        else {
+          for (const Node *node : geom->get_used_shaders()) {
+            const Shader *shader = static_cast<const Shader *>(node);
+            if (shader_has_transparent_shadow(shader)) {
+              has_transparent_shadow = true;
+              break;
+            }
+          }
+        }
+      }
+      if (has_transparent_shadow) {
+        object_flag[object->index] |= SD_OBJECT_BEVEL_HAS_TRANSPARENT_SHADOW;
+      }
+    }
+    /* BEVEL: P15-B3 end */
   }
 
   /* Copy object flag. */

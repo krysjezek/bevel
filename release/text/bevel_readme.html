@@ -1,0 +1,117 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html>
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta http-equiv="Content-Style-Type" content="text/css">
+    <title>Bevel Readme</title>
+    <style type="text/css">
+      p.p1 {margin: 0.0px 156.0px 22.0px 156.0px; text-align: center; font: 22.0px Helvetica}
+      p.p2 {margin: 0.0px 0.0px 12.0px 0.0px; font: 12.0px Times; min-height: 14.0px}
+      p.p3 {margin: 0.0px 156.0px 16.0px 156.0px; font: 16.0px Helvetica}
+      p.p4 {margin: 0.0px 156.0px 14.0px 156.0px; font: 14.0px Helvetica}
+      p.p5 {margin: 0.0px 156.0px 14.0px 156.0px; font: 14.0px Helvetica; color: #0000ee}
+      p.p6 {margin: 0.0px 156.0px 14.0px 156.0px; text-align: center; font: 14.0px Helvetica}
+      span.s1 {text-decoration: underline; color: #0000ee}
+      span.s2 {font: 14.0px 'Lucida Grande'}
+      span.s3 {color: #000000}
+      span.s4 {text-decoration: underline}
+    </style>
+  </head>
+  <body>
+    <p class="p1"><b>Bevel 0.1.0 (based on Blender @BLENDER_VERSION@)</b></p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>About</b></p>
+    <p class="p4">
+      Welcome to Bevel, an independent, free and open-source fork of Blender @BLENDER_VERSION@
+      focused on Cycles rendering performance, noise reduction, animation stability, and VRAM
+      reliability. Initial 0.1 prebuilt release binaries target <b>Windows x64 (NVIDIA CUDA /
+      OptiX and CPU)</b>; Linux and macOS are supported via building from source.
+    </p>
+    <p class="p4">
+      Bevel ships pure free and open-source software only (zero proprietary NVIDIA redistribution).
+      If NVIDIA's official CUDA Toolkit is installed on your machine, Bevel automatically detects
+      it at runtime to compile scene-specialized CUDA shading kernels and falls back seamlessly to
+      precompiled Cycles kernels otherwise.
+    </p>
+    <p class="p4">
+      Bevel preserves full <code>.blend</code> file round-trip compatibility with upstream
+      Blender @BLENDER_VERSION@ and includes a one-click <b>Stock Cycles</b> mode in Render
+      Properties to disable all Bevel render hooks at any time.
+    </p>
+    <p class="p4">
+      <b>Non-Affiliation Notice:</b> Bevel is an independent open-source project and is not
+      affiliated with or endorsed by the Blender Foundation. Please report Bevel issues on
+      Bevel's GitHub issue tracker rather than upstream Blender's bug tracker.
+    </p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>License</b></p>
+    <p class="p4">
+      Bevel as a whole is free and open-source software, released under the
+      <b>GNU General Public License, Version 3 (GPL-3.0-or-later)</b>. It may be used freely
+      for any purpose, including commercial work and redistribution under the terms of the GPL.
+    </p>
+    <p class="p4">
+      The complete source code is available at
+      <a href="https://github.com/usebevel/bevel">
+        <span class="s1">github.com/usebevel/bevel</span>
+      </a>.
+      Upstream Blender copyright and third-party license notices are preserved in
+      <code>COPYING</code>, <code>NOTICE</code>, and the <code>license/</code> directory included with this package.
+    </p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>Bugs &amp; Support</b></p>
+    <p class="p4">
+      If you encounter a bug in Bevel, please report it on Bevel's GitHub issue tracker or use
+      Help <span class="s2">→</span> Report a Bug from inside Bevel. Include your Bevel version,
+      GPU/driver details (using <b>Copy System Info</b> in the Bevel panel), and reproduction steps
+      or a minimal <code>.blend</code> file.
+    </p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>Package Contents</b></p>
+    <p class="p4">The downloaded Bevel package includes:</p>
+    <p class="p4">• The Bevel application for the chosen operating system.</p>
+    <p class="p4">• Core add-ons and Cycles runtime libraries.</p>
+    <p class="p4">• Readme, copyright, and license files.</p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>Installation</b></p>
+    <p class="p4">
+      <b>Windows (Prebuilt 0.1 Release): </b>
+      Extract the downloaded archive anywhere on your drive and launch <code>bevel.exe</code>.
+    </p>
+    <p class="p4">
+      <b>Linux &amp; macOS (Build from Source): </b>
+      Initial 0.1 prebuilt binaries target Windows x64 only. Clone the repository from GitHub and
+      build from source following the instructions in <code>README.md</code>, then launch the built
+      <code>bevel</code> executable (or <code>Bevel.app</code> on macOS).
+    </p>
+    <p class="p4">
+      Bevel uses an isolated user configuration directory so it can be installed alongside stock
+      Blender without overwriting your existing Blender preferences.
+    </p>
+    <p class="p2"><br></p>
+    <p class="p3"><b>Links</b></p>
+    <p class="p5">
+      <span class="s3">
+        Source Repository
+        <a href="https://github.com/usebevel/bevel">
+          <span class="s4">https://github.com/usebevel/bevel</span>
+        </a><br>
+        Releases &amp; Release Notes
+        <a href="https://github.com/usebevel/bevel/releases">
+          <span class="s4">https://github.com/usebevel/bevel/releases</span>
+        </a><br>
+        Bug Tracker &amp; Issues
+        <a href="https://github.com/usebevel/bevel/issues">
+          <span class="s4">https://github.com/usebevel/bevel/issues</span>
+        </a><br>
+        Upstream Blender Manual
+        <a href="https://docs.blender.org/manual/en/latest/">
+          <span class="s4">https://docs.blender.org/manual/en/latest/</span>
+        </a>
+      </span>
+    </p>
+    <p class="p2"><br></p>
+    <p class="p6">Bevel is free and open-source software under the GNU GPL v3.</p>
+    <p class="p2"><br></p>
+  </body>
+</html>

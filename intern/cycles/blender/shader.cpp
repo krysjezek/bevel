@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "scene/shader.h"
+#include "device/device.h"
 #include "kernel/svm/types.h"
 #include "scene/background.h"
+#include "scene/bake.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/osl.h"
@@ -36,12 +38,37 @@
 #include "DNA_light_types.h"
 #include "DNA_material_types.h"
 #include "DNA_world_types.h"
+/* BEVEL: BV-MAT08 begin */
+#include "RNA_prototypes.hh"
+/* BEVEL: BV-MAT08 end */
 
 CCL_NAMESPACE_BEGIN
 
 using PtrInputMap = unordered_multimap<void *, ShaderInput *>;
 using PtrOutputMap = map<void *, ShaderOutput *>;
 using ProxyMap = map<string, ConvertNode *>;
+
+/* BEVEL: BV-MAT08 begin */
+/* BV-MAT08 emits `NODE_BEVEL_ROUND_EDGES`, which compiles on CPU and GPU backends with a Bevel
+ * kernel variant (CUDA / OptiX). Other GPU backends (HIP / Metal / oneAPI) gracefully fall back to
+ * stock raytraced `NODE_BEVEL`. */
+static bool bevel_mat08_device_supported(Device *device)
+{
+  if (device == nullptr) {
+    return true;
+  }
+  bool all_supported = true;
+  bool has_any = false;
+  device->foreach_device([&](Device *sub) {
+    has_any = true;
+    const DeviceType type = sub->info.type;
+    if (type != DEVICE_CPU && type != DEVICE_CUDA && type != DEVICE_OPTIX) {
+      all_supported = false;
+    }
+  });
+  return has_any ? all_supported : true;
+}
+/* BEVEL: BV-MAT08 end */
 
 /* Find */
 
@@ -1177,6 +1204,26 @@ static ShaderNode *add_node(Scene *scene,
   else if (b_node.is_type("ShaderNodeBevel"_ustr)) {
     BevelNode *bevel = graph->create_node<BevelNode>();
     bevel->set_samples(b_node.custom1);
+    /* BEVEL: BV-MAT08 begin */
+    const bool bevel_mat08_enabled =
+        scene && scene->integrator && scene->integrator->get_bevel_enabled() &&
+        scene->integrator->get_bevel_mat08_round_edges() &&
+        !(scene->shader_manager && scene->shader_manager->use_osl()) &&
+        !(scene->bake_manager && scene->bake_manager->get_baking()) &&
+        bevel_mat08_device_supported(scene->device);
+    blender::PointerRNA node_ptr = RNA_pointer_create_discrete(
+        &b_ntree.id, blender::RNA_Node, &b_node);
+    bool ray_free = false;
+    bool same_obj = true;
+    if (RNA_struct_find_property(&node_ptr, "bevel_ray_free")) {
+      ray_free = get_boolean(node_ptr, "bevel_ray_free");
+    }
+    if (RNA_struct_find_property(&node_ptr, "bevel_same_object_only")) {
+      same_obj = get_boolean(node_ptr, "bevel_same_object_only");
+    }
+    bevel->set_bevel_ray_free(bevel_mat08_enabled && ray_free);
+    bevel->set_bevel_same_object_only(same_obj);
+    /* BEVEL: BV-MAT08 end */
     node = bevel;
   }
   else if (b_node.is_type("ShaderNodeDisplacement"_ustr)) {
@@ -1769,6 +1816,59 @@ void BlenderSync::sync_materials(blender::Depsgraph &b_depsgraph,
       shader->set_volume_interpolation_method(get_volume_interpolation(cmat));
       shader->set_volume_step_rate(get_float(cmat, "volume_step_rate"));
       shader->set_displacement_method(get_displacement_method(b_mat));
+
+      /* BEVEL: BV-DISP begin */
+      const bool bevel_enabled = scene && scene->integrator &&
+                                 scene->integrator->get_bevel_enabled() &&
+                                 (b_bake_target == nullptr);
+      bool bevel_disp_one_switch = false;
+      bool bevel_disp_linked = false;
+      int bevel_disp_max_subdivisions = 10;
+      float bevel_disp_dicing_rate = 1.0f;
+      bool bevel_disp_residual_bump = true;
+      if (bevel_enabled) {
+        if (RNA_struct_find_property(&cmat, "bevel_disp_one_switch")) {
+          bevel_disp_one_switch = get_boolean(cmat, "bevel_disp_one_switch");
+        }
+        if (RNA_struct_find_property(&cmat, "bevel_disp_linked")) {
+          bevel_disp_linked = get_boolean(cmat, "bevel_disp_linked");
+        }
+        if (RNA_struct_find_property(&cmat, "bevel_disp_max_subdivisions")) {
+          bevel_disp_max_subdivisions = clamp(get_int(cmat, "bevel_disp_max_subdivisions"), 1, 12);
+        }
+        if (RNA_struct_find_property(&cmat, "bevel_disp_dicing_rate")) {
+          bevel_disp_dicing_rate = clamp(get_float(cmat, "bevel_disp_dicing_rate"), 0.1f, 16.0f);
+        }
+        if (RNA_struct_find_property(&cmat, "bevel_disp_residual_bump")) {
+          bevel_disp_residual_bump = get_boolean(cmat, "bevel_disp_residual_bump");
+        }
+      }
+      shader->set_bevel_disp_one_switch(bevel_disp_one_switch);
+      shader->set_bevel_disp_linked(bevel_disp_linked);
+      shader->set_bevel_disp_max_subdivisions(bevel_disp_max_subdivisions);
+      shader->set_bevel_disp_dicing_rate(bevel_disp_dicing_rate);
+      shader->set_bevel_disp_residual_bump(bevel_disp_residual_bump);
+      if (shader->bevel_disp_one_switch_is_modified() || shader->bevel_disp_linked_is_modified() ||
+          shader->bevel_disp_max_subdivisions_is_modified() ||
+          shader->bevel_disp_dicing_rate_is_modified() ||
+          shader->bevel_disp_residual_bump_is_modified())
+      {
+        shader->need_update_displacement = true;
+      }
+      /* BEVEL: BV-DISP end */
+
+      /* BEVEL: BV-MAT08 begin */
+      bool bevel_round_edges_cache = false;
+      if (bevel_enabled && scene->integrator->get_bevel_mat08_round_edges()) {
+        if (RNA_struct_find_property(&cmat, "bevel_round_edges_cache")) {
+          bevel_round_edges_cache = get_boolean(cmat, "bevel_round_edges_cache");
+        }
+      }
+      shader->set_bevel_round_edges_cache(bevel_round_edges_cache);
+      if (shader->bevel_round_edges_cache_is_modified()) {
+        shader->need_update_attribute = true;
+      }
+      /* BEVEL: BV-MAT08 end */
 
       shader->set_graph(std::move(graph));
 

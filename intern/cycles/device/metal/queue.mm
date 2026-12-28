@@ -883,6 +883,27 @@ void *MetalDeviceQueue::native_queue()
   return mtlCommandQueue_;
 }
 
+/* BEVEL: BV-DN05 begin */
+id<MTLCommandBuffer> MetalDeviceQueue::bevel_begin_external_command_buffer()
+{
+  if (metal_device_->have_error()) {
+    return nil;
+  }
+
+  close_compute_encoder();
+  close_blit_encoder();
+
+  if (!mtlCommandBuffer_) {
+    mtlCommandBuffer_ = [mtlCommandQueue_ commandBuffer];
+    [mtlCommandBuffer_ retain];
+  }
+
+  metal_device_->prepare_residency();
+
+  return mtlCommandBuffer_;
+}
+/* BEVEL: BV-DN05 end */
+
 unique_ptr<DeviceGraphicsInterop> MetalDeviceQueue::graphics_interop_create()
 {
   return make_unique<MetalDeviceGraphicsInterop>(this);

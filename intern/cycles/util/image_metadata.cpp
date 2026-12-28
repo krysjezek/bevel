@@ -738,6 +738,17 @@ bool ImageMetaData::oiio_load_pixels(OIIO::string_view filepath,
     return false;
   }
 
+  /* BEVEL: BV-B9-2 begin */
+  /* The pixel buffer was sized from this metadata: a file that changed since the metadata was read
+   * (another size or channel count) must fail the load instead of overflowing the buffer. */
+  if (spec.width != width || spec.height != height || spec.nchannels < channels) {
+    LOG_WARNING << "Image file " << filepath << " changed since its metadata was read ("
+                << spec.width << " x " << spec.height << " x " << spec.nchannels << ", expected "
+                << width << " x " << height << " x " << channels << ")";
+    return false;
+  }
+  /* BEVEL: BV-B9-2 end */
+
   switch (type) {
     case IMAGE_DATA_TYPE_BYTE:
     case IMAGE_DATA_TYPE_BYTE4:

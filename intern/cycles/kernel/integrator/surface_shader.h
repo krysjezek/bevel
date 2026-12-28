@@ -188,14 +188,15 @@ ccl_device_inline void surface_shader_prepare_closures(KernelGlobals kg,
     }
   }
 
+#ifndef BEVEL_SPEC_NO_FILTER_GLOSSY
   /* Filter glossy.
    *
    * Blurring of bsdf after bounces, for rays that have a small likelihood
    * of following this particular path (diffuse, rough glossy) */
   if (kernel_data.integrator.filter_glossy != FLT_MAX
-#ifdef __MNEE__
+#  ifdef __MNEE__
       && !(INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_VALID)
-#endif
+#  endif
   )
   {
     const float blur_pdf = kernel_data.integrator.filter_glossy *
@@ -218,6 +219,9 @@ ccl_device_inline void surface_shader_prepare_closures(KernelGlobals kg,
       }
     }
   }
+#else
+  (void)state;
+#endif
 }
 
 /* BSDF */
@@ -1272,7 +1276,12 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
     max_closures = 0;
   }
   else {
+#ifdef __MAX_CLOSURE__
+    max_closures = use_caustics_storage ? CAUSTICS_MAX_CLOSURE :
+                                          min(int(kernel_data.max_closures), int(MAX_CLOSURE));
+#else
     max_closures = use_caustics_storage ? CAUSTICS_MAX_CLOSURE : kernel_data.max_closures;
+#endif
   }
 
   sd->num_closure = 0;

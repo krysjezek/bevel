@@ -10,6 +10,11 @@
 #include "kernel/closure/bssrdf.h"
 #include "kernel/closure/emissive.h"
 #include "kernel/closure/volume.h"
+#ifdef __BEVEL_LT03__
+/* BEVEL: BV-LT03 begin */
+#  include "kernel/closure/bevel_glass_shadow.h"
+/* BEVEL: BV-LT03 end */
+#endif
 
 #include "kernel/geom/curve.h"
 #include "kernel/geom/object.h"
@@ -24,6 +29,46 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* BEVEL: Phase 5A begin */
+#if defined(BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) && !defined(BEVEL_PRINCIPLED_LOBE_BITS_DEFINED)
+#  define BEVEL_PRINCIPLED_LOBE_BITS_DEFINED
+#  define BEVEL_PRINCIPLED_LOBE_ALPHA (1u << 0u)
+#  define BEVEL_PRINCIPLED_LOBE_SHEEN (1u << 1u)
+#  define BEVEL_PRINCIPLED_LOBE_COAT (1u << 2u)
+#  define BEVEL_PRINCIPLED_LOBE_EMISSION (1u << 3u)
+#  define BEVEL_PRINCIPLED_LOBE_METALLIC (1u << 4u)
+#  define BEVEL_PRINCIPLED_LOBE_TRANSMISSION (1u << 5u)
+#  define BEVEL_PRINCIPLED_LOBE_SUBSURFACE (1u << 6u)
+#  define BEVEL_PRINCIPLED_LOBE_ANISOTROPIC (1u << 7u)
+#  define BEVEL_PRINCIPLED_LOBE_THIN_FILM (1u << 8u)
+#  define BEVEL_PRINCIPLED_LOBE_THIN_WALL (1u << 9u)
+#  define BEVEL_PRINCIPLED_LOBE_OREN_NAYAR (1u << 10u)
+#  define BEVEL_PRINCIPLED_LOBE_DISPERSION (1u << 11u)
+#  define BEVEL_PRINCIPLED_LOBE_ALL 0x0FFFu
+#endif
+
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+#  define BEVEL_PRINCIPLED_LOBE_USED(lobe_bit) \
+      (((BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) & (lobe_bit)) != 0U)
+#endif
+
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+#  define BEVEL_SVM_CLOSURE_USED(cid) \
+      (((BEVEL_CUDA_SPEC_CLOSURE_MASK) & (1ULL << uint64_t(cid))) != 0ULL)
+#  define BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(cid) \
+      if constexpr (!BEVEL_SVM_CLOSURE_USED(cid)) { \
+        break; \
+      }
+#  define BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(expr) \
+      if constexpr (!(expr)) { \
+        break; \
+      }
+#else
+#  define BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(cid)
+#  define BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(expr)
+#endif
+/* BEVEL: Phase 5A end */
+
 /* Closure Nodes */
 
 ccl_device_inline int svm_node_closure_bsdf_skip(int offset, const uint type)
@@ -32,6 +77,13 @@ ccl_device_inline int svm_node_closure_bsdf_skip(int offset, const uint type)
     case CLOSURE_BSDF_PRINCIPLED_ID:
       offset += sizeof(SVMNodePrincipledBsdfData) / sizeof(uint);
       break;
+#if defined(__BEVEL_PRINCIPLED_SIMPLE__) && defined(__KERNEL_GPU__)
+    /* BEVEL: BV-SVM-OPT-P2 begin */
+    case CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID:
+      offset += sizeof(SVMNodePrincipledSimpleBsdfData) / sizeof(uint);
+      break;
+    /* BEVEL: BV-SVM-OPT-P2 end */
+#endif
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
     case CLOSURE_BSDF_HAIR_HUANG_ID:
       offset += sizeof(SVMNodePrincipledHairBsdfData) / sizeof(uint);
@@ -107,14 +159,48 @@ principled_bsdf_emission(KernelGlobals kg,
   Spectrum weight = make_spectrum(mix_weight);
 
   /* Before any actual shader components, apply transparency. */
-  const float alpha = saturatef(stack_load(stack, data.alpha));
-  if (alpha < 1.0f) {
-    bsdf_transparent_setup(sd, weight * (1.0f - alpha), path_flag);
-    weight *= alpha;
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_ALPHA)) {
+#endif
+    const float alpha = saturatef(stack_load(stack, data.alpha));
+    if (alpha < 1.0f) {
+      bsdf_transparent_setup(sd, weight * (1.0f - alpha), path_flag);
+      weight *= alpha;
+    }
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
   }
+#endif
 
   /* First layer: Sheen */
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  float coat_weight = 0.0f;
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_COAT)) {
+    coat_weight = fmaxf(stack_load(stack, data.coat_weight), 0.0f);
+  }
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_SHEEN)) {
+    const float sheen_weight = fmaxf(stack_load(stack, data.sheen_weight), 0.0f);
+    if (sheen_weight > CLOSURE_WEIGHT_CUTOFF) {
+      const float3 sheen_tint = max(stack_load(stack, data.sheen_tint), zero_float3());
+      const float sheen_roughness = saturatef(stack_load(stack, data.sheen_roughness));
+      float3 sheen_N = N;
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_COAT)) {
+        const float3 coat_normal = safe_normalize_fallback(
+            stack_load_float3_default(stack, data.coat_normal_offset, N), sd->N);
+        sheen_N = safe_normalize(mix(N, coat_normal, saturatef(coat_weight)));
+      }
+
+      const Spectrum closure_weight = sheen_weight * rgb_to_spectrum(sheen_tint) * weight;
+      const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, sheen_N, sheen_roughness);
+
+      /* Attenuate lower layers */
+      weight = closure_layering_weight(albedo, weight);
+    }
+  }
+#  endif
+#else
   const float coat_weight = fmaxf(stack_load(stack, data.coat_weight), 0.0f);
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
   const float sheen_weight = fmaxf(stack_load(stack, data.sheen_weight), 0.0f);
 
   if (sheen_weight > CLOSURE_WEIGHT_CUTOFF) {
@@ -130,31 +216,206 @@ principled_bsdf_emission(KernelGlobals kg,
     /* Attenuate lower layers */
     weight = closure_layering_weight(albedo, weight);
   }
+#  endif
+#endif
 
   /* Second layer: Coat */
-  if (coat_weight > CLOSURE_WEIGHT_CUTOFF) {
-    Coat coat;
-    coat.tint = rgb_to_spectrum(max(stack_load(stack, data.coat_tint), zero_float3()));
-    coat.ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
-    coat.N = safe_normalize_fallback(stack_load_float3_default(stack, data.coat_normal_offset, N),
-                                     sd->N);
-    coat.roughness = saturatef(stack_load(stack, data.coat_roughness));
-    coat.weight = coat_weight * weight;
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_COAT)) {
+#endif
+    if (coat_weight > CLOSURE_WEIGHT_CUTOFF) {
+      Coat coat;
+      coat.tint = rgb_to_spectrum(max(stack_load(stack, data.coat_tint), zero_float3()));
+      coat.ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
+      coat.N = safe_normalize_fallback(
+          stack_load_float3_default(stack, data.coat_normal_offset, N), sd->N);
+      coat.roughness = saturatef(stack_load(stack, data.coat_roughness));
+      coat.weight = coat_weight * weight;
 
-    const Spectrum albedo = bsdf_coat_setup(kg, sd, ray_visibility, coat);
+      const Spectrum albedo = bsdf_coat_setup(kg, sd, ray_visibility, coat);
 
-    weight = closure_layering_weight(albedo, weight);
+      weight = closure_layering_weight(albedo, weight);
+    }
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
   }
+#endif
 
   /* Emission (attenuated by sheen and coat) */
-  const Spectrum emission = rgb_to_spectrum(stack_load(stack, data.emission_color)) *
-                            stack_load(stack, data.emission_strength);
-  if (!is_zero(emission)) {
-    emission_setup(sd, emission * weight);
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_EMISSION)) {
+#endif
+    const Spectrum emission = rgb_to_spectrum(stack_load(stack, data.emission_color)) *
+                              stack_load(stack, data.emission_strength);
+    if (!is_zero(emission)) {
+      emission_setup(sd, emission * weight);
+    }
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
   }
+#endif
 
   return weight;
 }
+
+#ifdef __BEVEL_PRINCIPLED_SIMPLE__
+/* BEVEL: BV-SVM-OPT-P2 begin */
+ccl_device_inline int bevel_svm_node_closure_principled_simple(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    const PathRayVisibility ray_visibility,
+    const float mix_weight,
+    int offset)
+{
+  const ccl_global SVMNodePrincipledSimpleBsdfData &data =
+      svm_node_get<SVMNodePrincipledSimpleBsdfData>(kg, &offset);
+
+  const Spectrum black = zero_spectrum();
+  const Spectrum white = one_spectrum();
+
+  float3 N = stack_load_float3_default(stack, data.normal_offset, sd->N);
+  N = safe_normalize_fallback(N, sd->N);
+
+  Spectrum weight = make_spectrum(mix_weight);
+
+  const Spectrum base_color = rgb_to_spectrum(
+      max(stack_load(stack, data.base_color), zero_float3()));
+  const Spectrum clamped_base_color = min(base_color, white);
+  const float ior = fmaxf(stack_load(stack, data.ior), 1e-5f);
+  const float roughness = saturatef(stack_load(stack, data.roughness));
+  const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
+
+  const ClosureType distribution = data.distribution;
+  const Spectrum specular_tint = rgb_to_spectrum(
+      max(stack_load(stack, data.specular_tint), zero_float3()));
+  const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+
+  const float alpha = sqr(roughness);
+
+#  ifdef __CAUSTICS_TRICKS__
+  const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+                                    (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#  else
+  (void)ray_visibility;
+  const bool reflective_caustics = true;
+#  endif
+
+  /* Metallic component */
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_METALLIC)) {
+#  endif
+    const float metallic = saturatef(stack_load(stack, data.metallic));
+    if (metallic > CLOSURE_WEIGHT_CUTOFF) {
+      if (reflective_caustics) {
+        ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+            sd, sizeof(MicrofacetBsdf), metallic * weight);
+        ccl_private FresnelF82Tint *fresnel =
+            (bsdf != nullptr) ?
+                (ccl_private FresnelF82Tint *)closure_alloc_extra(sd, sizeof(FresnelF82Tint)) :
+                nullptr;
+
+        if (bsdf && fresnel) {
+          bsdf->N = valid_reflection_N;
+          bsdf->ior = 1.0f;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
+          bsdf->T = zero_float3();
+#  endif
+          bsdf->alpha_x = alpha;
+          bsdf->alpha_y = alpha;
+
+          fresnel->f0 = clamped_base_color;
+          const Spectrum f82 = min(specular_tint, white);
+
+          fresnel->thin_film.thickness = 0.0f;
+          fresnel->thin_film.ior = 0.0f;
+
+          /* setup bsdf */
+          sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+          bsdf_microfacet_setup_fresnel_f82_tint(kg, bsdf, sd->wi, fresnel, f82, is_multiggx);
+        }
+      }
+      /* Attenuate other components */
+      weight *= (1.0f - metallic);
+    }
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+  }
+#  endif
+
+  /* Apply IOR adjustment */
+  const float specular_ior_level = max(stack_load(stack, data.specular_ior_level), 0.0f);
+  float eta = ior;
+  float f0 = F0_from_ior(eta);
+  if (specular_ior_level != 0.5f) {
+    f0 *= 2.0f * specular_ior_level;
+    eta = ior_from_F0(f0);
+    if (ior < 1.0f) {
+      eta = 1.0f / eta;
+    }
+  }
+
+  /* Specular component */
+  if (reflective_caustics && eta != 1.0f) {
+    ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        sd, sizeof(MicrofacetBsdf), weight);
+    ccl_private FresnelGeneralizedSchlick *fresnel =
+        (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
+                                sd, sizeof(FresnelGeneralizedSchlick)) :
+                            nullptr;
+
+    if (bsdf && fresnel) {
+      bsdf->N = valid_reflection_N;
+      bsdf->ior = eta;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
+      bsdf->T = zero_float3();
+#  endif
+      bsdf->alpha_x = alpha;
+      bsdf->alpha_y = alpha;
+
+      fresnel->f0 = f0 * specular_tint;
+      fresnel->f90 = white;
+      fresnel->exponent = -eta;
+      fresnel->tint = {white, black};
+      fresnel->thin_film = {0.0f, 0.0f};
+
+      /* setup bsdf */
+      sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+      bsdf_microfacet_setup_fresnel_generalized_schlick(kg, bsdf, sd->wi, fresnel, is_multiggx);
+
+      /* Attenuate lower layers */
+      const Spectrum albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+      weight = closure_layering_weight(albedo, weight);
+    }
+  }
+
+  /* Diffuse component (Lambertian). */
+  const Spectrum diffuse_weight = base_color * weight;
+  bsdf_diffuse_setup(sd, N, diffuse_weight);
+
+  return offset;
+}
+
+#  ifndef __KERNEL_GPU__
+ccl_attr_maybe_unused static ccl_never_inline int bevel_svm_node_closure_principled_simple_cpu(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    const SVMStackOffset mix_weight_offset,
+    const PathRayVisibility ray_visibility,
+    const bool eval_bsdf,
+    int offset)
+{
+  if (!eval_bsdf) {
+    return offset + int(sizeof(SVMNodePrincipledSimpleBsdfData) / sizeof(uint));
+  }
+  const float mix_weight = stack_load_float_default(stack, mix_weight_offset, 1.0f);
+  if (mix_weight == 0.0f) {
+    return offset + int(sizeof(SVMNodePrincipledSimpleBsdfData) / sizeof(uint));
+  }
+  return bevel_svm_node_closure_principled_simple(
+      kg, sd, stack, ray_visibility, mix_weight, offset);
+}
+#  endif
+/* BEVEL: BV-SVM-OPT-P2 end */
+#endif
 
 template<uint64_t node_feature_mask, ShaderType shader_type>
 #ifndef __KERNEL_ONEAPI__
@@ -208,6 +469,7 @@ ccl_device
   const Spectrum white = one_spectrum();
   switch (type) {
     case CLOSURE_BSDF_PRINCIPLED_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_PRINCIPLED_ID)
       const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
           kg, &offset);
 
@@ -223,29 +485,51 @@ ccl_device
       const float ior = fmaxf(stack_load(stack, data.ior), 1e-5f);
       const float roughness = saturatef(stack_load(stack, data.roughness));
       const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
+#if !defined(BEVEL_CUDA_SPEC_PRINCIPLED_LOBES) && !defined(BEVEL_SPEC_SLIM_CLOSURE)
       const float anisotropic = saturatef(stack_load(stack, data.anisotropic));
+#endif
 
       const ClosureType distribution = data.distribution;
       const Spectrum specular_tint = rgb_to_spectrum(
           max(stack_load(stack, data.specular_tint), zero_float3()));
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      float thinfilm_thickness = 0.0f;
+      float thinfilm_ior = 0.0f;
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_THIN_FILM)) {
+        thinfilm_thickness = stack_load(stack, data.thin_film_thickness);
+        thinfilm_ior = (thinfilm_thickness > THINFILM_THICKNESS_CUTOFF) ?
+                           fmaxf(stack_load(stack, data.thin_film_ior), 1e-5f) :
+                           0.0f;
+      }
+#else
       const float thinfilm_thickness = stack_load(stack, data.thin_film_thickness);
       const float thinfilm_ior = (thinfilm_thickness > THINFILM_THICKNESS_CUTOFF) ?
                                      fmaxf(stack_load(stack, data.thin_film_ior), 1e-5f) :
                                      0.0f;
+#endif
 
       float alpha_x = sqr(roughness);
       float alpha_y = sqr(roughness);
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
       float3 T = zero_float3();
-      if (anisotropic > 0.0f && stack_valid(data.tangent_offset)) {
-        T = stack_load_float3(stack, data.tangent_offset);
-        const float aspect = sqrtf(1.0f - anisotropic * 0.9f);
-        alpha_x /= aspect;
-        alpha_y *= aspect;
-        const float anisotropic_rotation = stack_load(stack, data.anisotropic_rotation);
-        if (anisotropic_rotation != 0.0f) {
-          T = rotate_around_axis(T, N, anisotropic_rotation * M_2PI_F);
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_ANISOTROPIC)) {
+        const float anisotropic = saturatef(stack_load(stack, data.anisotropic));
+#  endif
+        if (anisotropic > 0.0f && stack_valid(data.tangent_offset)) {
+          T = stack_load_float3(stack, data.tangent_offset);
+          const float aspect = sqrtf(1.0f - anisotropic * 0.9f);
+          alpha_x /= aspect;
+          alpha_y *= aspect;
+          const float anisotropic_rotation = stack_load(stack, data.anisotropic_rotation);
+          if (anisotropic_rotation != 0.0f) {
+            T = rotate_around_axis(T, N, anisotropic_rotation * M_2PI_F);
+          }
         }
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
       }
+#  endif
+#endif
 
 #ifdef __CAUSTICS_TRICKS__
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
@@ -258,106 +542,191 @@ ccl_device
 #endif
 
       /* Metallic component */
-      const float metallic = saturatef(stack_load(stack, data.metallic));
-      if (metallic > CLOSURE_WEIGHT_CUTOFF) {
-        if (reflective_caustics) {
-          ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
-              sd, sizeof(MicrofacetBsdf), metallic * weight);
-          ccl_private FresnelF82Tint *fresnel =
-              (bsdf != nullptr) ?
-                  (ccl_private FresnelF82Tint *)closure_alloc_extra(sd, sizeof(FresnelF82Tint)) :
-                  nullptr;
-
-          if (bsdf && fresnel) {
-            bsdf->N = valid_reflection_N;
-            bsdf->ior = 1.0f;
-            bsdf->T = T;
-            bsdf->alpha_x = alpha_x;
-            bsdf->alpha_y = alpha_y;
-
-            fresnel->f0 = clamped_base_color;
-            const Spectrum f82 = min(specular_tint, white);
-
-            fresnel->thin_film.thickness = thinfilm_thickness;
-            fresnel->thin_film.ior = thinfilm_ior;
-
-            /* setup bsdf */
-            sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
-            const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
-            bsdf_microfacet_setup_fresnel_f82_tint(kg, bsdf, sd->wi, fresnel, f82, is_multiggx);
-          }
-        }
-        /* Attenuate other components */
-        weight *= (1.0f - metallic);
-      }
-
-      const bool thin_wall = stack_load(stack, data.thin_wall);
-
-      /* Transmission component */
-      const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
-      if (transmission_weight > CLOSURE_WEIGHT_CUTOFF) {
-        if (reflective_caustics || refractive_caustics) {
-          FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
-          if (thin_wall) {
-            bsdf_thin_glass_setup(kg,
-                                  sd,
-                                  reflective_caustics,
-                                  refractive_caustics,
-                                  {specular_tint, clamped_base_color},
-                                  transmission_weight * weight,
-                                  valid_reflection_N,
-                                  sqr(roughness),
-                                  ior,
-                                  thinfilm,
-                                  ray_visibility,
-                                  path_flag);
-          }
-          else {
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_METALLIC)) {
+#endif
+        const float metallic = saturatef(stack_load(stack, data.metallic));
+        if (metallic > CLOSURE_WEIGHT_CUTOFF) {
+          if (reflective_caustics) {
             ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
-                sd, sizeof(MicrofacetBsdf), transmission_weight * weight);
-            ccl_private FresnelGeneralizedSchlick *fresnel =
-                (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
-                                        sd, sizeof(FresnelGeneralizedSchlick)) :
-                                    nullptr;
+                sd, sizeof(MicrofacetBsdf), metallic * weight);
+            ccl_private FresnelF82Tint *fresnel =
+                (bsdf != nullptr) ?
+                    (ccl_private FresnelF82Tint *)closure_alloc_extra(sd, sizeof(FresnelF82Tint)) :
+                    nullptr;
 
             if (bsdf && fresnel) {
-              const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
               bsdf->N = valid_reflection_N;
+              bsdf->ior = 1.0f;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
               bsdf->T = T;
+#endif
               bsdf->alpha_x = alpha_x;
               bsdf->alpha_y = alpha_y;
 
-              const float dispersion_scale = saturatef(
-                  stack_load(stack, data.transmission_dispersion_scale));
-              const float abbe_number = fmaxf(
-                  stack_load(stack, data.transmission_dispersion_abbe_number), 0.0f);
-              const float inv_abbe = safe_divide(dispersion_scale, abbe_number);
-              bsdf->ior = backfacing ? 1.0f / ior : ior;
-              bsdf->ior = bsdf_glass_ior(sd, bsdf->ior, inv_abbe);
+              fresnel->f0 = clamped_base_color;
+              const Spectrum f82 = min(specular_tint, white);
 
-              if (backfacing) {
-                adjust_thin_film_ior_at_backface(thinfilm.ior, bsdf->ior);
-              }
-
-              *fresnel = generalized_schlick_setup(ior,
-                                                   reflective_caustics,
-                                                   refractive_caustics,
-                                                   specular_tint,
-                                                   sqrt(clamped_base_color),
-                                                   thinfilm);
+              fresnel->thin_film.thickness = thinfilm_thickness;
+              fresnel->thin_film.ior = thinfilm_ior;
 
               /* setup bsdf */
-              sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
-              const bool is_multiggx = (distribution ==
-                                        CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
-              bsdf_microfacet_setup_fresnel_generalized_schlick(
-                  kg, bsdf, sd->wi, fresnel, is_multiggx);
+              sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+              const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+              bsdf_microfacet_setup_fresnel_f82_tint(kg, bsdf, sd->wi, fresnel, f82, is_multiggx);
             }
           }
+          /* Attenuate other components */
+          weight *= (1.0f - metallic);
         }
-        /* Attenuate other components */
-        weight *= (1.0f - transmission_weight);
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
       }
+#endif
+
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      bool thin_wall = false;
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_THIN_WALL)) {
+        thin_wall = stack_load(stack, data.thin_wall);
+      }
+      (void)refractive_caustics;
+      (void)thin_wall;
+#else
+      const bool thin_wall = stack_load(stack, data.thin_wall);
+#endif
+
+      /* Transmission component */
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_TRANSMISSION)) {
+#endif
+        const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
+        if (transmission_weight > CLOSURE_WEIGHT_CUTOFF) {
+          if (reflective_caustics || refractive_caustics) {
+            FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+            bool handled_thin_wall = false;
+            if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_THIN_WALL)) {
+              if (thin_wall) {
+                handled_thin_wall = true;
+                bsdf_thin_glass_setup(kg,
+                                      sd,
+                                      reflective_caustics,
+                                      refractive_caustics,
+                                      {specular_tint, clamped_base_color},
+                                      transmission_weight * weight,
+                                      valid_reflection_N,
+                                      sqr(roughness),
+                                      ior,
+                                      thinfilm,
+                                      ray_visibility,
+                                      path_flag);
+              }
+            }
+            if (!handled_thin_wall) {
+#else
+            if (thin_wall) {
+              bsdf_thin_glass_setup(kg,
+                                    sd,
+                                    reflective_caustics,
+                                    refractive_caustics,
+                                    {specular_tint, clamped_base_color},
+                                    transmission_weight * weight,
+                                    valid_reflection_N,
+                                    sqr(roughness),
+                                    ior,
+                                    thinfilm,
+                                    ray_visibility,
+                                    path_flag);
+            }
+            else {
+#endif
+#ifdef __BEVEL_LT03__
+              /* BEVEL: BV-LT03 begin */
+              bool bevel_lt03_handled = false;
+              if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+                           (ray_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+              {
+                bevel_lt03_eval_glass_shadow_cold(kg,
+                                                  sd,
+                                                  transmission_weight * weight,
+                                                  clamped_base_color,
+                                                  valid_reflection_N,
+                                                  ior,
+                                                  roughness,
+                                                  ray_visibility,
+                                                  path_flag,
+                                                  &bevel_lt03_handled);
+              }
+              if (!bevel_lt03_handled) {
+              /* BEVEL: BV-LT03 end */
+#endif
+              ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+                  sd, sizeof(MicrofacetBsdf), transmission_weight * weight);
+              ccl_private FresnelGeneralizedSchlick *fresnel =
+                  (bsdf != nullptr) ?
+                      (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
+                          sd, sizeof(FresnelGeneralizedSchlick)) :
+                      nullptr;
+
+              if (bsdf && fresnel) {
+                const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
+                bsdf->N = valid_reflection_N;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
+                bsdf->T = T;
+#endif
+                bsdf->alpha_x = alpha_x;
+                bsdf->alpha_y = alpha_y;
+
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+                bsdf->ior = backfacing ? 1.0f / ior : ior;
+                if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_DISPERSION)) {
+                  const float dispersion_scale = saturatef(
+                      stack_load(stack, data.transmission_dispersion_scale));
+                  const float abbe_number = fmaxf(
+                      stack_load(stack, data.transmission_dispersion_abbe_number), 0.0f);
+                  const float inv_abbe = safe_divide(dispersion_scale, abbe_number);
+                  bsdf->ior = bsdf_glass_ior(sd, bsdf->ior, inv_abbe);
+                }
+#else
+                const float dispersion_scale = saturatef(
+                    stack_load(stack, data.transmission_dispersion_scale));
+                const float abbe_number = fmaxf(
+                    stack_load(stack, data.transmission_dispersion_abbe_number), 0.0f);
+                const float inv_abbe = safe_divide(dispersion_scale, abbe_number);
+                bsdf->ior = backfacing ? 1.0f / ior : ior;
+                bsdf->ior = bsdf_glass_ior(sd, bsdf->ior, inv_abbe);
+#endif
+
+                if (backfacing) {
+                  adjust_thin_film_ior_at_backface(thinfilm.ior, bsdf->ior);
+                }
+
+                *fresnel = generalized_schlick_setup(ior,
+                                                     reflective_caustics,
+                                                     refractive_caustics,
+                                                     specular_tint,
+                                                     sqrt(clamped_base_color),
+                                                     thinfilm);
+
+                /* setup bsdf */
+                sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
+                const bool is_multiggx = (distribution ==
+                                          CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+                bsdf_microfacet_setup_fresnel_generalized_schlick(
+                    kg, bsdf, sd->wi, fresnel, is_multiggx);
+              }
+#ifdef __BEVEL_LT03__
+              /* BEVEL: BV-LT03 begin */
+              }
+              /* BEVEL: BV-LT03 end */
+#endif
+            }
+          }
+          /* Attenuate other components */
+          weight *= (1.0f - transmission_weight);
+        }
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      }
+#endif
 
       /* Apply IOR adjustment */
       const float specular_ior_level = max(stack_load(stack, data.specular_ior_level), 0.0f);
@@ -383,7 +752,9 @@ ccl_device
         if (bsdf && fresnel) {
           bsdf->N = valid_reflection_N;
           bsdf->ior = eta;
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
           bsdf->T = T;
+#endif
           bsdf->alpha_x = alpha_x;
           bsdf->alpha_y = alpha_y;
 
@@ -407,6 +778,49 @@ ccl_device
 
       /* Diffuse/Subsurface component */
 #ifdef __SUBSURFACE__
+#  ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      float subsurface_weight = 0.0f;
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_SUBSURFACE)) {
+        subsurface_weight = saturatef(stack_load(stack, data.subsurface_weight));
+        if (subsurface_weight > CLOSURE_WEIGHT_CUTOFF) {
+          const float anisotropy = stack_load(stack, data.subsurface_anisotropy);
+          const Spectrum closure_weight = clamped_base_color * subsurface_weight * weight;
+          bool handled_thin_subsurface = false;
+          if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_THIN_WALL)) {
+            if (thin_wall) {
+              handled_thin_subsurface = true;
+              const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
+              bsdf_thin_subsurface_setup(
+                  sd, N, closure_weight, anisotropy, diffuse_roughness, clamped_base_color);
+            }
+          }
+          if (!handled_thin_subsurface) {
+            const ClosureType subsurface_method = data.subsurface_method;
+            ccl_private Bssrdf *bssrdf = bssrdf_alloc(sd, closure_weight);
+            if (bssrdf) {
+              const float3 subsurface_radius = stack_load(stack, data.subsurface_radius);
+              const float subsurface_scale = stack_load(stack, data.subsurface_scale);
+
+              bssrdf->radius = rgb_to_spectrum(
+                  max(subsurface_radius * subsurface_scale, zero_float3()));
+              bssrdf->albedo = clamped_base_color;
+              bssrdf->N = maybe_ensure_valid_specular_reflection(sd, N);
+              bssrdf->alpha = sqr(roughness);
+              /* IOR is clamped to [1.01..3.8] inside bssrdf_setup */
+              bssrdf->ior = eta;
+              /* Anisotropy is clamped to a valid range inside bssrdf_setup. */
+              bssrdf->anisotropy = anisotropy;
+              if (subsurface_method == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) {
+                bssrdf->ior = stack_load(stack, data.subsurface_ior);
+              }
+
+              /* setup bsdf */
+              sd->runtime_flag |= bssrdf_setup(sd, bssrdf, path_flag, subsurface_method);
+            }
+          }
+        }
+      }
+#  else
       const float subsurface_weight = saturatef(stack_load(stack, data.subsurface_weight));
       if (subsurface_weight > CLOSURE_WEIGHT_CUTOFF) {
         const float anisotropy = stack_load(stack, data.subsurface_anisotropy);
@@ -441,10 +855,26 @@ ccl_device
           }
         }
       }
+#  endif
 #else
       const float subsurface_weight = 0.0f;
 #endif
-
+#ifdef BEVEL_CUDA_SPEC_PRINCIPLED_LOBES
+      float eff_sss = subsurface_weight; BEVEL_CUDA_SPEC_APPLY_THIN_SUBSURFACE(sd, stack, data, N, weight, clamped_base_color, thin_wall, eff_sss);
+      const Spectrum diffuse_weight = base_color * (1.0f - eff_sss) * weight;
+      if constexpr (BEVEL_PRINCIPLED_LOBE_USED(BEVEL_PRINCIPLED_LOBE_OREN_NAYAR)) {
+        const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
+        if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
+          bsdf_diffuse_setup(sd, N, diffuse_weight);
+        }
+        else {
+          bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
+        }
+      }
+      else {
+        bsdf_diffuse_setup(sd, N, diffuse_weight);
+      }
+#else
       const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
       const Spectrum diffuse_weight = base_color * (1.0f - subsurface_weight) * weight;
       if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
@@ -453,16 +883,43 @@ ccl_device
       else {
         bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
       }
+#endif
 
       break;
     }
+#if defined(__BEVEL_PRINCIPLED_SIMPLE__) && defined(__KERNEL_GPU__)
+    /* BEVEL: BV-SVM-OPT-P2 begin */
+    case CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID)
+      offset = bevel_svm_node_closure_principled_simple(
+          kg, sd, stack, ray_visibility, mix_weight, offset);
+      break;
+    }
+    /* BEVEL: BV-SVM-OPT-P2 end */
+#endif
     case CLOSURE_BSDF_DIFFUSE_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_ID)
       const ccl_global SVMNodeDiffuseBsdfData &bsdf_data = svm_node_get<SVMNodeDiffuseBsdfData>(
           kg, &offset);
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
       const Spectrum weight = closure_weight * mix_weight;
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+      if constexpr (BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_OREN_NAYAR_ID)) {
+        const float roughness = stack_load(stack, bsdf_data.roughness);
+        if (diffuse_roughness_is_almost_zero(roughness)) {
+          bsdf_diffuse_setup(sd, N, weight);
+        }
+        else {
+          const Spectrum color = saturate(rgb_to_spectrum(stack_load(stack, bsdf_data.color)));
+          bsdf_oren_nayar_setup(sd, N, weight, roughness, color);
+        }
+      }
+      else {
+        bsdf_diffuse_setup(sd, N, weight);
+      }
+#else
       const float roughness = stack_load(stack, bsdf_data.roughness);
       if (diffuse_roughness_is_almost_zero(roughness)) {
         bsdf_diffuse_setup(sd, N, weight);
@@ -471,9 +928,11 @@ ccl_device
         const Spectrum color = saturate(rgb_to_spectrum(stack_load(stack, bsdf_data.color)));
         bsdf_oren_nayar_setup(sd, N, weight, roughness, color);
       }
+#endif
       break;
     }
     case CLOSURE_BSDF_TRANSLUCENT_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSLUCENT_ID)
       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
           kg, &offset);
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -486,6 +945,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_TRANSPARENT_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSPARENT_ID)
       svm_node_get<SVMNodeSimpleBsdfData>(kg, &offset);
       const Spectrum weight = closure_weight * mix_weight;
       bsdf_transparent_setup(sd, weight, path_flag);
@@ -493,6 +953,9 @@ ccl_device
     }
     case CLOSURE_BSDF_PHYSICAL_CONDUCTOR:
     case CLOSURE_BSDF_F82_CONDUCTOR: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_PHYSICAL_CONDUCTOR) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_F82_CONDUCTOR))
       const ccl_global SVMNodeMetallicBsdfData &cdata = svm_node_get<SVMNodeMetallicBsdfData>(
           kg, &offset);
 
@@ -510,6 +973,11 @@ ccl_device
         float3 N = stack_load_float3_default(stack, cdata.normal_offset, sd->N);
         N = safe_normalize_fallback(N, sd->N);
         const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+        const float roughness = saturatef(stack_load(stack, cdata.roughness));
+        bsdf->alpha_x = sqr(roughness);
+        bsdf->alpha_y = sqr(roughness);
+#else
         const float anisotropy = saturatef(stack_load(stack, cdata.anisotropy));
         const float roughness = saturatef(stack_load(stack, cdata.roughness));
         bsdf->alpha_x = sqr(roughness);
@@ -527,6 +995,7 @@ ccl_device
         else {
           bsdf->T = zero_float3();
         }
+#endif
 
         bsdf->N = valid_reflection_N;
         bsdf->ior = 1.0f;
@@ -585,6 +1054,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_RAY_PORTAL_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_RAY_PORTAL_ID)
       const ccl_global SVMNodeRayPortalBsdfData &bsdf_data =
           svm_node_get<SVMNodeRayPortalBsdfData>(kg, &offset);
       const Spectrum weight = closure_weight * mix_weight;
@@ -597,6 +1067,11 @@ ccl_device
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
     case CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID))
       const ccl_global SVMNodeGlossyBsdfData &bsdf_data = svm_node_get<SVMNodeGlossyBsdfData>(
           kg, &offset);
 
@@ -624,6 +1099,10 @@ ccl_device
       bsdf->ior = 1.0f;
 
       /* compute roughness */
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+      bsdf->alpha_x = roughness;
+      bsdf->alpha_y = roughness;
+#else
       const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
       if (!stack_valid(bsdf_data.tangent_offset) || fabsf(anisotropy) <= 1e-4f) {
         /* Isotropic case. */
@@ -649,26 +1128,50 @@ ccl_device
           bsdf->alpha_y = roughness / (1.0f - anisotropy);
         }
       }
+#endif
 
       /* setup bsdf */
       if (type == CLOSURE_BSDF_MICROFACET_BECKMANN_ID) {
-        sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+        if constexpr (BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_ID)) {
+#endif
+          sd->runtime_flag |= bsdf_microfacet_beckmann_setup(bsdf);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+        }
+#endif
       }
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
       else if (type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID) {
-        sd->runtime_flag |= bsdf_ashikhmin_shirley_setup(bsdf);
+#  ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+        if constexpr (BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)) {
+#  endif
+          sd->runtime_flag |= bsdf_ashikhmin_shirley_setup(bsdf);
+#  ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+        }
+#  endif
       }
+#endif
       else {
         sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
-        if (type == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
-          const Spectrum color = max(rgb_to_spectrum(stack_load(stack, bsdf_data.color)), black);
-          bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, color);
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+        if constexpr (BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID)) {
+#endif
+          if (type == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
+            const Spectrum color = max(rgb_to_spectrum(stack_load(stack, bsdf_data.color)), black);
+            bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, color);
+          }
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
         }
+#endif
       }
 
       break;
     }
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID))
       const ccl_global SVMNodeRefractionBsdfData &bsdf_data =
           svm_node_get<SVMNodeRefractionBsdfData>(kg, &offset);
 
@@ -683,12 +1186,38 @@ ccl_device
       N = safe_normalize_fallback(N, sd->N);
 
       const Spectrum weight = closure_weight * mix_weight;
+#ifdef __BEVEL_LT03__
+      /* BEVEL: BV-LT03 begin */
+      if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+                   (ray_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+      {
+        const float abs_ior = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
+        const float lin_roughness = saturatef(stack_load(stack, bsdf_data.roughness));
+        bool bevel_handled = false;
+        bevel_lt03_eval_glass_shadow_cold(kg,
+                                          sd,
+                                          weight,
+                                          white,
+                                          maybe_ensure_valid_specular_reflection(sd, N),
+                                          abs_ior,
+                                          lin_roughness,
+                                          ray_visibility,
+                                          path_flag,
+                                          &bevel_handled);
+        if (bevel_handled) {
+          break;
+        }
+      }
+      /* BEVEL: BV-LT03 end */
+#endif
       ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
           sd, sizeof(MicrofacetBsdf), weight);
 
       if (bsdf) {
         bsdf->N = maybe_ensure_valid_specular_reflection(sd, N);
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
         bsdf->T = zero_float3();
+#endif
 
         float eta = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
         eta = (sd->runtime_flag & SR_BACKFACING) ? 1.0f / eta : eta;
@@ -712,6 +1241,10 @@ ccl_device
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
     case CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID))
       const ccl_global SVMNodeGlassBsdfData &bsdf_data = svm_node_get<SVMNodeGlassBsdfData>(
           kg, &offset);
 
@@ -734,6 +1267,32 @@ ccl_device
       const float thinfilm_thickness = stack_load(stack, bsdf_data.thin_film_thickness);
       const float thinfilm_ior = fmaxf(stack_load(stack, bsdf_data.thin_film_ior), 1e-5f);
 
+#ifdef __BEVEL_LT03__
+      /* BEVEL: BV-LT03 begin */
+      if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+                   (ray_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+      {
+        const float abs_ior = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
+        const float lin_roughness = saturatef(stack_load(stack, bsdf_data.roughness));
+        const Spectrum color = max(rgb_to_spectrum(stack_load(stack, bsdf_data.color)), black);
+        bool bevel_handled = false;
+        bevel_lt03_eval_glass_shadow_cold(kg,
+                                          sd,
+                                          make_spectrum(mix_weight),
+                                          color,
+                                          maybe_ensure_valid_specular_reflection(sd, N),
+                                          abs_ior,
+                                          lin_roughness,
+                                          ray_visibility,
+                                          path_flag,
+                                          &bevel_handled);
+        if (bevel_handled) {
+          break;
+        }
+      }
+      /* BEVEL: BV-LT03 end */
+#endif
+
       ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
           sd, sizeof(MicrofacetBsdf), make_spectrum(mix_weight));
       ccl_private FresnelGeneralizedSchlick *fresnel =
@@ -743,6 +1302,10 @@ ccl_device
 
       if (bsdf && fresnel) {
         bsdf->N = maybe_ensure_valid_specular_reflection(sd, N);
+#ifdef BEVEL_SPEC_SLIM_CLOSURE
+        const float roughness = sqr(saturatef(stack_load(stack, bsdf_data.roughness)));
+        bsdf->alpha_x = bsdf->alpha_y = roughness;
+#else
         const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
         const float roughness = sqr(saturatef(stack_load(stack, bsdf_data.roughness)));
         if (!stack_valid(bsdf_data.tangent_offset) || fabsf(anisotropy) <= 1e-4f) {
@@ -768,6 +1331,7 @@ ccl_device
             bsdf->alpha_y = roughness / (1.0f - anisotropy);
           }
         }
+#endif
 
         const float ior = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
         bsdf->ior = (sd->runtime_flag & SR_BACKFACING) ? 1.0f / ior : ior;
@@ -793,6 +1357,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
           kg, &offset);
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -811,18 +1376,25 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_SHEEN_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_BSDF_SHEEN_ID)
       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
           kg, &offset);
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
       const Spectrum weight = closure_weight * mix_weight;
       const float roughness = saturatef(stack_load(stack, bsdf_data.param1));
       bsdf_sheen_setup(kg, sd, weight, N, roughness);
+#else
+      (void)bsdf_data;
+#endif
       break;
     }
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
     case CLOSURE_BSDF_DIFFUSE_TOON_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_GLOSSY_TOON_ID) ||
+                                      BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_DIFFUSE_TOON_ID))
       const ccl_global SVMNodeToonBsdfData &bsdf_data = svm_node_get<SVMNodeToonBsdfData>(kg,
                                                                                           &offset);
 
@@ -856,6 +1428,8 @@ ccl_device
     }
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
     case CLOSURE_BSDF_HAIR_HUANG_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_HAIR_CHIANG_ID) ||
+                                      BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_HAIR_HUANG_ID))
       const ccl_global SVMNodePrincipledHairBsdfData &hdata =
           svm_node_get<SVMNodePrincipledHairBsdfData>(kg, &offset);
 
@@ -1013,6 +1587,8 @@ ccl_device
     }
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_HAIR_REFLECTION_ID) ||
+                                      BEVEL_SVM_CLOSURE_USED(CLOSURE_BSDF_HAIR_TRANSMISSION_ID))
       const ccl_global SVMNodeHairBsdfData &bsdf_data = svm_node_get<SVMNodeHairBsdfData>(kg,
                                                                                           &offset);
 
@@ -1031,6 +1607,7 @@ ccl_device
         if (stack_valid(bsdf_data.tangent_offset)) {
           bsdf->T = normalize(stack_load_float3(stack, bsdf_data.tangent_offset));
         }
+#ifdef __DPDU__
         else if (!(sd->type & PRIMITIVE_CURVE)) {
           bsdf->T = normalize(sd->dPdv);
           bsdf->offset = 0.0f;
@@ -1038,6 +1615,11 @@ ccl_device
         else {
           bsdf->T = normalize(sd->dPdu);
         }
+#else
+        else {
+          bsdf->T = zero_float3();
+        }
+#endif
 
         if (type == CLOSURE_BSDF_HAIR_REFLECTION_ID) {
           sd->runtime_flag |= bsdf_hair_reflection_setup(bsdf);
@@ -1057,6 +1639,11 @@ ccl_device
     case CLOSURE_BSSRDF_RANDOM_WALK_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_NONE(
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSSRDF_BURLEY_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID) ||
+          BEVEL_SVM_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID))
       const ccl_global SVMNodeBssrdfData &bsdf_data = svm_node_get<SVMNodeBssrdfData>(kg, &offset);
 #ifdef __SUBSURFACE__
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -1100,6 +1687,7 @@ ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *
 {
   switch (type) {
     case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID)
       ccl_private HenyeyGreensteinVolume *volume = (ccl_private HenyeyGreensteinVolume *)
           bsdf_alloc(sd, sizeof(HenyeyGreensteinVolume), weight);
       if (volume) {
@@ -1108,6 +1696,7 @@ ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *
       }
     } break;
     case CLOSURE_VOLUME_FOURNIER_FORAND_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_VOLUME_FOURNIER_FORAND_ID)
       ccl_private FournierForandVolume *volume = (ccl_private FournierForandVolume *)bsdf_alloc(
           sd, sizeof(FournierForandVolume), weight);
       if (volume) {
@@ -1117,6 +1706,7 @@ ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *
       }
     } break;
     case CLOSURE_VOLUME_RAYLEIGH_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_VOLUME_RAYLEIGH_ID)
       ccl_private RayleighVolume *volume = (ccl_private RayleighVolume *)bsdf_alloc(
           sd, sizeof(RayleighVolume), weight);
       if (volume) {
@@ -1125,6 +1715,7 @@ ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *
       break;
     }
     case CLOSURE_VOLUME_DRAINE_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_VOLUME_DRAINE_ID)
       ccl_private DraineVolume *volume = (ccl_private DraineVolume *)bsdf_alloc(
           sd, sizeof(DraineVolume), weight);
       if (volume) {
@@ -1134,6 +1725,7 @@ ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *
       }
     } break;
     case CLOSURE_VOLUME_MIE_ID: {
+      BEVEL_SVM_CLOSURE_PRUNE_IF_UNUSED(CLOSURE_VOLUME_MIE_ID)
       const float d = stack_load(stack, param1);
       float g_HG;
       float g_D;

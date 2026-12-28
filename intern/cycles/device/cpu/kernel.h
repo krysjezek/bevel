@@ -31,6 +31,10 @@ class CPUKernels {
   IntegratorInitFunction integrator_init_from_camera;
   IntegratorInitFunction integrator_init_from_bake;
   IntegratorShadeFunction integrator_megakernel;
+  /* BEVEL: BV-CPU-BEVEL-KERNEL begin */
+  IntegratorInitFunction bevel_integrator_init_from_camera;
+  IntegratorShadeFunction bevel_integrator_megakernel;
+  /* BEVEL: BV-CPU-BEVEL-KERNEL end */
 
   /* Shader evaluation. */
 
@@ -54,6 +58,22 @@ class CPUKernels {
                                  const int offset,
                                  int stride)>;
 
+  /* BEVEL: BV-PERCEPTUAL-AS begin */
+  using BevelAdaptiveSamplingConvergenceCheckFunction =
+      CPUKernelFunction<bool (*)(const ThreadKernelGlobalsCPU *kg,
+                                 ccl_global float *render_buffer,
+                                 const int x,
+                                 const int y,
+                                 const int sx,
+                                 const int sy,
+                                 const int sw,
+                                 const int sh,
+                                 const float threshold,
+                                 const int reset,
+                                 const int offset,
+                                 int stride)>;
+  /* BEVEL: BV-PERCEPTUAL-AS end */
+
   using FilterXFunction = CPUKernelFunction<void (*)(const ThreadKernelGlobalsCPU *kg,
                                                      ccl_global float *render_buffer,
                                                      const int y,
@@ -71,6 +91,9 @@ class CPUKernels {
                                                      int stride)>;
 
   AdaptiveSamplingConvergenceCheckFunction adaptive_sampling_convergence_check;
+  /* BEVEL: BV-PERCEPTUAL-AS begin */
+  BevelAdaptiveSamplingConvergenceCheckFunction bevel_adaptive_sampling_convergence_check;
+  /* BEVEL: BV-PERCEPTUAL-AS end */
 
   FilterXFunction adaptive_sampling_filter_x;
   FilterYFunction adaptive_sampling_filter_y;

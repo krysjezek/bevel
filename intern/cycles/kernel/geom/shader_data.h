@@ -131,7 +131,12 @@ ccl_device_inline
   /* differentials */
   sd->dP = differential_transfer_compact(ray->dP, ray->D, ray->dD, sd->ray_length);
   sd->dI = differential_incoming_compact(ray->dD);
+#  ifdef __DPDU__
   differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
+#  else
+  sd->du = differential_zero();
+  sd->dv = differential_zero();
+#  endif
 #endif
 }
 
@@ -299,7 +304,11 @@ ccl_device void shader_setup_from_displace(KernelGlobals kg,
   sd->du.dy = 0.0f;
   sd->dv.dx = 0.0f;
   sd->dv.dy = 1.0f;
+#  ifdef __DPDU__
   sd->dP = 0.5f * (len(sd->dPdu) + len(sd->dPdv));
+#  else
+  sd->dP = differential_zero_compact();
+#  endif
 #endif
 }
 
@@ -368,7 +377,11 @@ ccl_device void shader_setup_from_curve(KernelGlobals kg,
   }
 
   /* Pick arbitrary view direction, normals and bitangent to avoid NaNs elsewhere. */
+#  ifdef __DPDU__
   sd->wi = normalize(cross(make_float3(0, 1, 0), sd->dPdu));
+#  else
+  sd->wi = make_float3(0.0f, 0.0f, 1.0f);
+#  endif
   sd->N = sd->wi;
   sd->Ng = sd->wi;
 #  ifdef __DPDU__

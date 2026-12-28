@@ -12,6 +12,34 @@ set(INC_SYS
 )
 
 set(SRC
+  # BEVEL: BV-B9-3 begin
+  bevel_image_dedupe.cpp
+  # BEVEL: BV-B9-3 end
+  # BEVEL: BV-B10-1 begin
+  bevel_cutout.cpp
+  bevel_cutout_eligibility.cpp
+  # BEVEL: BV-B10-1 end
+  # BEVEL: BV-B10-2 begin
+  bevel_cutout_device.cpp
+  # BEVEL: BV-B10-2 end
+  # BEVEL: BV-GLASS-SHADOW begin
+  bevel_glass_shadow.cpp
+  # BEVEL: BV-GLASS-SHADOW end
+  # BEVEL: BV-DISP begin
+  bevel_displacement.cpp
+  # BEVEL: BV-DISP end
+  # BEVEL: BV-MAT08 begin
+  bevel_mesh_curvature.cpp
+  # BEVEL: BV-MAT08 end
+  # BEVEL: BV-PACKED-MIP begin
+  bevel_mip_pyramid.cpp
+  # BEVEL: BV-PACKED-MIP end
+  # BEVEL: BV-AUTO-PORTALS begin
+  bevel_auto_portals.cpp
+  # BEVEL: BV-AUTO-PORTALS end
+  # BEVEL: Phase 7A begin
+  bevel_emissive_prune.cpp
+  # BEVEL: Phase 7A end
   attribute.cpp
   background.cpp
   bake.cpp
@@ -67,6 +95,31 @@ set(SRC_HEADERS
   film.h
   geometry.h
   hair.h
+  # BEVEL: BV-B9-3 begin
+  bevel_image_dedupe.h
+  # BEVEL: BV-B9-3 end
+  # BEVEL: BV-B10-1 begin
+  bevel_cutout.h
+  bevel_cutout_eligibility.h
+  # BEVEL: BV-B10-1 end
+  # BEVEL: BV-GLASS-SHADOW begin
+  bevel_glass_shadow.h
+  # BEVEL: BV-GLASS-SHADOW end
+  # BEVEL: BV-DISP begin
+  bevel_displacement.h
+  # BEVEL: BV-DISP end
+  # BEVEL: BV-MAT08 begin
+  bevel_mesh_curvature.h
+  # BEVEL: BV-MAT08 end
+  # BEVEL: BV-PACKED-MIP begin
+  bevel_mip_pyramid.h
+  # BEVEL: BV-PACKED-MIP end
+  # BEVEL: BV-AUTO-PORTALS begin
+  bevel_auto_portals.h
+  # BEVEL: BV-AUTO-PORTALS end
+  # BEVEL: Phase 7A begin
+  bevel_emissive_prune.h
+  # BEVEL: Phase 7A end
   image.h
   image_cache.h
   image_loader.h

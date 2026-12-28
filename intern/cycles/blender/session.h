@@ -4,6 +4,10 @@
 
 #pragma once
 
+/* BEVEL: BV-B9-2 begin */
+#include <atomic>
+/* BEVEL: BV-B9-2 end */
+
 #include "device/device.h"
 
 #include "scene/scene.h"
@@ -28,6 +32,12 @@ struct View3D;
 
 CCL_NAMESPACE_BEGIN
 
+/* BEVEL: BV-B3-5 begin */
+class BevelTemporalBake;
+/* BEVEL: BV-B3-5 end */
+/* BEVEL: BV-B3-6 begin */
+class BevelTemporalReplay;
+/* BEVEL: BV-B3-6 end */
 class BlenderDisplayDriver;
 class BlenderSync;
 class ImageMetaData;
@@ -132,6 +142,29 @@ class BlenderSession {
 
   static bool print_render_stats;
 
+  /* BEVEL: BV-B3-6 begin */
+  /* Temporal replay state of the frame being rendered (blender/bevel_temporal_replay.h). */
+  unique_ptr<BevelTemporalReplay> bevel_temporal_replay_;
+  /* BEVEL: BV-B3-6 end */
+
+  /* BEVEL: BV-B3-5 begin */
+  /* CPU device of the replayed full frames held until `render_frame_finish`, owned here: the
+   * Cycles session can be recreated between the view layers of one frame. */
+  Device *bevel_host_device();
+  /* A replayed full frame, on `bevel_host_device`, processed at `render_frame_finish` like a
+   * full-buffer file (`full_buffer_written`) but without writing and reading it back. */
+  void bevel_full_buffer_ready(unique_ptr<RenderBuffers> buffers,
+                               const DenoiseParams &denoise_params);
+  /* Bytes of the frames held by `bevel_full_buffer_ready`. */
+  size_t bevel_full_buffer_bytes() const;
+  /* BEVEL: BV-B3-5 end */
+
+  /* BEVEL: BV-B9-1 begin */
+  /* Copies the Block 9 switches of `b_scene` (`bevel_pipe_settings`, all-off in Stock mode) to
+   * the Cycles session's plain fields. */
+  void bevel_pipe_apply_settings();
+  /* BEVEL: BV-B9-1 end */
+
  protected:
   void stamp_view_layer_metadata(Scene *scene, const string &view_layer_name);
 
@@ -161,6 +194,41 @@ class BlenderSession {
   vector<string> full_buffer_files_;
 
   int bake_id = 0;
+
+  /* BEVEL: BV-B3-5 begin */
+  /* Temporal bake state of the frame being rendered (blender/bevel_temporal_bake.h). */
+  unique_ptr<BevelTemporalBake> bevel_temporal_bake_;
+  /* Declared before the buffers on it, so destroyed after them. */
+  Stats bevel_host_stats_;
+  Profiler bevel_host_profiler_;
+  unique_ptr<Device> bevel_host_device_;
+  struct BevelFullBuffer {
+    unique_ptr<RenderBuffers> buffers;
+    DenoiseParams denoise_params;
+  };
+  vector<BevelFullBuffer> bevel_full_buffers_;
+  /* BEVEL: BV-B3-5 end */
+
+  /* BEVEL: BV-B9-2 begin */
+  /* F12 / rendered-viewport auto-evict (`device/bevel_session_arbiter.h`). Registers this session
+   * with the arbiter, updates it, or unregisters it, from the switch read by
+   * `bevel_pipe_apply_settings` (off in Stock mode). */
+  void bevel_arbiter_update(bool auto_evict);
+  /* Unregisters (waits for an in-flight park or resume of this session). */
+  void bevel_unregister_arbiter();
+  /* Arbiter callbacks. Park: frees the scene's device data (BVH, geometry, objects, lights,
+   * particles, volumes, file-backed images) and the Part 1a transient allowlist; keeps the
+   * denoiser and the CPU scene. Resume: tags everything so the next frame re-uploads. */
+  void bevel_park_gpu_memory();
+  void bevel_resume_gpu_memory();
+  /* The session holds work between frames: in-memory replayed frames, or a temporal overlap run
+   * armed (a temporal bake/replay mid-run). */
+  bool bevel_arbiter_pending_work() const;
+
+  bool bevel_arbiter_registered_ = false;
+  bool bevel_arbiter_logged_not_discrete_ = false;
+  std::atomic<bool> bevel_gpu_parked_{false};
+  /* BEVEL: BV-B9-2 end */
 };
 
 CCL_NAMESPACE_END

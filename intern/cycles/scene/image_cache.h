@@ -93,6 +93,10 @@ class ImageCache {
     using device_image::device_image;
 
     uint64_t occupancy = 0;
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+    bool is_tiled = false;
+    uint64_t dirty_tiles_mask = 0ULL;
+    /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
 
     DeviceImageKey key() const;
   };
@@ -103,7 +107,12 @@ class ImageCache {
   unique_ptr_vector<DeviceImage> images;
   unordered_map<DeviceImageKey, size_t, DeviceImageKey::Hash> images_first_free;
 
-  unordered_set<device_image *> deferred_updates;
+  unordered_set<DeviceImage *> deferred_updates;
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  /* Per-tile-descriptor pin flag: pinned tiles (pre-uploaded coarsest mip base tiles) are never
+   * evicted during mid-render cache eviction. Protected by `device_mutex`. */
+  vector<uint8_t> bevel_pinned_mask_;
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 
  public:
   ImageCache();
@@ -121,7 +130,45 @@ class ImageCache {
   void load_image_tiled_descriptors(DeviceScene &dscene,
                                     std::span<KernelImageTexture> image_textures);
 
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  /* Pre-load and pin the single coarsest mip tile (miplevel = tex.tile_levels - 1, tile 0,0)
+   * when `loader.bevel_has_mip_pyramid()` is true, so every streamed packed texture has an
+   * instant coarsest GPU fallback from sample 0 that is never evicted mid-render. Must be called
+   * after `load_image_tiled_descriptors` has assigned `tex.tile_descriptor_offset`. */
+  bool bevel_preload_coarsest_tile(Device &device,
+                                   DeviceScene &dscene,
+                                   const KernelImageTexture &tex,
+                                   ImageLoader &loader,
+                                   const ImageMetaData &metadata,
+                                   int miplevel_offset);
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
+
   void free_image(DeviceScene &dscene, const KernelImageTexture &tex);
+
+  /* BEVEL: BV-B9-3 begin */
+  /* Host pixels of the full image in slot `image_info_id`, or nullptr when the slot or its host
+   * buffer is gone (the exact image dedupe compares against them). */
+  const void *bevel_full_host_pixels(uint image_info_id);
+  /* BEVEL: BV-B9-3 end */
+
+  /* BEVEL: BV-B10-3 begin */
+  /* Authoritative storage dimensions of the loaded full image in slot `image_info_id` (reflects
+   * any `texture_limit` / `texture_resolution` downscale); returns false when unavailable. */
+  bool bevel_full_image_dims(uint image_info_id, int &r_width, int &r_height);
+  /* BEVEL: BV-B10-3 end */
+
+  /* BEVEL: Phase 7A begin */
+  struct BevelFullHostImageView {
+    const void *pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    ImageDataType data_type = IMAGE_DATA_NUM_TYPES;
+    bool is_srgb = false;
+  };
+  /* Read-only view of the loaded full host image buffer in slot `image_info_id` (returns false
+   * for NanoVDB, missing, or unallocated buffers). */
+  bool bevel_full_host_image_info(uint image_info_id, BevelFullHostImageView &out);
+  /* BEVEL: Phase 7A end */
 
   /* Tile request processing. */
   void load_requested_tiles(Device &device,
@@ -163,6 +210,16 @@ class ImageCache {
                     DeviceScene &dscene,
                     std::span<KernelImageTexture> image_textures,
                     const uint8_t *access_state);
+
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction begin */
+  /* Overload with explicit `preserve_budget_bytes` cap (pinned coarsest tiles are never
+   * evicted). Returns the number of evicted tiles. */
+  size_t evict_unused(const Device &device,
+                      DeviceScene &dscene,
+                      std::span<KernelImageTexture> image_textures,
+                      const uint8_t *access_state,
+                      size_t preserve_budget_bytes);
+  /* BEVEL: Phase 3C Coarsest-Mip Pre-Upload & Budgeted Eviction end */
 
   size_t memory_size(DeviceScene &dscene) const;
 

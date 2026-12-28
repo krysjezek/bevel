@@ -1,0 +1,89 @@
+Bevel 0.1.0 - Legal Notice and Attribution
+==========================================
+
+1. License (GNU General Public License v3.0 or later)
+-----------------------------------------------------
+Bevel is free software distributed under the terms of the GNU General Public
+License, version 3 or (at your option) any later version (SPDX: GPL-3.0-or-later).
+
+The full text of the GNU General Public License v3 is provided in:
+  - license/spdx/GPL-3.0-or-later.txt (in binary packages)
+  - release/license/spdx/GPL-3.0-or-later.txt and doc/license/GPL3-license.txt
+    (in the source repository)
+  - COPYING (upstream Blender GPL notice)
+
+2. Upstream Blender Foundation Attribution
+------------------------------------------
+Bevel is an independent derivative work based on Blender 5.3.1 and Cycles.
+Blender and Cycles are copyright Blender Foundation and contributors
+(https://www.blender.org). All upstream copyright notices, license files, and
+third-party license texts under license/ are preserved intact.
+
+Bevel is not affiliated with, endorsed by, or sponsored by the Blender
+Foundation. "Blender" is a registered trademark of the Blender Foundation.
+
+3. Corresponding Source Offer (GPL v3 §6(d))
+--------------------------------------------
+In accordance with Section 6(d) of the GNU General Public License v3, complete
+corresponding source code for every Bevel release (including build scripts,
+configuration files, and patches) is publicly available at no charge at:
+
+  https://github.com/usebevel/bevel
+
+4. Optional Runtime Detection of User-Installed NVIDIA CUDA Toolkit (NVRTC)
+---------------------------------------------------------------------------
+Bevel release archives ship pure free and open-source software (FOSS) only and
+do NOT link against, bundle, or redistribute proprietary NVIDIA CUDA Toolkit,
+NVRTC, or DLSS SDK binaries. Bevel does not distribute any companion NVRTC
+runtime pack.
+
+On NVIDIA GPUs, Bevel can optionally load the NVIDIA CUDA Runtime Compilation
+library (`nvrtc64_*.dll` and `nvrtc-builtins64_*.dll` on Windows, or
+`libnvrtc.so.*` on Linux) at runtime via OS dynamic library loading
+(`LoadLibrary`/`dlopen`) if NVIDIA's official CUDA Toolkit is installed on the
+user's machine, to compile scene-specialized CUDA shading kernels. Bevel does
+not link against NVRTC at compile or load time, runs cleanly without it using
+precompiled Cycles kernels, and never requires the NVIDIA CUDA Toolkit to build
+or operate.
+
+Any NVIDIA CUDA Toolkit libraries already installed on a user's system are
+proprietary software governed separately by NVIDIA's own license terms and are
+not licensed under the GNU GPL.
+
+5. Third-Party Code Attribution — AMD FidelityFX FSR 1.0 RCAS (MIT License)
+---------------------------------------------------------------------------
+Bevel's Smart Upscale sharpening pass
+(`intern/cycles/kernel/film/bevel_smart_upscale.h`,
+`intern/cycles/integrator/bevel_upscale2x_sharpen.h`, and
+`intern/cycles/integrator/bevel_upscale2x_sharpen.cpp`) adapts the Robust
+Contrast Adaptive Sharpening (RCAS) algorithm from AMD FidelityFX Super
+Resolution (FSR) 1.0 under the MIT License:
+
+  Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+6. Bevel Artwork and Branding
+-----------------------------
+The Bevel splash screen (`release/datafiles/splash.png`) is a rendered image
+created by Krystof Jezek (only the final PNG image is distributed; no source
+scene or third-party 3D assets are included). The Bevel application icons are
+original works created by Krystof Jezek. The "Bevel" name, logo, and splash
+artwork identify this project; forks should use distinct branding to avoid
+confusion.

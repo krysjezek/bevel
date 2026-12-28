@@ -129,6 +129,84 @@ class Integrator : public Node {
   NODE_SOCKET_API(DenoiserQuality, denoiser_quality);
   NODE_SOCKET_API(float, denoiser_upscale_factor);
 
+  /* BEVEL: F0 begin */
+  NODE_SOCKET_API(bool, bevel_enabled);
+  /* BEVEL: F0 end */
+
+  /* BEVEL: BV-B1-1 / BV-VP-1 begin */
+  /* Lower the automatic adaptive minimum for mid-size final budgets and interactive viewports. */
+  NODE_SOCKET_API(bool, bevel_adaptive_budget);
+  /* BEVEL: BV-B1-1 / BV-VP-1 end */
+
+  /* BEVEL: BV-B1-4 / BV-VP-1 begin */
+  /* GPU path-state pool size as a multiple of the stock count (1 = stock; 4x final, 2x max in
+   * interactive viewport). Host-side only: it never reaches kernel data. */
+  NODE_SOCKET_API(int, bevel_path_pool_factor);
+  /* BEVEL: BV-B1-4 / BV-VP-1 end */
+
+  /* BEVEL: BV-B10-1 begin */
+  /* Fast Cut-Out Shadows inputs, as synced (host-side only, never in kernel data). The policy
+   * (`scene/bevel_cutout.h`) decides from these and Bevel mode. */
+  NODE_SOCKET_API(bool, bevel_cutout_switch);
+  NODE_SOCKET_API(bool, bevel_cutout_baking);
+  NODE_SOCKET_API(int, bevel_cutout_debug_mode);
+  NODE_SOCKET_API(int, bevel_cutout_debug_block_shift);
+  NODE_SOCKET_API(bool, bevel_cutout_verify);
+  NODE_SOCKET_API(int, bevel_cutout_cap_mb);
+  /* BEVEL: BV-B10-1 end */
+
+  /* BEVEL: BV-P1-4 begin */
+  /* Bounded VNDF GGX sampling switch (host-side only, never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_bounded_vndf);
+  /* BEVEL: BV-P1-4 end */
+
+  /* BEVEL: BV-LT02 begin */
+  /* Interactive Light Mixer per-light-group OIDN denoising (host-side only). */
+  NODE_SOCKET_API(bool, bevel_light_mixer_denoise);
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-DISP begin */
+  /* Core One-Switch Adaptive Displacement host-side settings (never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_disp_shot_freeze);
+  NODE_SOCKET_API(int, bevel_disp_vram_budget_mb);
+  /* BEVEL: BV-DISP end */
+
+  /* BEVEL: Phase 2B begin */
+  /* Architectural Glass Shadow Shortcut, Turbo Transport, and Fast Volume Indirect switches
+   * (host-side only, never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_glass_shadow);
+  NODE_SOCKET_API(bool, bevel_turbo_transport);
+  NODE_SOCKET_API(bool, bevel_fast_volume_indirect);
+  /* BEVEL: Phase 2B end */
+
+  /* BEVEL: Phase 2C begin */
+  /* Clean Glass Shadows (BV-LT03) and Ray-Free Round Edges (BV-MAT08) switches
+   * (host-side only, never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_lt03_glass_shadows);
+  NODE_SOCKET_API(bool, bevel_mat08_round_edges);
+  /* BEVEL: Phase 2C end */
+
+  /* BEVEL: Phase 4A begin */
+  /* Unoccluded Shadow Ray Direct-Write (BV-SHADOW-DIRECT), Perceptual Denoiser-Guide Adaptive
+   * Sampling (BV-PERCEPTUAL-AS), and Smart Upscale / OptiX 2x AMD FSR 1.0 RCAS Sharpen
+   * (host-side only, never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_shadow_direct);
+  NODE_SOCKET_API(bool, bevel_perceptual_as);
+  NODE_SOCKET_API(bool, bevel_optix_upscale2x_sharpen);
+  /* BEVEL: Phase 4A end */
+
+  /* BEVEL: BV-MG01 begin */
+  /* Multi-GPU Adaptive Work-Stealing switch (host-side only, never in kernel data). */
+  NODE_SOCKET_API(bool, bevel_multi_work_steal);
+  /* BEVEL: BV-MG01 end */
+
+  /* BEVEL: Phase 5A begin */
+  /* Automatic window-glass sky portals (BV-AUTO-PORTALS) and specular-chain preserving C1
+   * soft-knee firefly suppression (BV-SMART-CLAMP) switches (host-side only). */
+  NODE_SOCKET_API(bool, bevel_auto_portals);
+  NODE_SOCKET_API(bool, bevel_smart_clamp);
+  /* BEVEL: Phase 5A end */
+
   enum : uint32_t {
     AO_PASS_MODIFIED = (1 << 0),
     OBJECT_MANAGER = (1 << 1),
@@ -141,6 +219,37 @@ class Integrator : public Node {
 
   bool shadow_catcher_needs_recalc_ = true;
   bool scene_has_shadow_catcher_ = false;
+
+  /* BEVEL: BV-VP-1 / BV-VP-FOCUS-AS / BV-VP-BN-BLOCK / BV-VP-BLUENOISE begin */
+  /* Bit 0 of unused `KernelIntegrator::pad1`: enables viewport-only radial focus-priority
+   * adaptive sampling (`BV-VP-FOCUS-AS`). Always 0 in F12 final renders and Stock mode. */
+#ifndef BEVEL_INTEGRATOR_FLAG_VP_FOCUS_AS
+#  define BEVEL_INTEGRATOR_FLAG_VP_FOCUS_AS (1 << 0)
+#endif
+  /* Bit 1 of unused `KernelIntegrator::pad1`: enables viewport-only 2D Hilbert-curve blue-noise
+   * pixel indexing (`BV-VP-BLUENOISE`). Always 0 in F12 final renders and Stock mode so F12
+   * renders preserve exact Morton2D RNG parity across Stock, GPU, and CPU TUs. */
+#ifndef BEVEL_INTEGRATOR_FLAG_VP_BLUENOISE
+#  define BEVEL_INTEGRATOR_FLAG_VP_BLUENOISE (1 << 1)
+#endif
+  /* Progressive power-of-2 blue-noise block length for interactive viewport `BLUE_NOISE_FIRST`. */
+  static constexpr int BEVEL_VP_BLUE_NOISE_BLOCK_LEN = 32;
+
+  /* Host-side flag indicating interactive viewport rendering (`background == false`). Defaults to
+   * false so offline renders and existing final-render tests keep final-render budget rules. */
+  bool bevel_viewport_mode_ = false;
+  void set_bevel_viewport_mode(bool enabled)
+  {
+    if (bevel_viewport_mode_ != enabled) {
+      bevel_viewport_mode_ = enabled;
+      tag_modified();
+    }
+  }
+  bool get_bevel_viewport_mode() const
+  {
+    return bevel_viewport_mode_;
+  }
+  /* BEVEL: BV-VP-1 / BV-VP-FOCUS-AS / BV-VP-BN-BLOCK end */
 
   Integrator();
   ~Integrator() override;

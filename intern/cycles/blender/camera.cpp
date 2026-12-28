@@ -928,6 +928,57 @@ void BlenderSync::sync_camera_motion(const blender::RenderData &b_render,
   }
 }
 
+/* BEVEL: BV-MB-TEMPORAL begin */
+void BlenderSync::bevel_sync_camera_motion_pass(const blender::RenderData &b_render,
+                                                blender::Object *b_ob,
+                                                const int width,
+                                                const int height,
+                                                const bool is_pre)
+{
+  if (!b_ob) {
+    return;
+  }
+
+  Camera *cam = scene->camera;
+  blender::float4x4 b_ob_matrix;
+  RE_engine_get_camera_model_matrix(
+      b_engine, b_ob, cam->get_use_spherical_stereo(), b_ob_matrix.base_ptr());
+  Transform tfm = get_transform(b_ob_matrix);
+  tfm = blender_camera_matrix(tfm, cam->get_camera_type(), cam->get_panorama_type());
+
+  float fov = cam->get_fov();
+  BoundBox2D viewplane = cam->viewplane;
+  if (cam->get_camera_type() == CAMERA_PERSPECTIVE ||
+      cam->get_camera_type() == CAMERA_ORTHOGRAPHIC)
+  {
+    BlenderCamera bcam(b_render);
+    bcam.pixelaspect.x = b_render.xasp;
+    bcam.pixelaspect.y = b_render.yasp;
+    blender_camera_from_object(&bcam, *b_engine, b_render, nullptr, nullptr, *b_ob, *b_data);
+
+    float aspectratio = 1.0f;
+    float sensor_size = 0.0f;
+    blender_camera_viewplane(&bcam, width, height, viewplane, aspectratio, sensor_size);
+    if (cam->get_camera_type() == CAMERA_PERSPECTIVE) {
+      fov = 2.0f * atanf((0.5f * sensor_size) / bcam.lens / aspectratio);
+    }
+  }
+
+  if (is_pre) {
+    cam->bevel_motion_pass_cam_pre = tfm;
+    cam->bevel_motion_pass_fov_pre = fov;
+    cam->bevel_motion_pass_viewplane_pre = viewplane;
+  }
+  else {
+    cam->bevel_motion_pass_cam_post = tfm;
+    cam->bevel_motion_pass_fov_post = fov;
+    cam->bevel_motion_pass_viewplane_post = viewplane;
+  }
+  cam->bevel_have_motion_pass_frame = true;
+  cam->tag_modified();
+}
+/* BEVEL: BV-MB-TEMPORAL end */
+
 /* Sync 3D View Camera */
 
 static void blender_camera_view_subset(blender::RenderEngine &b_engine,

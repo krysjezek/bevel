@@ -102,6 +102,40 @@ bool KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
     const int offset,
     int stride);
 
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+#ifndef BEVEL_KERNEL_NAME_JOIN
+#  define BEVEL_KERNEL_NAME_JOIN(x, y, z) bevel_##x##_##y##_##z
+#  define BEVEL_KERNEL_NAME_EVAL(arch, name) BEVEL_KERNEL_NAME_JOIN(kernel, arch, name)
+#  define BEVEL_KERNEL_FUNCTION_FULL_NAME(name) BEVEL_KERNEL_NAME_EVAL(KERNEL_ARCH, name)
+#endif
+
+/* BEVEL: BV-CPU-BEVEL-KERNEL begin */
+bool BEVEL_KERNEL_FUNCTION_FULL_NAME(integrator_init_from_camera)(
+    const ThreadKernelGlobalsCPU *ccl_restrict kg,
+    IntegratorStateCPU *state,
+    KernelWorkTile *tile,
+    ccl_global float *render_buffer);
+void BEVEL_KERNEL_FUNCTION_FULL_NAME(integrator_megakernel)(
+    const ThreadKernelGlobalsCPU *ccl_restrict kg,
+    IntegratorStateCPU *state,
+    ccl_global float *render_buffer);
+/* BEVEL: BV-CPU-BEVEL-KERNEL end */
+
+bool BEVEL_KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
+    const ThreadKernelGlobalsCPU *kg,
+    ccl_global float *render_buffer,
+    const int x,
+    const int y,
+    const int sx,
+    const int sy,
+    const int sw,
+    const int sh,
+    const float threshold,
+    const int reset,
+    const int offset,
+    int stride);
+/* BEVEL: BV-PERCEPTUAL-AS end */
+
 void KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_filter_x)(const ThreadKernelGlobalsCPU *kg,
                                                            ccl_global float *render_buffer,
                                                            const int y,

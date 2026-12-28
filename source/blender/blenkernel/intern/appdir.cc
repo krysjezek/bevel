@@ -216,7 +216,17 @@ void BKE_appdir_folder_caches(char *path, const size_t path_maxncpy)
     return;
   }
 
-#ifdef WIN32
+/* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+#  ifdef WIN32
+  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "Bevel", "Cache", SEP_STR);
+#  elif defined(__APPLE__)
+  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "Bevel", SEP_STR);
+#  else /* __linux__ */
+  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "bevel", SEP_STR);
+#  endif
+#else
+#  ifdef WIN32
   BLI_path_join(path,
                 path_maxncpy,
                 caches_root_path->c_str(),
@@ -224,11 +234,13 @@ void BKE_appdir_folder_caches(char *path, const size_t path_maxncpy)
                 "Blender",
                 "Cache",
                 SEP_STR);
-#elif defined(__APPLE__)
+#  elif defined(__APPLE__)
   BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "Blender", SEP_STR);
-#else /* __linux__ */
+#  else /* __linux__ */
   BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "blender", SEP_STR);
+#  endif
 #endif
+/* BEVEL: F0 end */
 }
 
 bool BKE_appdir_font_folder_default(char *dir, size_t dir_maxncpy)
@@ -513,12 +525,40 @@ static bool get_path_user_ex(char *targetpath,
   else {
     user_path[0] = '\0';
 
+    /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+    /* Isolate Bevel user config/scripts/datafiles from stock Blender on every OS. */
+    const char *version_str = blender_version_decimal(version);
+#  ifdef WIN32
+    wchar_t wpath[MAX_PATH];
+    if (SHGetSpecialFolderPathW(0, wpath, CSIDL_APPDATA, 0)) {
+      char appdata_utf8[FILE_MAX];
+      BLI_strncpy_wchar_as_utf8(appdata_utf8, wpath, sizeof(appdata_utf8));
+      BLI_path_join(user_path, sizeof(user_path), appdata_utf8, "Bevel", version_str);
+    }
+#  elif defined(__APPLE__)
+    if (const char *home_dir = BLI_dir_home()) {
+      BLI_path_join(
+          user_path, sizeof(user_path), home_dir, "Library/Application Support/Bevel", version_str);
+    }
+#  else /* __linux__ / Unix */
+    const char *xdg_config_home = BLI_getenv("XDG_CONFIG_HOME");
+    if (xdg_config_home && xdg_config_home[0] != '\0') {
+      BLI_path_join(user_path, sizeof(user_path), xdg_config_home, "bevel", version_str);
+    }
+    else if (const char *home_dir = BLI_dir_home()) {
+      BLI_path_join(user_path, sizeof(user_path), home_dir, ".config", "bevel", version_str);
+    }
+#  endif
+#else
     const GHOST_ISystemPaths *ghost_system_paths = GHOST_ISystemPaths::get();
     const char *user_base_path = ghost_system_paths->getUserDir(version,
                                                                 blender_version_decimal(version));
     if (user_base_path) {
       STRNCPY(user_path, user_base_path);
     }
+#endif
+    /* BEVEL: F0 end */
   }
 
   if (!user_path[0]) {

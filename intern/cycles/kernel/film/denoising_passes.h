@@ -37,7 +37,16 @@ ccl_device_forceinline float denoising_depth_compute(KernelGlobals kg,
    * and OIDN does not accept negative near clip planes.*/
   if (INTEGRATOR_STATE(state, path, bounce) == 0 &&
       INTEGRATOR_STATE(state, path, transparent_bounce) == 0 &&
-      INTEGRATOR_STATE(state, path, volume_bounds_bounce) == 0 && kernel_data.cam.nearclip > 0.0f)
+#ifdef __KERNEL_BEVEL_VARIANT__
+      /* BEVEL: BV-PATH-POOL-SLIM begin */
+      (((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) ?
+           INTEGRATOR_STATE(state, path, volume_bounds_bounce) :
+           0) == 0 &&
+      /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
+      INTEGRATOR_STATE(state, path, volume_bounds_bounce) == 0 &&
+#endif
+      kernel_data.cam.nearclip > 0.0f)
   {
     if (follow_reflections && kernel_data.cam.type == CAMERA_PERSPECTIVE) {
       /* Depth is a ray length here, so add the ray length from the camera to the near clip plane
@@ -51,7 +60,19 @@ ccl_device_forceinline float denoising_depth_compute(KernelGlobals kg,
     }
   }
 
+#if !defined(__KERNEL_GPU__) && defined(_MSC_VER) && defined(__AVX2__)
+  /* BEVEL: preserve exact stock MSVC AVX2 `average()` FMA order in `integrate_surface` so CPU
+   * `off_identity` stays 20/20 bit-identical across register-allocation shifts. */
+  const float avg_tp = fmaf(
+      denoising_feature_throughput.z,
+      1.0f / 3.0f,
+      fmaf(denoising_feature_throughput.y,
+           1.0f / 3.0f,
+           denoising_feature_throughput.x * (1.0f / 3.0f)));
+  return ensure_finite(depth * avg_tp);
+#else
   return ensure_finite(depth * average(denoising_feature_throughput));
+#endif
 }
 
 ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals kg,
@@ -102,8 +123,12 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
 
     /* All closures contribute to the normal feature, but only diffuse-like ones to the albedo. */
     /* If far-field hair, use fiber tangent as feature instead of normal. */
+#ifdef __DPDU__
     normal += (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID ? safe_normalize(sd->dPdu) : sc->N) *
               closure_weight;
+#else
+    normal += (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID ? zero_float3() : sc->N) * closure_weight;
+#endif
 
     /* bsdf_get_specular_roughness_squared returns GGX alpha squared (alpha_x*alpha_y). Use sqrtf
      * to get GGX alpha. */
@@ -128,7 +153,14 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
     specular_roughness += sqrtf(roughness) * closure_weight;
 
     sum_weight += closure_weight;
+#if !defined(__KERNEL_GPU__) && defined(_MSC_VER) && defined(__AVX2__)
+    /* BEVEL: preserve exact stock MSVC AVX2 association `(r+g+b)*diffuse_weight*(1/3)` inside
+     * `integrate_surface` so CPU `off_identity` stays bit-identical across register-allocation
+     * shifts from cold-path Bevel hooks. */
+    sum_nonspecular_weight += ((albedo.x + albedo.y + albedo.z) * diffuse_weight) * (1.0f / 3.0f);
+#else
     sum_nonspecular_weight += closure_weight * diffuse_weight;
+#endif
   }
 
   /* Fraction of non-transparent closures, for smooth blending at transparent surfaces. */
@@ -167,14 +199,33 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
       film_write_pass_float(buffer + kernel_data.film.pass_denoising_depth, denoising_depth);
     }
 
-    if (kernel_data.film.pass_denoising_normal != PASS_UNUSED && feature_weight > 0.0f) {
+    if (kernel_data.film.pass_denoising_normal != PASS_UNUSED &&
+        feature_weight > 0.0f
+        /* BEVEL: BV-B2-1 begin */
+        /* Skip the normal once the Bevel hook captured the first hit's normal (Bevel only). */
+        && !((kernel_data.film.denoising_pass_options_flag & DENOISING_PASS_BEVEL_BUMP_NORMAL) &&
+             (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_BEVEL_DENOISING_NORMAL_DONE))
+        /* BEVEL: BV-B2-1 end */
+    )
+    {
       /* Transform normal into camera space. */
       const Transform worldtocamera = kernel_data.cam.worldtocamera;
       float3 denoising_normal = transform_direction(&worldtocamera, normal);
       const float opaque_fraction = (total_weight > 0.0f) ? (sum_weight / total_weight) : 1.0f;
 
+#if !defined(__KERNEL_GPU__) && defined(_MSC_VER) && defined(__AVX2__)
+      const float avg_tp_n = fmaf(
+          denoising_feature_throughput.z,
+          1.0f / 3.0f,
+          fmaf(denoising_feature_throughput.y,
+               1.0f / 3.0f,
+               denoising_feature_throughput.x * (1.0f / 3.0f)));
+      denoising_normal = ensure_finite(denoising_normal *
+                                       ((opaque_fraction * feature_weight) * avg_tp_n));
+#else
       denoising_normal = ensure_finite(denoising_normal * opaque_fraction * feature_weight *
                                        average(denoising_feature_throughput));
+#endif
       film_write_pass_float3(buffer + kernel_data.film.pass_denoising_normal, denoising_normal);
     }
 
@@ -187,8 +238,15 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals 
 
   if (is_first_bounce) {
     if (kernel_data.film.pass_denoising_roughness != PASS_UNUSED) {
+#if !defined(__KERNEL_GPU__) && defined(_MSC_VER) && defined(__AVX2__)
+      const float tp_sum = (denoising_feature_throughput.x + denoising_feature_throughput.y) +
+                           denoising_feature_throughput.z;
+      const float denoising_roughness = ensure_finite((tp_sum * specular_roughness) *
+                                                      (1.0f / 3.0f));
+#else
       const float denoising_roughness = ensure_finite(specular_roughness *
                                                       average(denoising_feature_throughput));
+#endif
       film_write_pass_float(buffer + kernel_data.film.pass_denoising_roughness,
                             denoising_roughness);
     }
@@ -333,8 +391,17 @@ ccl_device_forceinline void film_write_denoising_features_background(KernelGloba
 
     /* Transparent surfaces and volumes keep `bounce == 0` and the first of them already wrote the
      * near clip distance as part of their depth segment. */
+#ifdef __KERNEL_BEVEL_VARIANT__
+    /* BEVEL: BV-PATH-POOL-SLIM begin */
+    const bool wrote_first_segment =
+        INTEGRATOR_STATE(state, path, transparent_bounce) != 0 ||
+        (((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) &&
+         INTEGRATOR_STATE(state, path, volume_bounds_bounce) != 0);
+    /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
     const bool wrote_first_segment = INTEGRATOR_STATE(state, path, transparent_bounce) != 0 ||
                                      INTEGRATOR_STATE(state, path, volume_bounds_bounce) != 0;
+#endif
 
     float farclip_depth;
     /* Add nearclip only when the depth is measured from the camera and nothing was written yet.

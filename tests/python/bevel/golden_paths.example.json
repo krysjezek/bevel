@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "scenes": {
+    "interior_daylight": {
+      "blend": "/path/to/your/interior_daylight.blend",
+      "frame": 1,
+      "scene": null,
+      "camera": null
+    },
+    "product_glass": {
+      "blend": "/path/to/your/product_glass.blend",
+      "frame": 1,
+      "scene": null,
+      "camera": null
+    },
+    "studio_metal": {
+      "blend": "/path/to/your/studio_metal.blend",
+      "frame": 1,
+      "scene": null,
+      "camera": null
+    }
+  }
+}

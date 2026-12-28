@@ -7,6 +7,11 @@
 #include "kernel/globals.h"
 #include "kernel/types.h"
 #include "kernel/util/colorspace.h"
+/* BEVEL: Phase 5B begin */
+#ifdef __BEVEL_GEOM_COMPACT__
+#  include "kernel/geom/bevel_geom_compact.h"
+#endif
+/* BEVEL: Phase 5B end */
 
 #include "util/color.h"
 
@@ -227,12 +232,58 @@ ccl_device_inline void attribute_data_fetch_3(KernelGlobals kg,
     if (element & ATTR_ELEMENT_IS_NORMAL) {
       attribute_data_fetch_normals(kg, offset, i0, i1, i2, f);
     }
+    /* BEVEL: Phase 5B begin */
+#ifdef __BEVEL_GEOM_COMPACT__
+    else if (element & ATTR_ELEMENT_IS_OCT_TANGENT) {
+      f[0] = bevel_geom_compact_decode_tangent(
+          kernel_data_fetch(attributes_normal, offset + i0).value);
+      f[1] = bevel_geom_compact_decode_tangent(
+          kernel_data_fetch(attributes_normal, offset + i1).value);
+      f[2] = bevel_geom_compact_decode_tangent(
+          kernel_data_fetch(attributes_normal, offset + i2).value);
+    }
+#endif
+    /* BEVEL: Phase 5B end */
     else {
       f[0] = kernel_data_fetch(attributes_float3, offset + i0);
       f[1] = kernel_data_fetch(attributes_float3, offset + i1);
       f[2] = kernel_data_fetch(attributes_float3, offset + i2);
     }
   }
+  /* BEVEL: Phase 5B begin */
+#ifdef __BEVEL_GEOM_COMPACT__
+  else if constexpr (attribute_data_type_is_same<T, float2>::value) {
+    if (element & ATTR_ELEMENT_IS_UNORM16) {
+      f[0] = bevel_geom_compact_decode_uv_unorm16(
+          kernel_data_fetch(attributes_normal, offset + i0).value);
+      f[1] = bevel_geom_compact_decode_uv_unorm16(
+          kernel_data_fetch(attributes_normal, offset + i1).value);
+      f[2] = bevel_geom_compact_decode_uv_unorm16(
+          kernel_data_fetch(attributes_normal, offset + i2).value);
+    }
+    else {
+      f[0] = kernel_data_fetch(attributes_float2, offset + i0);
+      f[1] = kernel_data_fetch(attributes_float2, offset + i1);
+      f[2] = kernel_data_fetch(attributes_float2, offset + i2);
+    }
+  }
+  else if constexpr (attribute_data_type_is_same<T, float>::value) {
+    if (element & ATTR_ELEMENT_IS_OCT_TANGENT) {
+      f[0] = bevel_geom_compact_decode_tangent_sign(
+          kernel_data_fetch(attributes_normal, offset + i0).value);
+      f[1] = bevel_geom_compact_decode_tangent_sign(
+          kernel_data_fetch(attributes_normal, offset + i1).value);
+      f[2] = bevel_geom_compact_decode_tangent_sign(
+          kernel_data_fetch(attributes_normal, offset + i2).value);
+    }
+    else {
+      f[0] = kernel_data_fetch(attributes_float, offset + i0);
+      f[1] = kernel_data_fetch(attributes_float, offset + i1);
+      f[2] = kernel_data_fetch(attributes_float, offset + i2);
+    }
+  }
+#endif
+  /* BEVEL: Phase 5B end */
   else {
     f[0] = attribute_data_fetch<T>(kg, element, offset + i0);
     f[1] = attribute_data_fetch<T>(kg, element, offset + i1);

@@ -40,6 +40,22 @@
 #  define GPU_KERNEL_BLOCK_NUM_THREADS 384
 #  define GPU_KERNEL_MAX_REGISTERS 168
 
+/* BEVEL: BV-P2B-1 begin */
+/* Per-kernel L2b_clean launch bounds for the Bevel CUDA kernel variant (`kernel_bevel_sm_XX`).
+ * Strictly guarded by `__KERNEL_BEVEL_VARIANT__` so stock `kernel_sm_XX` cubins stay byte-identical:
+ * - `integrator_shade_surface` / `integrator_shade_surface_raytrace`: 128 threads x 168 regs
+ *   (3 CTAs/SM, same 168-register budget as stock, zero extra local-memory spills).
+ * - `integrator_intersect_closest` / `integrator_intersect_shadow`: 256 threads x 128 regs
+ *   (2 CTAs/SM, higher warp occupancy for BVH traversal).
+ * - `integrator_shade_shadow` stays at stock (384, 168) to avoid register-spill regression. */
+#  if defined(__KERNEL_BEVEL_VARIANT__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ <= 1299
+#    define BEVEL_SHADE_SURFACE_BLOCK_THREADS 128
+#    define BEVEL_SHADE_SURFACE_MAX_REGISTERS 168
+#    define BEVEL_INTERSECT_BLOCK_THREADS 256
+#    define BEVEL_INTERSECT_MAX_REGISTERS 128
+#  endif
+/* BEVEL: BV-P2B-1 end */
+
 /* unknown architecture */
 #else
 #  error "Unknown or unsupported CUDA architecture, can't determine launch bounds"
@@ -86,3 +102,24 @@
 #if GPU_KERNEL_MAX_REGISTERS > GPU_THREAD_MAX_REGISTERS
 #  error "Maximum number of registers per thread exceeded"
 #endif
+
+/* BEVEL: BV-P2B-1 begin */
+#if defined(__KERNEL_BEVEL_VARIANT__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ <= 1299
+#  if BEVEL_SHADE_SURFACE_BLOCK_THREADS > GPU_BLOCK_MAX_THREADS || \
+      BEVEL_INTERSECT_BLOCK_THREADS > GPU_BLOCK_MAX_THREADS
+#    error "Bevel kernel maximum number of threads per block exceeded"
+#  endif
+#  if GPU_MULTIPRESSOR_MAX_REGISTERS / \
+          (BEVEL_SHADE_SURFACE_BLOCK_THREADS * BEVEL_SHADE_SURFACE_MAX_REGISTERS) > \
+      GPU_MULTIPROCESSOR_MAX_BLOCKS || \
+      GPU_MULTIPRESSOR_MAX_REGISTERS / \
+          (BEVEL_INTERSECT_BLOCK_THREADS * BEVEL_INTERSECT_MAX_REGISTERS) > \
+      GPU_MULTIPROCESSOR_MAX_BLOCKS
+#    error "Bevel kernel maximum number of blocks per multiprocessor exceeded"
+#  endif
+#  if BEVEL_SHADE_SURFACE_MAX_REGISTERS > GPU_THREAD_MAX_REGISTERS || \
+      BEVEL_INTERSECT_MAX_REGISTERS > GPU_THREAD_MAX_REGISTERS
+#    error "Bevel kernel maximum number of registers per thread exceeded"
+#  endif
+#endif
+/* BEVEL: BV-P2B-1 end */

@@ -164,6 +164,15 @@ class DeviceQueue {
   virtual void zero_to_device(device_memory &mem) = 0;
   virtual void copy_to_device(device_memory &mem) = 0;
   virtual void copy_from_device(device_memory &mem) = 0;
+  /* BEVEL: BV-PASS-FAST begin */
+  /* Double-buffered pinned staging DtoH transfer for large pageable host buffers.
+   * Returns true if the transfer was handled (caller still calls `synchronize()`), or false to
+   * fall back to `copy_from_device(mem)`. */
+  virtual bool bevel_copy_from_device_pinned(device_memory & /*mem*/)
+  {
+    return false;
+  }
+  /* BEVEL: BV-PASS-FAST end */
   virtual void *copy_from_device_synchronized(device_memory &mem, vector<uint8_t> &storage) = 0;
 
   /* Graphics resources interoperability.
@@ -187,11 +196,48 @@ class DeviceQueue {
     return nullptr;
   }
 
+  /* BEVEL: BV-B1-4 begin */
+  /* Public access to the back-end memory query used by `num_concurrent_states()`, with the free
+   * memory clamped to the device-wide figure when the device knows it (WDDM hides other
+   * processes from the per-process query). */
+  void bevel_get_memory_info(size_t &total, size_t &free) const;
+  /* BEVEL: BV-B1-4 end */
+  /* BEVEL: BV-B9-1 begin */
+  /* The per-process query alone (no device-wide clamp), for measuring this process's own
+   * allocations: both readings of a difference must come from the same source. */
+  void bevel_get_process_memory_info(size_t &total, size_t &free) const
+  {
+    get_memory_info(total, free);
+  }
+  /* BEVEL: BV-B9-1 end */
+  /* BEVEL: BV-B5-1 begin */
+  /* `num_concurrent_states()` with only its "Adjusted concurrent states" line suppressed (its
+   * other log lines are unchanged): a Bevel estimate of stock's count before the first pool
+   * allocation must not report a re-size that never happens. Same count, same overrides (virtual
+   * dispatch kept). */
+  int bevel_num_concurrent_states_quiet(const size_t state_size) const
+  {
+    bevel_quiet_ = true;
+    const int num_states = num_concurrent_states(state_size);
+    bevel_quiet_ = false;
+    return num_states;
+  }
+  /* BEVEL: BV-B5-1 end */
+  /* BEVEL: Phase 3A begin */
+  /* Poll and adopt any specialized shading cubins finished by the background NVRTC compiler.
+   * Zero-stall mid-chunk hot-swap; single atomic load on the hot path when nothing is ready. */
+  virtual void bevel_poll_specialized_kernels() {}
+  /* BEVEL: Phase 3A end */
+
  protected:
   /* Hide construction so that allocation via `Device` API is enforced. */
   explicit DeviceQueue(Device *device);
 
   virtual ConcurrentStatesParams concurrent_states_params() const = 0;
+  /* BEVEL: BV-B5-1 begin */
+  /* Set only inside `bevel_num_concurrent_states_quiet()`. */
+  mutable bool bevel_quiet_ = false;
+  /* BEVEL: BV-B5-1 end */
   virtual void get_memory_info(size_t &total, size_t &free) const = 0;
 
   /* Implementations call these from the corresponding methods to generate debugging logs. */

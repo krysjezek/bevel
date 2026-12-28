@@ -37,7 +37,13 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_shadow()
   const int path_index = (kernel_params.path_index_array) ?
                              kernel_params.path_index_array[global_index] :
                              global_index;
+#ifdef __BEVEL_SHADOW_DIRECT__
+  /* BEVEL: BV-SHADOW-DIRECT begin */
+  integrator_intersect_shadow(nullptr, path_index, kernel_params.render_buffer);
+  /* BEVEL: BV-SHADOW-DIRECT end */
+#else
   integrator_intersect_shadow(nullptr, path_index);
+#endif
 }
 
 extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_subsurface()

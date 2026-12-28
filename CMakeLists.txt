@@ -163,7 +163,28 @@ endif()
 
 get_blender_version()
 
+# BEVEL: F0 begin
+option(
+  WITH_BEVEL_BRANDING
+  "Build with Bevel isolated branding, binary name, and config directory"
+  ON
+)
+if(WITH_BEVEL_BRANDING)
+  add_definitions(-DWITH_BEVEL_BRANDING)
+endif()
+# BEVEL: F0 end
+
 if(WIN32)
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING)
+    add_compile_definitions(
+      # App ID used for Windows taskbar grouping and file registration (isolated from stock Blender).
+      "BLENDER_WIN_APPID=\"bevel.${BLENDER_VERSION_MAJOR}.${BLENDER_VERSION_MINOR}\""
+      # Friendly name shown in Windows taskbar and OpenWith UI.
+      "BLENDER_WIN_APPID_FRIENDLY_NAME=\"Bevel 0.1 (Blender ${BLENDER_VERSION_MAJOR}.${BLENDER_VERSION_MINOR})\""
+    )
+  else()
+  # BEVEL: F0 end
   add_definitions(
     # This is the app ID used for file registration, given it's used from several modules
     # there really is no nice way to get this information consistent without a global define.
@@ -171,6 +192,9 @@ if(WIN32)
     # This is the name that will be shown in the taskbar and OpenWith windows UI
     -DBLENDER_WIN_APPID_FRIENDLY_NAME="Blender ${BLENDER_VERSION_MAJOR}.${BLENDER_VERSION_MINOR}"
   )
+  # BEVEL: F0 begin
+  endif()
+  # BEVEL: F0 end
 endif()
 
 # This changes the default value from Off to On, but will still allow people to manually change

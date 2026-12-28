@@ -12,6 +12,11 @@
 #include "kernel/closure/bssrdf.h"
 #include "kernel/closure/emissive.h"
 #include "kernel/closure/volume.h"
+#ifdef __BEVEL_LT03__
+/* BEVEL: BV-LT03 begin */
+#  include "kernel/closure/bevel_glass_shadow.h"
+/* BEVEL: BV-LT03 end */
+#endif
 
 #include "kernel/geom/object.h"
 
@@ -213,7 +218,11 @@ ccl_device void osl_closure_reflection_setup(KernelGlobals kg,
 ccl_device void osl_closure_refraction_setup(KernelGlobals kg,
                                              ccl_private ShaderData *sd,
                                              const PathRayVisibility path_visibility,
+#ifdef __BEVEL_LT03__
+                                             const uint32_t path_flag,
+#else
                                              const uint32_t /*path_flag*/,
+#endif
                                              const float3 weight,
                                              const ccl_private RefractionClosure *closure,
                                              float3 * /*layer_albedo*/)
@@ -221,6 +230,31 @@ ccl_device void osl_closure_refraction_setup(KernelGlobals kg,
   if (osl_closure_skip(kg, path_visibility, LABEL_SINGULAR)) {
     return;
   }
+
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (path_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+  {
+    const float3 valid_N = maybe_ensure_valid_specular_reflection(
+        sd, safe_normalize_fallback(closure->N, sd->N));
+    bool bevel_handled = false;
+    bevel_lt03_eval_glass_shadow_cold(kg,
+                                      sd,
+                                      rgb_to_spectrum(weight),
+                                      one_spectrum(),
+                                      valid_N,
+                                      fmaxf(closure->ior, 1e-5f),
+                                      0.0f,
+                                      path_visibility,
+                                      path_flag,
+                                      &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
 
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
       sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));
@@ -302,7 +336,11 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
                                                   ccl_private ShaderData *sd,
                                                   const PathRayVisibility path_visibility,
+#ifdef __BEVEL_LT03__
+                                                  const uint32_t path_flag,
+#else
                                                   const uint32_t /*path_flag*/,
+#endif
                                                   const float3 weight,
                                                   const ccl_private DielectricBSDFClosure *closure,
                                                   float3 *layer_albedo)
@@ -312,6 +350,33 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
     return;
   }
+
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (path_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U &&
+               !is_zero(closure->transmission_tint)))
+  {
+    const float3 valid_N = maybe_ensure_valid_specular_reflection(
+        sd, safe_normalize_fallback(closure->N, sd->N));
+    const float lin_roughness = safe_sqrtf(fmaxf(closure->alpha_x, closure->alpha_y));
+    bool bevel_handled = false;
+    bevel_lt03_eval_glass_shadow_cold(kg,
+                                      sd,
+                                      rgb_to_spectrum(weight),
+                                      rgb_to_spectrum(closure->transmission_tint),
+                                      valid_N,
+                                      fmaxf(closure->ior, 1e-5f),
+                                      lin_roughness,
+                                      path_visibility,
+                                      path_flag,
+                                      &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
 
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
       sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));
@@ -408,7 +473,11 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     const PathRayVisibility path_visibility,
+#ifdef __BEVEL_LT03__
+    const uint32_t path_flag,
+#else
     const uint32_t /*path_flag*/,
+#endif
     const float3 weight,
     const ccl_private GeneralizedSchlickBSDFClosure *closure,
     float3 *layer_albedo)
@@ -426,6 +495,35 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
   if (osl_closure_skip(kg, path_visibility, label)) {
     return;
   }
+
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY(has_transmission &&
+               (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (path_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+  {
+    const float3 valid_N = maybe_ensure_valid_specular_reflection(
+        sd, safe_normalize_fallback(closure->N, sd->N));
+    const float abs_ior = (closure->exponent < 0.0f) ? -closure->exponent :
+                                                       ior_from_F0(average(closure->f0));
+    const float lin_roughness = safe_sqrtf(fmaxf(closure->alpha_x, closure->alpha_y));
+    bool bevel_handled = false;
+    bevel_lt03_eval_glass_shadow_cold(kg,
+                                      sd,
+                                      rgb_to_spectrum(weight),
+                                      rgb_to_spectrum(closure->transmission_tint),
+                                      valid_N,
+                                      fmaxf(abs_ior, 1e-5f),
+                                      lin_roughness,
+                                      path_visibility,
+                                      path_flag,
+                                      &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
 
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
       sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));
@@ -596,7 +694,11 @@ ccl_device void osl_closure_thin_subsurface_setup(KernelGlobals kg,
 ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
                                              ccl_private ShaderData *sd,
                                              const PathRayVisibility path_visibility,
+#ifdef __BEVEL_LT03__
+                                             const uint32_t path_flag,
+#else
                                              const uint32_t /*path_flag*/,
+#endif
                                              const float3 weight,
                                              const ccl_private MicrofacetClosure *closure,
                                              float3 *layer_albedo)
@@ -607,6 +709,33 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | label)) {
     return;
   }
+
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY(closure->refract != 0 &&
+               (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (path_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+  {
+    const float3 valid_N = maybe_ensure_valid_specular_reflection(
+        sd, safe_normalize_fallback(closure->N, sd->N));
+    const float lin_roughness = safe_sqrtf(fmaxf(closure->alpha_x, closure->alpha_y));
+    bool bevel_handled = false;
+    bevel_lt03_eval_glass_shadow_cold(kg,
+                                      sd,
+                                      rgb_to_spectrum(weight),
+                                      one_spectrum(),
+                                      valid_N,
+                                      fmaxf(closure->ior, 1e-5f),
+                                      lin_roughness,
+                                      path_visibility,
+                                      path_flag,
+                                      &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
 
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
       sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));
@@ -723,7 +852,11 @@ ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     const PathRayVisibility path_visibility,
+#ifdef __BEVEL_LT03__
+    const uint32_t path_flag,
+#else
     const uint32_t /*path_flag*/,
+#endif
     const float3 weight,
     const ccl_private MicrofacetMultiGGXGlassClosure *closure,
     float3 * /*layer_albedo*/)
@@ -734,6 +867,31 @@ ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
   if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
     return;
   }
+
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL &&
+               (path_visibility & PATH_RAY_VISIBILITY_SHADOW) != 0U))
+  {
+    const float3 valid_N = maybe_ensure_valid_specular_reflection(
+        sd, safe_normalize_fallback(closure->N, sd->N));
+    bool bevel_handled = false;
+    bevel_lt03_eval_glass_shadow_cold(kg,
+                                      sd,
+                                      rgb_to_spectrum(weight),
+                                      rgb_to_spectrum(closure->color),
+                                      valid_N,
+                                      fmaxf(closure->ior, 1e-5f),
+                                      safe_sqrtf(closure->alpha_x),
+                                      path_visibility,
+                                      path_flag,
+                                      &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
 
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
       sd, sizeof(MicrofacetBsdf), rgb_to_spectrum(weight));

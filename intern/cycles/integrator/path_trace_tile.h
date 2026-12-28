@@ -21,6 +21,9 @@ class PathTraceTile : public OutputDriver::Tile {
   bool get_pass_pixels(const string_view pass_name,
                        const int num_channels,
                        float *pixels) const override;
+  /* BEVEL: BV-PASS-FAST begin */
+  void get_passes_pixels(std::span<PassRequest> requests) const override;
+  /* BEVEL: BV-PASS-FAST end */
   bool set_pass_pixels(const string_view pass_name,
                        const int num_channels,
                        const float *pixels) const override;

@@ -131,6 +131,72 @@ ccl_device_forceinline float4 path_rng_4D(KernelGlobals kg,
   return sobol_burley_sample_4D(index.x, dimension, index.y, index.z);
 }
 
+/* BEVEL: BV-VP-BLUENOISE begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* Exact, branchless 16-bit 2D Hilbert curve index (Lam & Shapiro / parallel-prefix scan).
+ * Maps (x, y) in [0, 65535]^2 bijectively to d in [0, 2^32 - 1] with exact Manhattan distance 1
+ * between every consecutive pair (d, d + 1), eliminating Morton Z-order directional jumps in
+ * Owen-scrambled base-4 blue-noise sampling.
+ *
+ * Force-inlined on GPU Bevel variant and the dedicated Bevel CPU megakernel
+ * (`__KERNEL_BEVEL_CPU_VARIANT__`), and marked `ccl_never_inline` on Stock CPU TUs so Stock
+ * `kernel.cpp` / `kernel_avx2.cpp` stay unperturbed. */
+#  if defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__)
+ccl_device_forceinline uint32_t bevel_hilbert2d(uint32_t x, uint32_t y)
+#  else
+ccl_attr_maybe_unused static ccl_never_inline uint32_t bevel_hilbert2d(uint32_t x, uint32_t y)
+#  endif
+{
+  x &= 0xFFFFu;
+  y &= 0xFFFFu;
+
+  uint32_t a = x ^ y;
+  uint32_t b = 0xFFFFu ^ a;
+  uint32_t c = 0xFFFFu ^ (x | y);
+  uint32_t d = x & (y ^ 0xFFFFu);
+
+  uint32_t A = a | (b >> 1);
+  uint32_t B = (a >> 1) ^ a;
+  uint32_t C = ((c >> 1) ^ (b & (d >> 1))) ^ c;
+  uint32_t D = ((a & (c >> 1)) ^ (d >> 1)) ^ d;
+
+  a = A;
+  b = B;
+  c = C;
+  d = D;
+  A = ((a & (a >> 2)) ^ (b & (b >> 2)));
+  B = ((a & (b >> 2)) ^ (b & ((a ^ b) >> 2)));
+  C ^= ((a & (c >> 2)) ^ (b & (d >> 2)));
+  D ^= ((b & (c >> 2)) ^ ((a ^ b) & (d >> 2)));
+
+  a = A;
+  b = B;
+  c = C;
+  d = D;
+  A = ((a & (a >> 4)) ^ (b & (b >> 4)));
+  B = ((a & (b >> 4)) ^ (b & ((a ^ b) >> 4)));
+  C ^= ((a & (c >> 4)) ^ (b & (d >> 4)));
+  D ^= ((b & (c >> 4)) ^ ((a ^ b) & (d >> 4)));
+
+  a = A;
+  b = B;
+  c = C;
+  d = D;
+  C ^= ((a & (c >> 8)) ^ (b & (d >> 8)));
+  D ^= ((b & (c >> 8)) ^ ((a ^ b) & (d >> 8)));
+
+  /* Undo transformation prefix scan. */
+  a = C ^ (C >> 1);
+  b = D ^ (D >> 1);
+
+  /* Recover index bits and interleave i1 (odd bits) with i0 (even bits). */
+  const uint32_t i0 = x ^ y;
+  const uint32_t i1 = b | (0xFFFFu ^ (i0 | a));
+  return (expand_bits(i1) << 1U) | expand_bits(i0);
+}
+#endif /* !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__) */
+/* BEVEL: BV-VP-BLUENOISE end */
+
 ccl_device_inline uint path_rng_pixel_init(KernelGlobals kg,
                                            const int /*sample*/,
                                            const int x,
@@ -153,6 +219,17 @@ ccl_device_inline uint path_rng_pixel_init(KernelGlobals kg,
    * TODO(lukas): Use a precomputed Hilbert curve to avoid directionality bias in the noise
    * distribution. We can just precompute a small-ish tile and repeat it in morton code order.
    */
+  /* BEVEL: BV-VP-BLUENOISE begin */
+#if (defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)) || \
+    defined(__KERNEL_BEVEL_CPU_VARIANT__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_VARIANT_MASK) != 0ULL &&
+      (kernel_data.integrator.pad1 & (1 << 1)) != 0)
+  {
+    return nested_uniform_scramble_base4(bevel_hilbert2d((uint32_t)x, (uint32_t)y),
+                                         kernel_data.integrator.seed);
+  }
+#endif
+  /* BEVEL: BV-VP-BLUENOISE end */
   return nested_uniform_scramble_base4(morton2d(x, y), kernel_data.integrator.seed);
 }
 

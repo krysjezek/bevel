@@ -55,6 +55,12 @@ class Film : public Node {
   NODE_SOCKET_API(bool, denoising_pass_follow_reflections);
   NODE_SOCKET_API(bool, denoising_pass_use_albedo_roughness_weighting);
 
+  /* BEVEL: BV-B2-1 begin */
+  /* Write the first-hit bumped normal into the denoising normal pass on smooth bumped metal.
+   * Set by sync for OpenImageDenoise final renders in Bevel mode only. */
+  NODE_SOCKET_API(bool, bevel_denoise_bump_normal);
+  /* BEVEL: BV-B2-1 end */
+
  private:
   size_t filter_table_offset_;
   bool prev_have_uv_pass = false;

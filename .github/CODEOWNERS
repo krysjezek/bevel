@@ -1,0 +1,11 @@
+# Require explicit maintainer review on security-sensitive, build, and core engine paths.
+/.github/                      @krysjezek
+/SECURITY.md                   @krysjezek
+/COPYING                       @krysjezek
+/CMakeLists.txt                @krysjezek
+/build_files/                  @krysjezek
+/tools/bevel/                  @krysjezek
+/source/blender/makesdna/      @krysjezek
+/intern/cycles/kernel/         @krysjezek
+/intern/cycles/blender/addon/  @krysjezek
+/release/                      @krysjezek

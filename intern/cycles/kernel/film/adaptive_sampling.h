@@ -6,6 +6,12 @@
 
 #include "kernel/film/write.h"
 
+#ifdef __BEVEL_PERCEPTUAL_AS__
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+#  include "kernel/integrator/bevel_adaptive_sampling.h"
+/* BEVEL: BV-PERCEPTUAL-AS end */
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* Check whether the pixel has converged and should not be sampled anymore. */
@@ -26,6 +32,77 @@ ccl_device_forceinline bool film_need_sample_pixel(KernelGlobals kg,
 
 /* Determines whether to continue sampling a given pixel or if it has sufficiently converged. */
 
+#ifdef __BEVEL_PERCEPTUAL_AS__
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+ccl_device bool bevel_film_adaptive_sampling_convergence_check(KernelGlobals kg,
+                                                               ccl_global float *render_buffer,
+                                                               const int x,
+                                                               const int y,
+                                                               const int sx,
+                                                               const int sy,
+                                                               const int sw,
+                                                               const int sh,
+                                                               const float threshold,
+                                                               const int reset,
+                                                               const int offset,
+                                                               const int stride)
+{
+  kernel_assert(kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED);
+  kernel_assert(kernel_data.film.pass_sample_count != PASS_UNUSED);
+
+  BevelAdaptiveBufferDesc desc;
+  desc.pass_stride = kernel_data.film.pass_stride;
+  desc.pass_combined = kernel_data.film.pass_combined;
+  desc.pass_adaptive_aux_buffer = kernel_data.film.pass_adaptive_aux_buffer;
+  desc.pass_sample_count = kernel_data.film.pass_sample_count;
+  desc.pass_denoising_albedo = kernel_data.film.pass_denoising_albedo;
+  desc.pass_denoising_normal = kernel_data.film.pass_denoising_normal;
+  desc.pass_denoising_roughness = kernel_data.film.pass_denoising_roughness;
+  desc.denoising_pass_options_flag = kernel_data.film.denoising_pass_options_flag;
+  desc.exposure = kernel_data.film.exposure;
+  desc.rgb_to_y = make_float3(
+      kernel_data.film.rgb_to_y.x, kernel_data.film.rgb_to_y.y, kernel_data.film.rgb_to_y.z);
+
+  /* BEVEL: BV-DOF-ADAPTIVE begin */
+  desc.pass_denoising_depth = kernel_data.film.pass_denoising_depth;
+  desc.dof_focal_distance = kernel_data.cam.focaldistance;
+  desc.dof_is_ortho = (kernel_data.cam.type == CAMERA_ORTHOGRAPHIC) ? 1 : 0;
+  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED && kernel_data.cam.aperturesize > 0.0f)
+  {
+    const ProjectionTransform rastertocamera = kernel_data.cam.rastertocamera;
+    desc.dof_coc_scale = bevel_as_compute_dof_coc_scale(kernel_data.cam.type,
+                                                        kernel_data.cam.aperturesize,
+                                                        kernel_data.cam.focaldistance,
+                                                        &rastertocamera);
+  }
+  /* BEVEL: BV-DOF-ADAPTIVE end */
+
+  /* BEVEL: BV-VP-FOCUS-AS begin */
+  if ((kernel_data.integrator.pad1 & BEVEL_INTEGRATOR_FLAG_VP_FOCUS_AS) != 0) {
+    desc.vp_focus_as = 1;
+    const int cam_w = (int)kernel_data.cam.width;
+    const int cam_h = (int)kernel_data.cam.height;
+    if (cam_w > 0 && cam_h > 0 && sx >= 0 && sy >= 0 && (sx + sw) <= cam_w && (sy + sh) <= cam_h) {
+      desc.vp_focus_full_x = 0;
+      desc.vp_focus_full_y = 0;
+      desc.vp_focus_full_width = cam_w;
+      desc.vp_focus_full_height = cam_h;
+    }
+    else {
+      desc.vp_focus_full_x = sx;
+      desc.vp_focus_full_y = sy;
+      desc.vp_focus_full_width = sw;
+      desc.vp_focus_full_height = sh;
+    }
+  }
+  /* BEVEL: BV-VP-FOCUS-AS end */
+
+  return bevel_as_convergence_check_buffer(
+      desc, render_buffer, x, y, sx, sy, sw, sh, threshold, reset, offset, stride);
+}
+/* BEVEL: BV-PERCEPTUAL-AS end */
+#endif
+
 ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          ccl_global float *render_buffer,
                                                          const int x,
@@ -35,6 +112,14 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          const int offset,
                                                          const int stride)
 {
+#if defined(__KERNEL_GPU__) && defined(__BEVEL_PERCEPTUAL_AS__)
+  /* BEVEL: BV-PERCEPTUAL-AS begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS) != 0ULL) {
+    return bevel_film_adaptive_sampling_convergence_check(
+        kg, render_buffer, x, y, x, y, 1, 1, threshold, reset, offset, stride);
+  }
+  /* BEVEL: BV-PERCEPTUAL-AS end */
+#endif
   kernel_assert(kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED);
   kernel_assert(kernel_data.film.pass_sample_count != PASS_UNUSED);
 

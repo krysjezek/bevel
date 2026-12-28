@@ -77,6 +77,20 @@ class TileManager {
     return overscan_;
   }
 
+  /* BEVEL: BV-B1-4 begin */
+  /* Pixels of the largest tile of the frame, overscan included (the path pool reserves the render
+   * buffer of the largest tile, not of the coming one). */
+  int64_t bevel_max_tile_pixels() const
+  {
+    const int64_t tile_width = int64_t(tile_size_.x) + 2 * overscan_;
+    const int64_t tile_height = int64_t(tile_size_.y) + 2 * overscan_;
+    const int64_t width = (tile_width < buffer_params_.width) ? tile_width : buffer_params_.width;
+    const int64_t height = (tile_height < buffer_params_.height) ? tile_height :
+                                                                   buffer_params_.height;
+    return (width > 0 && height > 0) ? width * height : 0;
+  }
+  /* BEVEL: BV-B1-4 end */
+
   bool next();
   bool done();
 
@@ -177,5 +191,42 @@ class TileManager {
     int num_tiles_written = 0;
   } write_state_;
 };
+
+/* BEVEL: BV-B3-4 begin */
+/* Scanline FLOAT image specification of a full-buffer file with the channels and the buffer, pass
+ * and denoise metadata exactly as `TileManager` writes them, so the file can be read back with
+ * `read_full_buffer_from_disk`. */
+bool bevel_full_buffer_image_spec(ImageSpec *image_spec,
+                                  const BufferParams &buffer_params,
+                                  const DenoiseParams &denoise_params);
+/* BEVEL: BV-B3-4 end */
+
+/* BEVEL: BV-B5-7 begin */
+/* Channels [chbegin, chend) of `subimage` as FLOAT, whatever the reading thread's float mode and
+ * whichever threads OIIO decodes on: HALF channels are read as stored and converted with Cycles'
+ * `half_to_float`, which keeps half subnormals (OpenEXR's own conversion flushes them to zero on a
+ * thread with denormals-are-zero, so a decode split over OIIO's pool would depend on scheduling),
+ * and half Inf / NaN exactly. Scanline files are converted in strips of rows.
+ * `decode_threads` > 0 caps OIIO's threads for this read; -1 (the default) applies the calling
+ * thread's record decode cap (`bevel_temporal_record_decode_threads`: the temporal overlap
+ * worker's, 0 elsewhere). */
+bool bevel_read_image_exact(ImageInput *in,
+                            int subimage,
+                            int chbegin,
+                            int chend,
+                            float *pixels,
+                            int decode_threads = -1);
+
+/* `TileManager::read_full_buffer_from_disk` with `bevel_read_image_exact`: the temporal records'
+ * reader (the stock reader stays as it is for stock renders). */
+bool bevel_read_full_buffer_from_disk(const string_view filename,
+                                      RenderBuffers *buffers,
+                                      DenoiseParams *denoise_params,
+                                      int decode_threads = -1);
+
+/* The decode threads the last `bevel_read_image_exact` on the calling thread applied (0: OIIO's
+ * default). For tests. */
+int bevel_read_image_exact_threads();
+/* BEVEL: BV-B5-7 end */
 
 CCL_NAMESPACE_END

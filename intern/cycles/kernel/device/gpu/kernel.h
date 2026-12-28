@@ -57,6 +57,23 @@
  * Integrator.
  */
 
+#ifdef __BEVEL_COMPACT_ASYNC__
+/* BEVEL: BV-PATH-POOL-SLIM begin */
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_reset, const int num_states, const int num_shadow_states)
+{
+  const int state = ccl_gpu_global_id_x();
+
+  if (state < num_states) {
+    INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+  }
+  if (state < num_shadow_states) {
+    INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+  }
+}
+ccl_gpu_kernel_postfix
+/* BEVEL: BV-PATH-POOL-SLIM end */
+#else
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_reset, const int num_states)
 {
@@ -68,8 +85,17 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   }
 }
 ccl_gpu_kernel_postfix
+#endif
 
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: Phase 13 begin */
+/* Allow `init_from_camera` (~68 regs/thr) to pack 7 blocks/SM (896 thr/SM) instead of the
+ * default (384, 168) launch bounds (2 blocks/SM = 768 thr/SM, +16.7% occupancy). */
+ccl_gpu_kernel_threads(128)
+/* BEVEL: Phase 13 end */
+#else
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+#endif
     ccl_gpu_kernel_signature(integrator_init_from_camera,
                              ccl_global KernelWorkTile *tiles,
                              const int num_tiles,
@@ -147,6 +173,24 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
 }
 ccl_gpu_kernel_postfix
 
+/* BEVEL: BV-P2B-1 begin */
+/* Fallback launch-bound macros for stock CUDA, HIP, Metal, and oneAPI builds so only the Bevel
+ * CUDA kernel variant (`__KERNEL_BEVEL_VARIANT__` in `cuda/config.h`) overrides per-kernel bounds.
+ */
+#ifndef BEVEL_INTERSECT_BLOCK_THREADS
+#  define BEVEL_INTERSECT_BLOCK_THREADS GPU_KERNEL_BLOCK_NUM_THREADS
+#endif
+#ifndef BEVEL_INTERSECT_MAX_REGISTERS
+#  define BEVEL_INTERSECT_MAX_REGISTERS GPU_KERNEL_MAX_REGISTERS
+#endif
+#ifndef BEVEL_SHADE_SURFACE_BLOCK_THREADS
+#  define BEVEL_SHADE_SURFACE_BLOCK_THREADS GPU_KERNEL_BLOCK_NUM_THREADS
+#endif
+#ifndef BEVEL_SHADE_SURFACE_MAX_REGISTERS
+#  define BEVEL_SHADE_SURFACE_MAX_REGISTERS GPU_KERNEL_MAX_REGISTERS
+#endif
+/* BEVEL: BV-P2B-1 end */
+
 #if !defined(__KERNEL_HIPRT__)
 
 /* Intersection kernels need access to the kernel handler for specialization constants to work
@@ -155,7 +199,7 @@ ccl_gpu_kernel_postfix
 #    include "kernel/device/oneapi/context_intersect_begin.h"
 #  endif
 
-ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+ccl_gpu_kernel(BEVEL_INTERSECT_BLOCK_THREADS, BEVEL_INTERSECT_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_intersect_closest,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
@@ -170,7 +214,25 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
 }
 ccl_gpu_kernel_postfix
 
-ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+#ifdef __BEVEL_SHADOW_DIRECT__
+/* BEVEL: BV-SHADOW-DIRECT begin */
+ccl_gpu_kernel(BEVEL_INTERSECT_BLOCK_THREADS, BEVEL_INTERSECT_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_intersect_shadow,
+                             const ccl_global int *path_index_array,
+                             const int work_size,
+                             ccl_global float *render_buffer)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_intersect_shadow(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+/* BEVEL: BV-SHADOW-DIRECT end */
+#else
+ccl_gpu_kernel(BEVEL_INTERSECT_BLOCK_THREADS, BEVEL_INTERSECT_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_intersect_shadow,
                              const ccl_global int *path_index_array,
                              const int work_size)
@@ -183,6 +245,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   }
 }
 ccl_gpu_kernel_postfix
+#endif
 
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_intersect_subsurface,
@@ -310,7 +373,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
 }
 ccl_gpu_kernel_postfix
 
-ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+ccl_gpu_kernel(BEVEL_SHADE_SURFACE_BLOCK_THREADS, BEVEL_SHADE_SURFACE_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_shade_surface,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
@@ -337,7 +400,7 @@ constant int __dummy_constant [[function_constant(Kernel_DummyConstant)]];
 #    include "kernel/device/oneapi/context_intersect_begin.h"
 #  endif
 
-ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+ccl_gpu_kernel(BEVEL_SHADE_SURFACE_BLOCK_THREADS, BEVEL_SHADE_SURFACE_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_shade_surface_raytrace,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
@@ -617,6 +680,33 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
 }
 ccl_gpu_kernel_postfix
 
+#ifdef __BEVEL_COMPACT_ASYNC__
+/* BEVEL: BV-WAVEFRONT-SLIM begin */
+ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
+    ccl_gpu_kernel_signature(integrator_compact_states,
+                             const ccl_global int *active_terminated_states,
+                             const int active_states_offset,
+                             const int terminated_states_offset,
+                             const int work_size,
+                             const ccl_global int *num_compact_paths)
+{
+  const int global_index = ccl_gpu_global_id_x();
+  const int num_states = (num_compact_paths != nullptr) ? *num_compact_paths : work_size;
+
+  if (global_index >= num_states) {
+    return;
+  }
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int from_state = active_terminated_states[active_states_offset + global_index];
+    const int to_state = active_terminated_states[terminated_states_offset + global_index];
+
+    ccl_gpu_kernel_call(integrator_state_move(nullptr, to_state, from_state));
+  }
+}
+ccl_gpu_kernel_postfix
+/* BEVEL: BV-WAVEFRONT-SLIM end */
+#else
 ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
     ccl_gpu_kernel_signature(integrator_compact_states,
                              const ccl_global int *active_terminated_states,
@@ -634,6 +724,7 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
   }
 }
 ccl_gpu_kernel_postfix
+#endif
 
 ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
     ccl_gpu_kernel_signature(integrator_compact_shadow_paths_array,
@@ -651,6 +742,33 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
 }
 ccl_gpu_kernel_postfix
 
+#ifdef __BEVEL_COMPACT_ASYNC__
+/* BEVEL: BV-WAVEFRONT-SLIM begin */
+ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
+    ccl_gpu_kernel_signature(integrator_compact_shadow_states,
+                             const ccl_global int *active_terminated_states,
+                             const int active_states_offset,
+                             const int terminated_states_offset,
+                             const int work_size,
+                             const ccl_global int *num_compact_paths)
+{
+  const int global_index = ccl_gpu_global_id_x();
+  const int num_states = (num_compact_paths != nullptr) ? *num_compact_paths : work_size;
+
+  if (global_index >= num_states) {
+    return;
+  }
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int from_state = active_terminated_states[active_states_offset + global_index];
+    const int to_state = active_terminated_states[terminated_states_offset + global_index];
+
+    ccl_gpu_kernel_call(integrator_shadow_state_move(nullptr, to_state, from_state));
+  }
+}
+ccl_gpu_kernel_postfix
+/* BEVEL: BV-WAVEFRONT-SLIM end */
+#else
 ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
     ccl_gpu_kernel_signature(integrator_compact_shadow_states,
                              const ccl_global int *active_terminated_states,
@@ -668,6 +786,7 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
   }
 }
 ccl_gpu_kernel_postfix
+#endif
 
 ccl_gpu_kernel_threads(GPU_PARALLEL_PREFIX_SUM_DEFAULT_BLOCK_SIZE) ccl_gpu_kernel_signature(
     prefix_sum, ccl_global int *counter, ccl_global int *prefix_sum, const int num_values)
@@ -701,8 +820,19 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   bool converged = true;
 
   if (x < sw && y < sh) {
-    converged = ccl_gpu_kernel_call(film_adaptive_sampling_convergence_check(
-        nullptr, render_buffer, sx + x, sy + y, threshold, reset, offset, stride));
+#ifdef __BEVEL_PERCEPTUAL_AS__
+    /* BEVEL: BV-PERCEPTUAL-AS begin */
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS) != 0ULL) {
+      converged = ccl_gpu_kernel_call(bevel_film_adaptive_sampling_convergence_check(
+          nullptr, render_buffer, sx + x, sy + y, sx, sy, sw, sh, threshold, reset, offset, stride));
+    }
+    else
+    /* BEVEL: BV-PERCEPTUAL-AS end */
+#endif
+    {
+      converged = ccl_gpu_kernel_call(film_adaptive_sampling_convergence_check(
+          nullptr, render_buffer, sx + x, sy + y, threshold, reset, offset, stride));
+    }
   }
 
 #ifdef __KERNEL_ONEAPI__
@@ -1529,3 +1659,19 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   }
 }
 ccl_gpu_kernel_postfix
+
+/* BEVEL: BV-B10-2 begin */
+/* Fast Cut-Out Shadows bake kernels: compiled only into the Bevel kernel variant. */
+#ifdef __BEVEL_CUTOUT__
+#  include "kernel/device/gpu/bevel_cutout_kernels.h"
+#endif
+/* BEVEL: BV-B10-2 end */
+
+/* BEVEL: Phase 7B begin */
+/* GPU-resident Smart Upscale (Anti-Ringed Lanczos-3 + AMD FidelityFX FSR 1.0 RCAS) kernels:
+ * compiled only into the Bevel GPU kernel variant (`kernel_bevel_sm_XX`), leaving stock GPU
+ * modules byte-identical. */
+#if defined(__KERNEL_BEVEL_VARIANT__) && !defined(__KERNEL_OPTIX__)
+#  include "kernel/film/bevel_smart_upscale.h"
+#endif
+/* BEVEL: Phase 7B end */

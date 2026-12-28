@@ -5,7 +5,15 @@
 #pragma once
 
 #include "kernel/closure/volume.h"
+#if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-VOL-FAST begin */
+#  include "kernel/bevel_shader_flags.h"
+/* BEVEL: BV-VOL-FAST end */
+#endif
 
+/* BEVEL: BV-B2-1 begin */
+#include "kernel/film/bevel_denoising_passes.h"
+/* BEVEL: BV-B2-1 end */
 #include "kernel/film/denoising_passes.h"
 #include "kernel/film/light_passes.h"
 
@@ -20,6 +28,11 @@
 
 #include "kernel/light/light.h"
 #include "kernel/light/sample.h"
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+#  include "kernel/light/bevel_lt04.h"
+/* BEVEL: BV-LT04 end */
+#endif
 
 #include "kernel/geom/shader_data.h"
 
@@ -687,6 +700,221 @@ ccl_device Spectrum volume_transmittance(KernelGlobals kg,
   return T_k + (T_j_1 - T_j) / pmf;
 }
 
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+/* Coarser shadow octree advancement (optical depth >= 2.0 instead of 1.0) for fast volume shadow
+ * marches. */
+ccl_device_inline bool bevel_volume_octree_advance_shadow_fast(
+    KernelGlobals kg,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const IntegratorShadowState state,
+    ccl_private RNGState *rng_state,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag,
+    ccl_private OctreeTracing &octree)
+{
+  rng_state->rng_offset += PRNG_BOUNCE_NUM;
+
+  Extrema<float> sigma = octree.t.is_empty() ? Extrema<float>(FLT_MAX, -FLT_MAX) : octree.sigma;
+  const float tmin = octree.t.min;
+
+  while (octree.t.is_empty() || sigma.range() * octree.t.length() < 2.0f) {
+    if (!volume_octree_advance<true>(
+            kg, ray, sd, state, rng_state, path_visibility, path_flag, octree))
+    {
+      return !octree.t.is_empty();
+    }
+
+    octree.sigma = sigma = merge(sigma, octree.sigma);
+    octree.t.min = tmin;
+  }
+
+  return true;
+}
+
+/* Fast N=1 stratified jittered Beer-Lambert transmittance over `[t.min, t.max]`, avoiding the
+ * multi-order Misso telescoping expansion (up to 16x shader evaluations per segment) on shadow
+ * rays and indirect equiangular volume rays. */
+template<const bool shadow, typename IntegratorGenericState>
+ccl_device_inline Spectrum bevel_volume_transmittance_fast(
+    KernelGlobals kg,
+    IntegratorGenericState state,
+    const ccl_private Ray *ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const float sigma_c,
+    const Interval<float> t,
+    const ccl_private RNGState *rng_state,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag,
+    const int max_steps,
+    ccl_private int *ccl_restrict steps_taken)
+{
+  const float ray_length = t.length();
+  if (!(ray_length > 0.0f) || max_steps <= 0) {
+    return one_spectrum();
+  }
+
+  const int k = bevel_volume_fast_transmittance_steps(sigma_c, ray_length, max_steps);
+  const float shade_offset = path_state_rng_1D(kg, rng_state, PRNG_VOLUME_SHADE_OFFSET);
+  const float step_size = ray_length / float(k);
+
+  Spectrum tau_k = zero_spectrum();
+  for (int i = 0; i < k; i++) {
+    const float shade_t = min(t.max, t.min + (shade_offset + float(i)) * step_size);
+    sd->P = ray->P + ray->D * shade_t;
+    tau_k += volume_shader_eval_extinction<shadow>(kg, state, sd, path_visibility, path_flag);
+    if (sd->runtime_flag & SR_CACHE_MISS) {
+      return one_spectrum();
+    }
+  }
+
+  *steps_taken += k;
+  return is_zero(tau_k) ? one_spectrum() : exp(-tau_k * step_size);
+}
+
+/* Fast heterogeneous volume shadow march for null-scattering volumes:
+ * - 2x coarser octree optical-depth grouping + N=1 jittered Beer-Lambert transmittance,
+ * - Capped at `BEVEL_VOLUME_SHADOW_MAX_STEPS` (64) with a 1-sample tail if reached,
+ * - Unbiased early Russian Roulette once cumulative transmittance drops below 0.02. */
+bevel_turbo_func void bevel_volume_shadow_null_scattering(
+    KernelGlobals kg,
+    IntegratorShadowState state,
+    ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    ccl_private Spectrum *ccl_restrict throughput,
+    ccl_private bool *ccl_restrict handled)
+{
+  *handled = true;
+
+  RNGState rng_state;
+  shadow_path_state_rng_load(state, &rng_state);
+
+  sd->lcg_state = lcg_state_init(
+      rng_state.rng_pixel, rng_state.rng_offset, rng_state.sample, 0xd9111870);
+
+  path_state_rng_scramble(&rng_state, 0x8647ace4);
+
+  OctreeTracing octree(ray->tmin);
+  const PathRayVisibility path_visibility = PATH_RAY_VISIBILITY_SHADOW;
+  const uint32_t path_flag = PATH_RAY_FLAG_NONE;
+  if (!volume_octree_setup<true>(
+          kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+  {
+    return;
+  }
+
+  const int max_steps = BEVEL_VOLUME_SHADOW_MAX_STEPS;
+  int steps_taken = 0;
+  Spectrum trans = one_spectrum();
+
+  while (steps_taken < max_steps &&
+         bevel_volume_octree_advance_shadow_fast(
+             kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+  {
+    const float sigma = octree.sigma.range();
+    const int remaining = max_steps - steps_taken;
+    trans *= bevel_volume_transmittance_fast<true>(kg,
+                                                   state,
+                                                   ray,
+                                                   sd,
+                                                   sigma,
+                                                   octree.t,
+                                                   &rng_state,
+                                                   path_visibility,
+                                                   path_flag,
+                                                   remaining,
+                                                   &steps_taken);
+
+    if (sd->runtime_flag & SR_CACHE_MISS) {
+      return;
+    }
+
+    const float max_trans = reduce_max(fabs(trans));
+    if (max_trans < VOLUME_THROUGHPUT_EPSILON ||
+        reduce_max(fabs((*throughput) * trans)) < VOLUME_THROUGHPUT_EPSILON)
+    {
+      *throughput = zero_spectrum();
+      return;
+    }
+
+    const float rr_prob = bevel_volume_shadow_rr_probability(max_trans);
+    if (rr_prob < 1.0f) {
+      const float xi = path_state_rng_1D(kg, &rng_state, BEVEL_PRNG_VOLUME_SHADOW_RR);
+      if (!(rr_prob > 0.0f) || xi >= rr_prob) {
+        *throughput = zero_spectrum();
+        return;
+      }
+      trans /= rr_prob;
+    }
+
+    octree.t.min = octree.t.max;
+  }
+
+  if (steps_taken >= max_steps && octree.t.max < ray->tmax) {
+    const Interval<float> tail = {octree.t.max, ray->tmax};
+    int tail_steps = 0;
+    trans *= bevel_volume_transmittance_fast<true>(
+        kg, state, ray, sd, 0.0f, tail, &rng_state, path_visibility, path_flag, 1, &tail_steps);
+    if (sd->runtime_flag & SR_CACHE_MISS) {
+      return;
+    }
+  }
+
+  *throughput *= trans;
+}
+/* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
+
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-VOL-FAST begin */
+/* Closed-form homogeneous volume shadow extinction evaluation from `KernelShader::pad2/pad3`.
+ * Walks the active shadow volume stack, skips shadow-invisible objects, checks homogeneity and
+ * packed constant extinction (with no LightPath dependency), and sums
+ * `sigma_t * object_volume_density`. Returns true iff every entry resolved without SVM. */
+ccl_device_inline bool bevel_volume_shadow_eval_const_extinction(
+    KernelGlobals kg,
+    IntegratorShadowState state,
+    ccl_private float3 *ccl_restrict r_sigma_t)
+{
+  float3 sigma_t = zero_float3();
+
+  for (int i = 0;; i++) {
+    const VolumeStack entry = volume_stack_read<true>(state, i);
+    if (entry.shader == SHADER_NONE) {
+      *r_sigma_t = sigma_t;
+      return true;
+    }
+
+    if (entry.object != OBJECT_NONE) {
+      if (!(kernel_data_fetch(objects, entry.object).visibility & PATH_RAY_VISIBILITY_SHADOW)) {
+        continue;
+      }
+    }
+
+    if (!volume_is_homogeneous(kg, entry)) {
+      return false;
+    }
+
+    const int shader_idx = entry.shader & SHADER_MASK;
+    if (kernel_data_fetch(shaders, shader_idx).flags & SD_HAS_LIGHT_PATH_NODE) {
+      return false;
+    }
+
+    const uint16_t bevel_flags = bevel_shader_unpack_flags(
+        static_cast<uint32_t>(kernel_data_fetch(shaders, shader_idx).pad2));
+    if ((bevel_flags & BEVEL_SHADER_FLAG_CONST_VOL_EXTINCTION_MASK) == 0u) {
+      return false;
+    }
+
+    const float3 entry_sigma_t = bevel_vol_unpack_extinction(
+        bevel_flags, kernel_data_fetch(shaders, shader_idx).pad3);
+    sigma_t += entry_sigma_t * object_volume_density(kg, entry.object);
+  }
+}
+/* BEVEL: BV-VOL-FAST end */
+#  endif
+
 /* Compute the volumetric transmittance of the segment [ray->tmin, ray->tmax],
  * used for the shadow ray throughput. */
 ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
@@ -703,6 +931,18 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
     }
     return;
   }
+
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT) {
+    bool bevel_handled = false;
+    bevel_volume_shadow_null_scattering(kg, state, ray, sd, throughput, &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
 
   /* Load random number state. */
   RNGState rng_state;
@@ -1897,6 +2137,215 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   volume_equiangular_direct_scatter(kg, state, ray, sd, vstate, result);
 }
 
+#  ifdef __BEVEL_FAST_VOLUME_INDIRECT__
+/* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+/* Fast N=1 equiangular transmittance for indirect volume bounces (`bounce >= 1`). */
+ccl_device_inline void bevel_volume_equiangular_transmittance_fast(
+    KernelGlobals kg,
+    const IntegratorState state,
+    const ccl_private Ray *ccl_restrict ray,
+    const ccl_private Extrema<float> &sigma,
+    const ccl_private Interval<float> &interval,
+    ccl_private ShaderData *ccl_restrict sd,
+    const ccl_private RNGState *rng_state,
+    const ccl_private VolumeIntegrateState &ccl_restrict vstate,
+    ccl_private VolumeIntegrateResult &ccl_restrict result,
+    const int max_steps)
+{
+  if (vstate.direct_sample_method != VOLUME_SAMPLE_EQUIANGULAR || vstate.use_mis ||
+      result.direct_scatter)
+  {
+    return;
+  }
+
+  Interval<float> t;
+  if (interval.contains(result.direct_t)) {
+    t = {interval.min, result.direct_t};
+    result.direct_scatter = true;
+  }
+  else {
+    t = interval;
+  }
+
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  int steps_taken = 0;
+  result.direct_throughput *= bevel_volume_transmittance_fast<false>(kg,
+                                                                     state,
+                                                                     ray,
+                                                                     sd,
+                                                                     sigma.range(),
+                                                                     t,
+                                                                     rng_state,
+                                                                     path_visibility,
+                                                                     path_flag,
+                                                                     max_steps,
+                                                                     &steps_taken);
+}
+
+/* Indirect null-scattering step advance capped at `max_steps` (64 at bounce 1, 32 at bounce >= 2).
+ * Keeps `octree.sigma.max` strictly valid for unbiased null-scattering collision sampling. */
+ccl_device_inline bool bevel_volume_integrate_advance_indirect(
+    KernelGlobals kg,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const IntegratorState state,
+    ccl_private RNGState *rng_state,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag,
+    ccl_private OctreeTracing &octree,
+    ccl_private VolumeIntegrateState &vstate,
+    ccl_private VolumeIntegrateResult &result,
+    const int max_steps)
+{
+  if (vstate.step++ >= max_steps) {
+    return false;
+  }
+
+  float residual_optical_depth;
+  vstate.rscatter = path_state_rng_1D(kg, rng_state, PRNG_VOLUME_SCATTER_DISTANCE);
+  const bool equiangular = (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) &&
+                           vstate.use_mis;
+
+  while (
+      volume_indirect_scatter_advance(octree, equiangular, residual_optical_depth, vstate, result))
+  {
+    if (!volume_octree_advance<false>(
+            kg, ray, sd, state, rng_state, path_visibility, path_flag, octree))
+    {
+      return false;
+    }
+
+    vstate.optical_depth += octree.sigma.max * octree.t.length();
+    vstate.t = octree.t.min;
+    bevel_volume_equiangular_transmittance_fast(
+        kg, state, ray, octree.sigma, octree.t, sd, rng_state, vstate, result, max_steps);
+    if (sd->runtime_flag & SR_CACHE_MISS) {
+      return false;
+    }
+
+    vstate.rscatter = saturatef(1.0f - (1.0f - vstate.rscatter) * expf(residual_optical_depth));
+  }
+
+  rng_state->rng_offset += PRNG_BOUNCE_NUM;
+
+  return true;
+}
+
+/* Unbiased early Russian Roulette for indirect heterogeneous null-scattering rays (`bounce >= 1`).
+ * Runs even before a scatter event is recorded (when `reservoir.is_empty()`), terminating
+ * low-throughput absorbing/multi-scatter walks early while scaling surviving throughput by 1 / p.
+ * Returns true if the walk terminated. */
+ccl_device_inline bool bevel_volume_indirect_rr_termination(
+    const int bounce,
+    ccl_private VolumeSampleReservoir &reservoir,
+    ccl_private VolumeIntegrateResult &ccl_restrict result,
+    const ccl_private VolumeIntegrateState &ccl_restrict vstate)
+{
+  if (result.direct_scatter && result.indirect_scatter) {
+    return true;
+  }
+
+  /* When equiangular sampling without MIS has not yet reached `direct_t`, `direct_throughput` is
+   * accumulated independently of `indirect_throughput`; wait until `direct_scatter` is reached. */
+  const bool independent_equiangular =
+      (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) && !vstate.use_mis &&
+      !result.direct_scatter;
+  if (independent_equiangular) {
+    return false;
+  }
+
+  const float max_tp = reduce_max(fabs(result.indirect_throughput));
+  const float p = bevel_volume_indirect_rr_probability(max_tp, bounce);
+  if (p >= 1.0f) {
+    return false;
+  }
+
+  if (!(p > 0.0f) || reservoir.rand >= p) {
+    result.indirect_throughput = zero_spectrum();
+    if (vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE ||
+        (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR && vstate.use_mis &&
+         !result.direct_scatter))
+    {
+      result.direct_throughput = zero_spectrum();
+    }
+    return true;
+  }
+
+  reservoir.rand = saturatef(reservoir.rand / p);
+  result.indirect_throughput /= p;
+  return false;
+}
+
+/* Fast indirect heterogeneous volume integration (`bounce >= 1`) for null-scattering volumes.
+ * Primary rays (`bounce == 0`) always take verbatim stock `volume_integrate_heterogeneous`. */
+bevel_turbo_func void bevel_volume_integrate_heterogeneous_indirect(
+    KernelGlobals kg,
+    const IntegratorState state,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    RNGState rng_state,
+    ccl_private VolumeIntegrateState &vstate,
+    ccl_private VolumeIntegrateResult &result)
+{
+  OctreeTracing octree(ray->tmin);
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if (!volume_octree_setup<false>(
+          kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+  {
+    return;
+  }
+
+  vstate.optical_depth = octree.sigma.max * octree.t.length();
+
+  VolumeSampleReservoir reservoir = path_state_rng_1D(kg, &rng_state, PRNG_VOLUME_RESERVOIR);
+
+  path_state_rng_scramble(&rng_state, 0xe35fad82);
+
+  const int bounce = INTEGRATOR_STATE(state, path, bounce);
+  const int max_steps = bevel_volume_indirect_max_steps(bounce);
+
+  bevel_volume_equiangular_transmittance_fast(
+      kg, state, ray, octree.sigma, octree.t, sd, &rng_state, vstate, result, max_steps);
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+
+  while (bevel_volume_integrate_advance_indirect(kg,
+                                                 ray,
+                                                 sd,
+                                                 state,
+                                                 &rng_state,
+                                                 path_visibility,
+                                                 path_flag,
+                                                 octree,
+                                                 vstate,
+                                                 result,
+                                                 max_steps))
+  {
+    if (bevel_volume_indirect_rr_termination(bounce, reservoir, result, vstate)) {
+      break;
+    }
+
+    const float sigma_max = octree.sigma.max * vstate.majorant_scale;
+    volume_integrate_step_scattering(kg, state, ray, sigma_max, sd, vstate, result, reservoir);
+
+    if (volume_integrate_should_stop(result)) {
+      break;
+    }
+  }
+
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+
+  volume_distance_sampling_finalize(kg, state, ray, sd, vstate, result, reservoir);
+  volume_equiangular_direct_scatter(kg, state, ray, sd, vstate, result);
+}
+/* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
+
 /* Path tracing: sample point on light using equiangular sampling. */
 ccl_device_forceinline bool integrate_volume_sample_direct_light(
     KernelGlobals kg,
@@ -1992,6 +2441,15 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
     volume_integrate_homogeneous(
         kg, state, ray, sd, rng_state, render_buffer, vstate, equiangular_coeffs.t_range, result);
   }
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+  else if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT) &&
+           INTEGRATOR_STATE(state, path, bounce) >= 1)
+  {
+    bevel_volume_integrate_heterogeneous_indirect(kg, state, ray, sd, *rng_state, vstate, result);
+  }
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
   else {
     volume_integrate_heterogeneous(kg, state, ray, sd, *rng_state, render_buffer, vstate, result);
   }
@@ -2013,8 +2471,21 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
 #  ifdef __DENOISING_FEATURES__
   /* Write denoising features. */
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
-    film_write_denoising_features_volume(
-        kg, state, vstate.albedo, result.indirect_scatter, render_buffer);
+    /* BEVEL: BV-B2-1 begin */
+    /* The first hit captured the whole normal: no view-direction normal on top of it.
+     * The path bit is only tested when the Bevel writer is on (Stock mode reads no extra state). */
+    if ((kernel_data.film.denoising_pass_options_flag & DENOISING_PASS_BEVEL_BUMP_NORMAL) &&
+        (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_BEVEL_DENOISING_NORMAL_DONE))
+    {
+      bevel_film_write_denoising_features_volume(
+          kg, state, vstate.albedo, result.indirect_scatter, render_buffer);
+    }
+    else
+    /* BEVEL: BV-B2-1 end */
+    {
+      film_write_denoising_features_volume(
+          kg, state, vstate.albedo, result.indirect_scatter, render_buffer);
+    }
   }
 #  endif /* __DENOISING_FEATURES__ */
 
@@ -2108,6 +2579,23 @@ ccl_device_inline bool volume_ray_marching_advance(const int step,
   return step < vstep.max_steps;
 }
 
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+bevel_turbo_func void bevel_volume_ray_marching_step_shadow(ccl_private float *ccl_restrict
+                                                                step_size)
+{
+  *step_size = bevel_volume_ray_marching_escalate_step(*step_size, true, 0);
+}
+
+bevel_turbo_func void bevel_volume_ray_marching_step_indirect(const int bounce,
+                                                              ccl_private float *ccl_restrict
+                                                                  step_size)
+{
+  *step_size = bevel_volume_ray_marching_escalate_step(*step_size, false, bounce);
+}
+/* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
+
 ccl_device void volume_shadow_ray_marching(KernelGlobals kg,
                                            IntegratorShadowState state,
                                            ccl_private Ray *ccl_restrict ray,
@@ -2126,8 +2614,16 @@ ccl_device void volume_shadow_ray_marching(KernelGlobals kg,
   Spectrum tp = *throughput;
 
   /* Prepare for stepping. */
+  float step_size = object_step_size;
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT) {
+    bevel_volume_ray_marching_step_shadow(&step_size);
+  }
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
   VolumeStep vstep;
-  volume_step_init<true>(kg, &rng_state, object_step_size, ray->tmin, ray->tmax, &vstep);
+  volume_step_init<true>(kg, &rng_state, step_size, ray->tmin, ray->tmax, &vstep);
 
   /* compute extinction at the start */
   Spectrum sum = zero_spectrum();
@@ -2441,8 +2937,21 @@ ccl_device_forceinline void volume_integrate_ray_marching(
 #  ifdef __DENOISING_FEATURES__
   /* Write denoising features. */
   if (write_denoising_features) {
-    film_write_denoising_features_volume(
-        kg, state, accum_albedo, result.indirect_scatter, render_buffer);
+    /* BEVEL: BV-B2-1 begin */
+    /* The first hit captured the whole normal: no view-direction normal on top of it.
+     * The path bit is only tested when the Bevel writer is on (Stock mode reads no extra state). */
+    if ((kernel_data.film.denoising_pass_options_flag & DENOISING_PASS_BEVEL_BUMP_NORMAL) &&
+        (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_BEVEL_DENOISING_NORMAL_DONE))
+    {
+      bevel_film_write_denoising_features_volume(
+          kg, state, accum_albedo, result.indirect_scatter, render_buffer);
+    }
+    else
+    /* BEVEL: BV-B2-1 end */
+    {
+      film_write_denoising_features_volume(
+          kg, state, accum_albedo, result.indirect_scatter, render_buffer);
+    }
   }
 #  endif /* __DENOISING_FEATURES__ */
 }
@@ -2510,7 +3019,37 @@ ccl_device_forceinline void integrate_volume_direct_light(
   const float mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, phase_pdf);
   bsdf_eval_mul(&phase_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
 
+#  ifdef __BEVEL_LT04__
+  /* BEVEL: BV-LT04 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL)) {
+    bevel_lt04_scale_volume_eval_cold(kg, &ls, &phase_eval);
+  }
+  /* BEVEL: BV-LT04 end */
+#  endif
+
   /* Path termination for constant light shader. */
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-TURBO-TRANSPORT begin */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) {
+    if (is_constant_light_shader) {
+      bool bevel_terminate = false;
+      bevel_turbo_shadow_rr_bsdf(kg,
+                                 throughput,
+                                 INTEGRATOR_STATE(state, path, bounce),
+                                 rng_state,
+                                 &phase_eval,
+                                 &bevel_terminate);
+      if (bevel_terminate) {
+        return;
+      }
+    }
+    else if (bsdf_eval_is_zero(&phase_eval)) {
+      return;
+    }
+  }
+  else
+  /* BEVEL: BV-TURBO-TRANSPORT end */
+#  endif
   if (is_constant_light_shader && !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
     const float terminate = path_state_rng_light_termination(kg, rng_state);
     if (light_sample_terminate(kg, &phase_eval, terminate)) {
@@ -2883,7 +3422,14 @@ ccl_device VolumeIntegrateEvent volume_integrate(KernelGlobals kg,
     return VOLUME_PATH_ATTENUATED;
   }
 
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-VOL-FAST begin */
+  ShaderDataVolumeStorage sd_storage;
+  ccl_private ShaderData &sd = *AS_SHADER_DATA(&sd_storage);
+  /* BEVEL: BV-VOL-FAST end */
+#  else
   ShaderData sd;
+#  endif
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));
@@ -2921,7 +3467,14 @@ volume_integrate_ray_marching(KernelGlobals kg,
     return VOLUME_PATH_ATTENUATED;
   }
 
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-VOL-FAST begin */
+  ShaderDataVolumeStorage sd_storage;
+  ccl_private ShaderData &sd = *AS_SHADER_DATA(&sd_storage);
+  /* BEVEL: BV-VOL-FAST end */
+#  else
   ShaderData sd;
+#  endif
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));
@@ -2939,7 +3492,14 @@ volume_integrate_ray_marching(KernelGlobals kg,
   /* TODO: expensive to zero closures? */
   VolumeIntegrateResult result = {};
 
-  const float step_size = volume_stack_step_size<false>(kg, state);
+  float step_size = volume_stack_step_size<false>(kg, state);
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT begin */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT) {
+    bevel_volume_ray_marching_step_indirect(INTEGRATOR_STATE(state, path, bounce), &step_size);
+  }
+  /* BEVEL: BV-FAST-VOLUME-INDIRECT end */
+#  endif
   volume_integrate_ray_marching(
       kg, state, ray, &sd, &rng_state, render_buffer, step_size, &ls, result);
 

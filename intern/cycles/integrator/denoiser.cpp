@@ -7,6 +7,9 @@
 #include "device/device.h"
 
 #include "integrator/denoiser_dlss.h"
+/* BEVEL: BV-DN05 begin */
+#include "integrator/denoiser_metalfx.h"
+/* BEVEL: BV-DN05 end */
 #include "integrator/denoiser_oidn.h"
 #include "session/display_driver.h"
 #ifdef WITH_OPENIMAGEDENOISE
@@ -115,6 +118,20 @@ bool use_dlss_denoiser(Device *denoiser_device, const DenoiseParams &params)
 #endif
 }
 
+/* BEVEL: BV-DN05 begin */
+bool use_metalfx_denoiser(Device *denoiser_device, const DenoiseParams &params)
+{
+#ifdef WITH_METAL
+  return (params.type == DENOISER_METALFX &&
+          MetalFXDenoiser::is_device_supported(denoiser_device->info));
+#else
+  (void)denoiser_device;
+  (void)params;
+  return false;
+#endif
+}
+/* BEVEL: BV-DN05 end */
+
 DenoiseParams get_effective_denoise_params(Device *denoiser_device,
                                            Device *cpu_fallback_device,
                                            const DenoiseParams &params,
@@ -124,6 +141,39 @@ DenoiseParams get_effective_denoise_params(Device *denoiser_device,
   DCHECK(params.use);
 
   DenoiseParams effective_denoise_params = params;
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+  if (effective_denoise_params.type == DENOISER_NONE) {
+    effective_denoise_params.upscale_factor = 1.0f;
+  }
+  else if (effective_denoise_params.type == DENOISER_OPENIMAGEDENOISE) {
+    if (!(effective_denoise_params.upscale_factor >= 1.0f &&
+          effective_denoise_params.upscale_factor <= 2.0f))
+    {
+      LOG_INFO << "Bevel Smart Upscale (OIDN): unsupported upscale_factor "
+               << effective_denoise_params.upscale_factor << ", clamping to 1.0";
+      effective_denoise_params.upscale_factor = 1.0f;
+    }
+  }
+  else if (effective_denoise_params.type == DENOISER_OPTIX &&
+           effective_denoise_params.upscale_factor != 1.0f &&
+           effective_denoise_params.upscale_factor != 2.0f)
+  {
+    LOG_INFO << "Bevel OptiX UPSCALE2X: unsupported upscale_factor "
+             << effective_denoise_params.upscale_factor << ", clamping to 1.0";
+    effective_denoise_params.upscale_factor = 1.0f;
+  }
+  /* BEVEL: BV-DN05 begin */
+  else if (effective_denoise_params.type == DENOISER_METALFX &&
+           !(effective_denoise_params.upscale_factor >= 1.0f &&
+             effective_denoise_params.upscale_factor <= 3.0f))
+  {
+    LOG_INFO << "Bevel MetalFX: unsupported upscale_factor "
+             << effective_denoise_params.upscale_factor << ", clamping to 1.0";
+    effective_denoise_params.upscale_factor = 1.0f;
+  }
+  /* BEVEL: BV-DN05 end */
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
 
   single_denoiser_device = nullptr;
   if (is_single_device(denoiser_device)) {
@@ -145,7 +195,11 @@ DenoiseParams get_effective_denoise_params(Device *denoiser_device,
   if (is_cpu_denoiser_device == false) {
     if (use_optix_denoiser(single_denoiser_device, effective_denoise_params) ||
         use_gpu_oidn_denoiser(single_denoiser_device, effective_denoise_params) ||
-        use_dlss_denoiser(single_denoiser_device, effective_denoise_params))
+        use_dlss_denoiser(single_denoiser_device, effective_denoise_params) ||
+        /* BEVEL: BV-DN05 begin */
+        use_metalfx_denoiser(single_denoiser_device, effective_denoise_params)
+        /* BEVEL: BV-DN05 end */
+    )
     {
       /* Denoising parameters are correct and there is no need to fall back to CPU OIDN. */
       return effective_denoise_params;
@@ -155,7 +209,13 @@ DenoiseParams get_effective_denoise_params(Device *denoiser_device,
   /* Always fallback to OIDN on CPU. */
   effective_denoise_params.type = DENOISER_OPENIMAGEDENOISE;
   effective_denoise_params.use_gpu = false;
-  effective_denoise_params.upscale_factor = 1.0f;
+  /* BEVEL: BV-SMART-UPSCALE begin */
+  /* Keep OIDN Smart Upscale factor on CPU-only OIDN; clamp when falling back from another
+   * denoiser (e.g. OptiX or DLSS) to CPU OIDN. */
+  if (params.type != DENOISER_OPENIMAGEDENOISE) {
+    effective_denoise_params.upscale_factor = 1.0f;
+  }
+  /* BEVEL: BV-SMART-UPSCALE end */
 
   return effective_denoise_params;
 }
@@ -171,6 +231,16 @@ unique_ptr<Denoiser> Denoiser::create(Device *denoiser_device,
       denoiser_device, cpu_fallback_device, params, interop_device, single_denoiser_device);
 
   const bool is_cpu_denoiser_device = single_denoiser_device->info.type == DEVICE_CPU;
+  /* BEVEL: BV-PASS-FAST begin */
+  const bool will_use_gpu_oidn = !is_cpu_denoiser_device &&
+                                 use_gpu_oidn_denoiser(single_denoiser_device,
+                                                       effective_denoiser_params);
+  if (!will_use_gpu_oidn) {
+    /* Evict any cached persistent OIDN GPU device/filters before allocating another denoiser
+     * backend (OptiX, DLSS, MetalFX, or CPU OIDN) so VRAM is reclaimed immediately. */
+    Denoiser::bevel_clear_oidn_gpu_persistent_cache(false);
+  }
+  /* BEVEL: BV-PASS-FAST end */
   if (is_cpu_denoiser_device == false) {
 #ifdef WITH_OPTIX
     if (use_optix_denoiser(single_denoiser_device, effective_denoiser_params)) {
@@ -190,6 +260,14 @@ unique_ptr<Denoiser> Denoiser::create(Device *denoiser_device,
       return make_unique<DLSSDenoiser>(single_denoiser_device, effective_denoiser_params);
     }
 #endif
+
+/* BEVEL: BV-DN05 begin */
+#ifdef WITH_METAL
+    if (use_metalfx_denoiser(single_denoiser_device, effective_denoiser_params)) {
+      return make_unique<MetalFXDenoiser>(single_denoiser_device, effective_denoiser_params);
+    }
+#endif
+    /* BEVEL: BV-DN05 end */
   }
 
   if (!openimagedenoise_supported()) {
@@ -217,6 +295,12 @@ bool Denoiser::is_device_supported(DenoiserType type, const DeviceInfo &denoise_
     case DENOISER_DLSS:
       return DLSSDenoiser::is_device_supported(denoise_device_info);
 #endif
+/* BEVEL: BV-DN05 begin */
+#ifdef WITH_METAL
+    case DENOISER_METALFX:
+      return MetalFXDenoiser::is_device_supported(denoise_device_info);
+#endif
+    /* BEVEL: BV-DN05 end */
     default:
       return false;
   }
@@ -310,5 +394,16 @@ Device *Denoiser::get_denoiser_device() const
 {
   return denoiser_device_;
 }
+
+/* BEVEL: BV-PASS-FAST begin */
+void Denoiser::bevel_clear_oidn_gpu_persistent_cache(const bool shutting_down)
+{
+#ifdef WITH_OPENIMAGEDENOISE
+  OIDNDenoiserGPU::bevel_clear_persistent_cache(shutting_down);
+#else
+  (void)shutting_down;
+#endif
+}
+/* BEVEL: BV-PASS-FAST end */
 
 CCL_NAMESPACE_END

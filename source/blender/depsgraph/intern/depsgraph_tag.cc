@@ -723,6 +723,11 @@ void graph_id_tag_update(
   set_id_update_count(id);
 
   IDNode *id_node = (graph != nullptr) ? graph->find_id_node(id) : nullptr;
+  /* BEVEL: Guard against unexpanded CoW IDs while a concurrent render depsgraph is building
+   * (e.g. third-party add-ons mutating node trees inside depsgraph_update_post). */
+  if (id_node != nullptr && id_node->id_cow == nullptr) {
+    id_node = nullptr;
+  }
   if (graph != nullptr) {
     DEG_graph_id_type_tag(reinterpret_cast<::blender::Depsgraph *>(graph), GS(id->name));
   }

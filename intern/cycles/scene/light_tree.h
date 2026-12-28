@@ -17,6 +17,10 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* BEVEL: BV-EMISSIVE-PRUNE begin */
+struct BevelEmissivePruneData;
+/* BEVEL: BV-EMISSIVE-PRUNE end */
+
 /* Orientation Bounds
  *
  * Bounds the normal axis of the lights,
@@ -396,6 +400,10 @@ class LightTree {
 
   uint max_lights_in_leaf_;
 
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  const BevelEmissivePruneData *emissive_prune_ = nullptr;
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
+
  public:
   std::atomic<int> num_nodes = 0;
   size_t num_triangles = 0;
@@ -410,7 +418,14 @@ class LightTree {
     right = 1,
   };
 
-  LightTree(Scene *scene, DeviceScene *dscene, Progress &progress, const uint max_lights_in_leaf);
+  LightTree(Scene *scene,
+            DeviceScene *dscene,
+            Progress &progress,
+            const uint max_lights_in_leaf,
+            /* BEVEL: BV-EMISSIVE-PRUNE begin */
+            const BevelEmissivePruneData *emissive_prune = nullptr
+            /* BEVEL: BV-EMISSIVE-PRUNE end */
+  );
 
   /* Returns a pointer to the root node. */
   LightTreeNode *build(Scene *scene, DeviceScene *dscene);

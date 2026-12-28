@@ -4,6 +4,12 @@
 
 #pragma once
 
+/* BEVEL: BV-B1-4 begin */
+#include "integrator/bevel_path_pool.h"
+/* BEVEL: BV-B1-4 end */
+/* BEVEL: BV-B9-1 begin */
+#include "integrator/bevel_pipe_hygiene.h"
+/* BEVEL: BV-B9-1 end */
 #include "integrator/pass_accessor.h"
 #include "scene/pass.h"
 #include "session/buffers.h"
@@ -159,6 +165,70 @@ class PathTraceWork {
   }
 #endif
 
+  /* BEVEL: BV-B1-4 begin */
+  /* GPU path-state pool size as a multiple of the stock count (1 = stock). Takes effect on the
+   * next `alloc_work_memory()`; ignored by CPU work. */
+  void bevel_set_path_pool_factor(const int factor)
+  {
+    bevel_path_pool_factor_ = factor;
+    if (factor <= 1) {
+      bevel_path_pool_shrink_cap_ = 0;
+    }
+  }
+  /* What the next pool sizing needs to know about the frame (tiling, denoiser). `reset` marks a
+   * render reset (new frame or tile): the next `alloc_work_memory()` re-checks the pool size.
+   * `new_frame`: a frame reset, which lifts a between-chunks shrink cap (growth waits for it). */
+  void bevel_set_path_pool_frame(const BevelPathPoolMemory &frame,
+                                 const bool reset,
+                                 const bool new_frame)
+  {
+    bevel_path_pool_frame_ = frame;
+    bevel_path_pool_reset_ = bevel_path_pool_reset_ || reset;
+    if (new_frame) {
+      bevel_path_pool_shrink_cap_ = 0;
+    }
+  }
+  /* Free an enlarged pool while no path tracing runs (before a full-frame denoise); the next
+   * `alloc_work_memory()` sizes it again. No-op for CPU work and a stock-size pool. */
+  virtual void bevel_release_path_pool() {}
+  /* BEVEL: BV-B1-4 end */
+
+  /* BEVEL: BV-B9-1 begin */
+  /* Persistent Data VRAM hygiene: free this work's share of the transient allowlist
+   * (`integrator/bevel_pipe_hygiene.h`) between frames. Adds the device bytes freed to `freed`
+   * by kind. The base frees the render buffers; GPU work also frees its path states and wavefront
+   * scratch. */
+  virtual void bevel_free_transient_device_memory(BevelPipeFreedBytes &freed);
+  /* The budget input of the next pool sizing: with hygiene active the pool sizes
+   * from `bevel_pipe_budget_free_bytes` (free minus `pending_realloc`), else from the raw free
+   * figure exactly as before. Ignored by CPU work. */
+  void bevel_set_pipe_budget(const bool hygiene_active, const size_t pending_realloc)
+  {
+    bevel_pipe_hygiene_active_ = hygiene_active;
+    bevel_pipe_pending_realloc_ = pending_realloc;
+  }
+  /* VRAM facts of this work's device at a frame end, for `BevelVramState`. False for devices
+   * without a device memory query (CPU work). `pool_bytes`: the current path-state pool.
+   * `device_wide`: `free` clamped to the device-wide figure (other processes, NVML on Windows);
+   * false gives the per-process figure, for differences of this process's own allocations. */
+  virtual bool bevel_vram_info(size_t & /*total*/,
+                               size_t & /*free*/,
+                               size_t & /*map_host_used*/,
+                               size_t & /*pool_bytes*/,
+                               bool /*device_wide*/)
+  {
+    return false;
+  }
+  /* BEVEL: BV-B9-1 end */
+  /* BEVEL: BV-B5-1 begin */
+  /* Bytes of a stock-size path-state pool (the Block 1 pool's floor) at the current kernel
+   * features, also before the first allocation. 0 for CPU work. */
+  virtual size_t bevel_path_pool_stock_bytes() const
+  {
+    return 0;
+  }
+  /* BEVEL: BV-B5-1 end */
+
  protected:
   PathTraceWork(Device *device,
                 Film *film,
@@ -197,6 +267,20 @@ class PathTraceWork {
   BufferParams effective_denoised_buffer_params_;
 
   const bool *cancel_requested_flag_ = nullptr;
+
+  /* BEVEL: BV-B1-4 begin */
+  int bevel_path_pool_factor_ = 1;
+  /* Frame facts for the pool sizing (device memory fields are filled at sizing time). */
+  BevelPathPoolMemory bevel_path_pool_frame_;
+  bool bevel_path_pool_reset_ = false;
+  /* Set by a between-chunks pressure re-check: no pool sizing may exceed this count until the
+   * next frame reset (`bevel_path_pool_apply_shrink_cap`). 0 = none. */
+  int bevel_path_pool_shrink_cap_ = 0;
+  /* BEVEL: BV-B1-4 end */
+  /* BEVEL: BV-B9-1 begin */
+  bool bevel_pipe_hygiene_active_ = false;
+  size_t bevel_pipe_pending_realloc_ = 0;
+  /* BEVEL: BV-B9-1 end */
 };
 
 CCL_NAMESPACE_END

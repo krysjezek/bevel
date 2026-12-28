@@ -82,6 +82,14 @@ class Object : public Node {
    * in the device vectors. Gets set in device_update. */
   int index;
 
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  /* 1-frame (t_center +/- 1) object transforms synced alongside MOTION_BLUR for Bevel temporal. */
+  bool bevel_has_motion_pass_pre = false;
+  bool bevel_has_motion_pass_post = false;
+  Transform bevel_motion_pass_pre = transform_identity();
+  Transform bevel_motion_pass_post = transform_identity();
+  /* BEVEL: BV-MB-TEMPORAL end */
+
   Object();
   ~Object() override;
 

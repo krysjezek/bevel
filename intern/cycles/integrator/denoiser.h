@@ -20,12 +20,19 @@ class Device;
 class GraphicsInteropDevice;
 class RenderBuffers;
 class Progress;
+/* BEVEL: BV-DN05 begin */
+struct BevelMetalFXCameraState;
+/* BEVEL: BV-DN05 end */
 
 bool use_optix_denoiser(Device *denoiser_device, const DenoiseParams &params);
 
 bool use_gpu_oidn_denoiser(Device *denoiser_device, const DenoiseParams &params);
 
 bool use_dlss_denoiser(Device *denoiser_device, const DenoiseParams &params);
+
+/* BEVEL: BV-DN05 begin */
+bool use_metalfx_denoiser(Device *denoiser_device, const DenoiseParams &params);
+/* BEVEL: BV-DN05 end */
 
 DenoiseParams get_effective_denoise_params(Device *denoiser_device,
                                            Device *cpu_fallback_device,
@@ -127,12 +134,35 @@ class Denoiser {
     denoiser_device_->set_error(error);
   }
 
+  /* BEVEL: BV-B1-4 begin */
+  /* A GPU denoiser that has set up its device state (it stays allocated while this object
+   * lives): the path-state pool sizing then counts it as resident. */
+  bool bevel_has_denoised() const
+  {
+    return bevel_has_denoised_;
+  }
+  /* BEVEL: BV-B1-4 end */
+
+  /* BEVEL: BV-DN05 begin */
+  /* Supply camera state for temporal denoisers that require view/clip matrices (MetalFX). */
+  virtual void bevel_set_temporal_camera(const BevelMetalFXCameraState & /*cam*/) {}
+  /* BEVEL: BV-DN05 end */
+
+  /* BEVEL: BV-PASS-FAST begin */
+  /* Release any cached persistent OIDN GPU device/filters without exposing OIDN headers to
+   * callers outside `cycles_integrator`. */
+  static void bevel_clear_oidn_gpu_persistent_cache(bool shutting_down = false);
+  /* BEVEL: BV-PASS-FAST end */
+
  protected:
   Denoiser(Device *denoiser_device, const DenoiseParams &params);
 
   Device *denoiser_device_;
   bool denoise_kernels_are_loaded_;
   DenoiseParams params_;
+  /* BEVEL: BV-B1-4 begin */
+  bool bevel_has_denoised_ = false;
+  /* BEVEL: BV-B1-4 end */
 };
 
 CCL_NAMESPACE_END

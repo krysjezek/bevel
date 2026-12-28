@@ -12,6 +12,9 @@ enum DenoiserType {
   DENOISER_OPTIX = 2,
   DENOISER_OPENIMAGEDENOISE = 4,
   DENOISER_DLSS = 8,
+  /* BEVEL: BV-DN05 begin */
+  DENOISER_METALFX = 16,
+  /* BEVEL: BV-DN05 end */
   DENOISER_NUM,
 
   DENOISER_NONE = 0,
@@ -88,6 +91,17 @@ class DenoiseParams : public Node {
   DenoiserPrefilter prefilter = DENOISER_PREFILTER_FAST;
   DenoiserQuality quality = DENOISER_QUALITY_HIGH;
   float upscale_factor = 1.0f;
+
+  /* BEVEL: BV-LT02 begin */
+  /* Enable Bevel per-light-group Light Mixer denoising (BV-LT02). */
+  bool bevel_light_mixer_denoise = false;
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-PASS-FAST begin */
+  /* Enable 1-slot persistent OIDN GPU device/filter cache on CUDA/OptiX/HIP (strictly false in
+   * Stock mode and never used for SYCL/Metal). */
+  bool bevel_oidn_persistent_cache = false;
+  /* BEVEL: BV-PASS-FAST end */
 
   static const NodeEnum *get_type_enum();
   static const NodeEnum *get_prefilter_enum();

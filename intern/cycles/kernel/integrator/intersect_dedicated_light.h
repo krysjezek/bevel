@@ -43,7 +43,15 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
   const uint visibility = path_state_ray_visibility(state);
 
   int transparent_bounce = INTEGRATOR_STATE(state, path, transparent_bounce);
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  int volume_bounds_bounce = ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) ?
+                                 INTEGRATOR_STATE(state, path, volume_bounds_bounce) :
+                                 0;
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
   int volume_bounds_bounce = INTEGRATOR_STATE(state, path, volume_bounds_bounce);
+#endif
 
   /* TODO: Replace the look with sequential calls to the kernel, similar to the transparent shadow
    * intersection kernel. */

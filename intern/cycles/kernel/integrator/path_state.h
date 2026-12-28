@@ -10,6 +10,12 @@
 
 #include "kernel/util/colorspace.h"
 
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-TURBO-TRANSPORT begin */
+#  include "kernel/integrator/bevel_turbo_transport.h"
+/* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* Initialize queues, so that this path is considered terminated.
@@ -51,8 +57,17 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = 0;
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+    INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
+    INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = 0;
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
   INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = 0;
+#endif
   if ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL)) {
     INTEGRATOR_STATE_WRITE(state, path, portal_bounce) = 0;
   }
@@ -64,7 +79,15 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = FLT_MAX;
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+    INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+#endif
 #if defined(__PATH_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
@@ -108,6 +131,31 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   }
 #endif
 }
+
+#ifdef __BEVEL_LT03__
+/* BEVEL: BV-LT03 begin */
+#  ifndef BEVEL_LT03_COLD
+#    if defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__)
+#      define BEVEL_LT03_COLD ccl_device_forceinline
+#    else
+#      define BEVEL_LT03_COLD ccl_attr_maybe_unused static ccl_never_inline
+#    endif
+#  endif
+BEVEL_LT03_COLD uint32_t bevel_lt03_path_state_next_flag(const PathRayVisibility prev_visibility,
+                                                         const uint32_t prev_flag,
+                                                         const int label,
+                                                         const uint32_t flag)
+{
+  const bool was_clear_camera = ((prev_visibility & PATH_RAY_VISIBILITY_CAMERA) != 0U) ||
+                                ((prev_flag & PATH_RAY_BEVEL_CLEAR_TRANSMIT) != 0U);
+  uint32_t f = flag & ~PATH_RAY_BEVEL_CLEAR_TRANSMIT;
+  if (((label & LABEL_BEVEL_CLEAR_TRANSMIT) != 0) && was_clear_camera) {
+    f |= PATH_RAY_BEVEL_CLEAR_TRANSMIT;
+  }
+  return f;
+}
+/* BEVEL: BV-LT03 end */
+#endif
 
 ccl_device_inline void path_state_next(KernelGlobals kg,
                                        IntegratorState state,
@@ -161,11 +209,23 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
       flag |= PATH_RAY_VOLUME_PASS;
     }
 
+#ifdef __KERNEL_BEVEL_VARIANT__
+    /* BEVEL: BV-PATH-POOL-SLIM begin */
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+      const int volume_bounce = INTEGRATOR_STATE(state, path, volume_bounce) + 1;
+      INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = volume_bounce;
+      if (volume_bounce >= kernel_data.integrator.max_volume_bounce) {
+        flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+      }
+    }
+    /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
     const int volume_bounce = INTEGRATOR_STATE(state, path, volume_bounce) + 1;
     INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = volume_bounce;
     if (volume_bounce >= kernel_data.integrator.max_volume_bounce) {
       flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
     }
+#endif
 
     if (bounce == 1) {
       flag &= ~PATH_RAY_VOLUME_PRIMARY_TRANSMIT;
@@ -235,6 +295,17 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
     }
   }
 
+#ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL)) {
+    flag = bevel_lt03_path_state_next_flag(INTEGRATOR_STATE(state, path, visibility),
+                                           INTEGRATOR_STATE(state, path, flag),
+                                           label,
+                                           flag);
+  }
+  /* BEVEL: BV-LT03 end */
+#endif
+
   INTEGRATOR_STATE_WRITE(state, path, visibility) = visibility;
   INTEGRATOR_STATE_WRITE(state, path, flag) = flag;
   INTEGRATOR_STATE_WRITE(state, path, bounce) = bounce;
@@ -248,11 +319,23 @@ ccl_device_inline bool path_state_volume_next(IntegratorState state)
 {
   /* For volume bounding meshes we pass through without counting transparent
    * bounces, only sanity check in case self intersection gets us stuck. */
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+    const uint32_t volume_bounds_bounce = INTEGRATOR_STATE(state, path, volume_bounds_bounce) + 1;
+    INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = volume_bounds_bounce;
+    if (volume_bounds_bounce > VOLUME_BOUNDS_MAX) {
+      return false;
+    }
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#  else
   const uint32_t volume_bounds_bounce = INTEGRATOR_STATE(state, path, volume_bounds_bounce) + 1;
   INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = volume_bounds_bounce;
   if (volume_bounds_bounce > VOLUME_BOUNDS_MAX) {
     return false;
   }
+#  endif
 
   /* Random number generator next bounce. */
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) += PRNG_BOUNCE_NUM;
@@ -276,10 +359,60 @@ ccl_device_inline PathRayVisibility path_state_ray_visibility(ConstIntegratorSta
   return visibility;
 }
 
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-TURBO-TRANSPORT begin */
+/* Bounce-1+ unbiased Russian Roulette when `KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT` is active and
+ * the user has not explicitly raised `min_bounce` above the default (`kintegrator->min_bounce <= 1`
+ * corresponds to UI `min_bounce == 0`). Writes `< 0.0f` to `*r_prob` to fall back to stock RR. */
+bevel_turbo_func void bevel_turbo_continuation_probability(KernelGlobals kg,
+                                                           ConstIntegratorState state,
+                                                           const uint32_t path_flag,
+                                                           ccl_private float *ccl_restrict r_prob)
+{
+  const int bounce = INTEGRATOR_STATE(state, path, bounce);
+  const int min_bounce = kernel_data.integrator.min_bounce;
+  if ((path_flag & PATH_RAY_TRANSPARENT) || min_bounce > 1 || bounce < 1) {
+    *r_prob = -1.0f;
+    return;
+  }
+
+  Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+#  if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+    throughput *= INTEGRATOR_STATE(state, path, unguided_throughput);
+  }
+#  endif
+
+  /* `kernel_data.integrator.sample_clamp_indirect` stores `ui_sample_clamp_indirect * 3.0f`
+   * (sum of RGB channels) or `FLT_MAX` when unclamped (`scene/integrator.cpp`). Convert back to
+   * per-channel scale for the Jensen clamp RR guard. */
+  const float kernel_clamp_indirect = kernel_data.integrator.sample_clamp_indirect;
+  const float sample_clamp_indirect = (kernel_clamp_indirect == FLT_MAX) ?
+                                          FLT_MAX :
+                                          (kernel_clamp_indirect * (1.0f / 3.0f));
+
+  *r_prob = bevel_turbo_rr_probability(
+      bounce, min_bounce, path_flag, reduce_max(fabs(throughput)), sample_clamp_indirect);
+}
+/* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
+
 ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
                                                             ConstIntegratorState state,
                                                             const uint32_t path_flag)
 {
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-TURBO-TRANSPORT begin */
+  if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) {
+    float bevel_prob = -1.0f;
+    bevel_turbo_continuation_probability(kg, state, path_flag, &bevel_prob);
+    if (bevel_prob >= 0.0f) {
+      return bevel_prob;
+    }
+  }
+  /* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
+
   if (path_flag & PATH_RAY_TRANSPARENT) {
     const int transparent_bounce = INTEGRATOR_STATE(state, path, transparent_bounce);
     /* Do at least specified number of bounces without RR. */

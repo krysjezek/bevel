@@ -17,6 +17,9 @@ set(SRC
   merge.cpp
   session.cpp
   tile.cpp
+  # BEVEL: BV-B5-1 begin
+  bevel_tiles.cpp
+  # BEVEL: BV-B5-1 end
 )
 
 set(SRC_HEADERS
@@ -28,6 +31,9 @@ set(SRC_HEADERS
   output_driver.h
   session.h
   tile.h
+  # BEVEL: BV-B5-1 begin
+  bevel_tiles.h
+  # BEVEL: BV-B5-1 end
 )
 
 set(LIB

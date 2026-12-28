@@ -4,6 +4,10 @@
 
 #include "blender/output_driver.h"
 
+/* BEVEL: BV-PASS-FAST begin */
+#include <algorithm>
+/* BEVEL: BV-PASS-FAST end */
+
 #include "BLI_listbase.hh"
 #include "IMB_imbuf_types.hh"
 #include "RE_engine.h"
@@ -99,19 +103,74 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
 
   blender::RenderLayer *b_rlay = b_rr->layers.first();
 
-  vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
+  /* BEVEL: BV-PASS-FAST begin */
+  /* Zero-copy direct write into `b_pass.ibuf->float_data_for_write()` for all passes whose buffer
+   * dimensions match `tile.size`, extracted in a single batched L2-tiled sweep across the render
+   * buffer. Passes with mismatched dimensions fall back cleanly to a lazily allocated temp buffer.
+   */
+  vector<Tile::PassRequest> direct_requests;
+  vector<blender::RenderPass *> direct_passes;
+  vector<blender::RenderPass *> fallback_passes;
 
-  /* Copy each pass. */
   for (blender::RenderPass &b_pass : b_rlay->passes) {
-    if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
-      memset(pixels.data(), 0, pixels.size() * sizeof(float));
+    if (b_pass.ibuf == nullptr || b_pass.ibuf->float_data() == nullptr || b_pass.channels <= 0 ||
+        b_pass.rectx <= 0 || b_pass.recty <= 0)
+    {
+      continue;
     }
-    if (b_pass.ibuf && b_pass.ibuf->float_data()) {
+
+    if (b_pass.rectx == tile.size.x && b_pass.recty == tile.size.y) {
       float *rect = b_pass.ibuf->float_data_for_write();
-      const size_t size_in_bytes = sizeof(float) * b_pass.rectx * b_pass.recty * b_pass.channels;
-      memcpy(rect, pixels.data(), size_in_bytes);
+      if (rect == nullptr) {
+        continue;
+      }
+      Tile::PassRequest req;
+      req.pass_name = b_pass.name;
+      req.num_channels = b_pass.channels;
+      req.pixels = rect;
+      req.ok = false;
+      direct_requests.push_back(req);
+      direct_passes.push_back(&b_pass);
+    }
+    else {
+      fallback_passes.push_back(&b_pass);
     }
   }
+
+  if (!direct_requests.empty()) {
+    tile.get_passes_pixels(
+        std::span<Tile::PassRequest>(direct_requests.data(), direct_requests.size()));
+    for (size_t i = 0; i < direct_requests.size(); ++i) {
+      if (!direct_requests[i].ok) {
+        const blender::RenderPass *b_pass = direct_passes[i];
+        const size_t size_in_bytes = sizeof(float) * static_cast<size_t>(b_pass->rectx) *
+                                     static_cast<size_t>(b_pass->recty) *
+                                     static_cast<size_t>(b_pass->channels);
+        memset(direct_requests[i].pixels, 0, size_in_bytes);
+      }
+    }
+  }
+
+  if (!fallback_passes.empty()) {
+    vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
+    for (blender::RenderPass *b_pass : fallback_passes) {
+      if (!tile.get_pass_pixels(b_pass->name, b_pass->channels, pixels.data())) {
+        memset(pixels.data(), 0, pixels.size() * sizeof(float));
+      }
+      if (b_pass->ibuf && b_pass->ibuf->float_data()) {
+        float *rect = b_pass->ibuf->float_data_for_write();
+        const size_t size_in_bytes = sizeof(float) * static_cast<size_t>(b_pass->rectx) *
+                                     static_cast<size_t>(b_pass->recty) *
+                                     static_cast<size_t>(b_pass->channels);
+        const size_t copy_bytes = std::min(size_in_bytes, pixels.size() * sizeof(float));
+        memcpy(rect, pixels.data(), copy_bytes);
+        if (size_in_bytes > copy_bytes) {
+          memset(reinterpret_cast<uint8_t *>(rect) + copy_bytes, 0, size_in_bytes - copy_bytes);
+        }
+      }
+    }
+  }
+  /* BEVEL: BV-PASS-FAST end */
 
   RE_engine_end_result(&b_engine_, b_rr, false, false, true);
 }

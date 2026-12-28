@@ -224,12 +224,22 @@ ccl_device_inline float4 svm_node_get_data_float4(KernelGlobals kg, const int of
 
 ccl_device_forceinline float3 dPdx(const ccl_private ShaderData *sd)
 {
+#ifdef __DPDU__
   return sd->dPdu * sd->du.dx + sd->dPdv * sd->dv.dx;
+#else
+  (void)sd;
+  return zero_float3();
+#endif
 }
 
 ccl_device_forceinline float3 dPdy(const ccl_private ShaderData *sd)
 {
+#ifdef __DPDU__
   return sd->dPdu * sd->du.dy + sd->dPdv * sd->dv.dy;
+#else
+  (void)sd;
+  return zero_float3();
+#endif
 }
 
 /* Shading position, returns Float3Type = float3 (no derivatives) or dual3 (with derivatives). */

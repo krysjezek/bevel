@@ -626,8 +626,15 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
   config.hInstance = 0;
   config.dwCommonButtons = 0;
   config.pszMainIcon = TD_ERROR_ICON;
+/* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+  config.pszWindowTitle = L"Bevel";
+  config.pszMainInstruction = L"Bevel has stopped working";
+#else
   config.pszWindowTitle = L"Blender";
   config.pszMainInstruction = L"Blender has stopped working";
+#endif
+/* BEVEL: F0 end */
   config.pszContent = full_message_16.c_str();
   config.pButtons = buttons;
   config.cButtons = ARRAY_SIZE(buttons);
@@ -681,6 +688,19 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
       case IDOK: {
         /* Open the bug report form with pre-filled data. */
         /* clang-format off */
+/* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+        const std::string ver = data_ptr->build_version ? data_ptr->build_version : "unknown";
+        const std::string gpu = data_ptr->gpu_name ? data_ptr->gpu_name : "unknown";
+        const std::string body =
+            "## Crash Report\n"
+            "- **Bevel Version:** 0.1.0 (Blender " + ver + ")\n"
+            "- **OS:** " + get_os_info() + "\n"
+            "- **GPU:** " + gpu + "\n\n"
+            "## Steps to Reproduce\n";
+        std::wstring link =
+            L"https://github.com/usebevel/bevel/issues/new?body=" + url_encode_wstring(body);
+#else
         std::wstring link =
             L"https://redirect.blender.org/"
             L"?type=bug_report"
@@ -689,6 +709,8 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
             L"&gpu=" + url_encode_wstring(data_ptr->gpu_name) +
             L"&broken_version=" + url_encode_wstring(data_ptr->build_version) +
             L"&utm_content=crash_dialog";
+#endif
+/* BEVEL: F0 end */
         /* clang-format on */
         ShellExecuteW(nullptr, L"open", link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return S_FALSE;

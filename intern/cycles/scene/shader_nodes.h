@@ -1410,6 +1410,9 @@ class GetVectorComponentNode : public ShaderNode {
 class HSVNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(HSVNode)
+  /* BEVEL: BV-SVM-OPT-P2 begin */
+  void constant_fold(const ConstantFolder &folder) override;
+  /* BEVEL: BV-SVM-OPT-P2 end */
 
   NODE_SOCKET_API(float, hue)
   NODE_SOCKET_API(float, saturation)
@@ -1504,6 +1507,9 @@ class VectorMapRangeNode : public ShaderNode {
   SHADER_NODE_CLASS(VectorMapRangeNode)
   void expand(ShaderGraph *graph) override;
   bool is_linear_operation() override;
+  /* BEVEL: BV-SVM-OPT-P2 begin */
+  void constant_fold(const ConstantFolder &folder) override;
+  /* BEVEL: BV-SVM-OPT-P2 end */
 
   NODE_SOCKET_API(float3, vector)
   NODE_SOCKET_API(float3, from_min)
@@ -1520,6 +1526,9 @@ class MapRangeNode : public ShaderNode {
   SHADER_NODE_CLASS(MapRangeNode)
   void expand(ShaderGraph *graph) override;
   bool is_linear_operation() override;
+  /* BEVEL: BV-SVM-OPT-P2 begin */
+  void constant_fold(const ConstantFolder &folder) override;
+  /* BEVEL: BV-SVM-OPT-P2 end */
 
   NODE_SOCKET_API(float, value)
   NODE_SOCKET_API(float, from_min)
@@ -1795,6 +1804,9 @@ class NormalMapNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(NormalMapNode)
   void attributes(Shader *shader, AttributeRequestSet *attributes) override;
+  /* BEVEL: BV-SVM-OPT begin */
+  void constant_fold(const ConstantFolder &folder) override;
+  /* BEVEL: BV-SVM-OPT end */
   bool has_attribute_dependency() override
   {
     return true;
@@ -1847,18 +1859,31 @@ class TangentNode : public ShaderNode {
 class BevelNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(BevelNode)
+  /* BEVEL: BV-MAT08 begin */
+  void attributes(Shader *shader, AttributeRequestSet *attributes) override;
+  bool has_attribute_dependency() override
+  {
+    return bevel_ray_free;
+  }
+  /* BEVEL: BV-MAT08 end */
   bool has_spatial_varying() override
   {
     return true;
   }
   uint64_t get_feature() override
   {
-    return KERNEL_FEATURE_NODE_RAYTRACE;
+    /* BEVEL: BV-MAT08 begin */
+    return bevel_ray_free ? KERNEL_FEATURE_BEVEL_MAT08 : KERNEL_FEATURE_NODE_RAYTRACE;
+    /* BEVEL: BV-MAT08 end */
   }
 
   NODE_SOCKET_API(float, radius)
   NODE_SOCKET_API(float3, normal)
   NODE_SOCKET_API(int, samples)
+  /* BEVEL: BV-MAT08 begin */
+  NODE_SOCKET_API(bool, bevel_ray_free)
+  NODE_SOCKET_API(bool, bevel_same_object_only)
+  /* BEVEL: BV-MAT08 end */
 };
 
 class DisplacementNode : public ShaderNode {

@@ -13,6 +13,25 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* BEVEL: BV-LT04 begin */
+static void bevel_sync_lt04_multipliers(blender::PointerRNA &cptr, Light *light)
+{
+  auto read_mult = [&](const char *prop_name, const float default_val) -> float {
+    if (!RNA_struct_find_property(&cptr, prop_name)) {
+      return default_val;
+    }
+    return get_float(cptr, prop_name);
+  };
+
+  light->set_bevel_camera_mult(max(read_mult("bevel_camera_mult", 1.0f), 0.0f));
+  light->set_bevel_diffuse_mult(max(read_mult("bevel_diffuse_mult", 1.0f), 0.0f));
+  light->set_bevel_glossy_mult(max(read_mult("bevel_glossy_mult", 1.0f), 0.0f));
+  light->set_bevel_transmission_mult(max(read_mult("bevel_transmission_mult", 1.0f), 0.0f));
+  light->set_bevel_volume_mult(max(read_mult("bevel_volume_mult", 1.0f), 0.0f));
+  light->set_bevel_shadow_opacity(clamp(read_mult("bevel_shadow_opacity", 1.0f), 0.0f, 1.0f));
+}
+/* BEVEL: BV-LT04 end */
+
 void BlenderSync::sync_light(BObjectInfo &b_ob_info, Light *light)
 {
   blender::Light &b_light = *blender::id_cast<blender::Light *>(b_ob_info.object_data);
@@ -74,6 +93,10 @@ void BlenderSync::sync_light(BObjectInfo &b_ob_info, Light *light)
   if (AreaLight *area_light = dynamic_cast<AreaLight *>(light)) {
     area_light->set_is_portal(get_boolean(clight, "is_portal"));
   }
+
+  /* BEVEL: BV-LT04 begin */
+  bevel_sync_lt04_multipliers(clight, light);
+  /* BEVEL: BV-LT04 end */
 
   /* tag */
   light->tag_update(scene);
@@ -140,6 +163,10 @@ void BlenderSync::sync_background_light(blender::bScreen *b_screen, blender::Vie
       light->set_use_caustics(get_boolean(cworld, "is_caustics_light"));
 
       light->set_cast_shadow(get_boolean(cworld, "use_shadows"));
+
+      /* BEVEL: BV-LT04 begin */
+      bevel_sync_lt04_multipliers(cworld, light);
+      /* BEVEL: BV-LT04 end */
 
       light->tag_update(scene);
 

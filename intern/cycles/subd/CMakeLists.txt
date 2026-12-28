@@ -11,6 +11,9 @@ set(INC_SYS
 )
 
 set(SRC
+  # BEVEL: BV-DISP begin
+  bevel_split_parallel.cpp
+  # BEVEL: BV-DISP end
   dice.cpp
   interpolation.cpp
   osd.cpp
@@ -19,6 +22,9 @@ set(SRC
 )
 
 set(SRC_HEADERS
+  # BEVEL: BV-DISP begin
+  bevel_split_parallel.h
+  # BEVEL: BV-DISP end
   dice.h
   interpolation.h
   osd.h

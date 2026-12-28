@@ -231,6 +231,13 @@ class GeometryManager {
    * on the stack, that becomes a dangling pointer. See #143662 for details. */
   TaskPool bvh_task_pool_;
 
+  /* BEVEL: Phase 5B begin */
+  /* Tracks whether the last device attribute upload packed eligible corner tangents+signs and
+   * corner UVs via `KERNEL_FEATURE_BEVEL_GEOM_COMPACT` so live Stock <-> Bevel toggling triggers
+   * a full attribute reallocation and re-upload. */
+  bool bevel_geom_compact_last_ = false;
+  /* BEVEL: Phase 5B end */
+
  public:
   enum : uint32_t {
     UV_PASS_NEEDED = (1 << 0),
@@ -307,7 +314,8 @@ class GeometryManager {
   void device_update_attributes(Device *device,
                                 DeviceScene *dscene,
                                 Scene *scene,
-                                Progress &progress);
+                                Progress &progress,
+                                bool allow_geom_compact = true);
 
   void device_update_bvh(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
 
@@ -315,5 +323,14 @@ class GeometryManager {
 
   void device_update_volume_images(Device *device, Scene *scene, Progress &progress);
 };
+
+/* BEVEL: BV-PREP-FAST begin */
+/* Host-only TBB-parallelized eligibility scanners wrapping `kernel/geom/bevel_geom_compact.h`
+ * (implemented in `scene/geometry_attributes.cpp` so GPU `.cu` kernels never include TBB). */
+bool bevel_geom_compact_uv_eligible_parallel(const float2 *uvs, size_t count);
+bool bevel_geom_compact_tangent_pair_eligible_parallel(const packed_float3 *tangents,
+                                                       const float *signs,
+                                                       size_t count);
+/* BEVEL: BV-PREP-FAST end */
 
 CCL_NAMESPACE_END

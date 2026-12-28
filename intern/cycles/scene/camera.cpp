@@ -227,15 +227,26 @@ void Camera::compute_auto_viewplane()
 void Camera::update(Scene *scene)
 {
   const Scene::MotionType need_motion = scene->need_motion();
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  const bool bevel_mp_with_blur = scene->bevel_need_motion_pass_with_blur();
+  /* BEVEL: BV-MB-TEMPORAL end */
 
-  if (previous_need_motion != need_motion) {
+  if (previous_need_motion != need_motion
+      /* BEVEL: BV-MB-TEMPORAL begin */
+      || previous_bevel_motion_pass_with_blur != bevel_mp_with_blur
+      /* BEVEL: BV-MB-TEMPORAL end */)
+  {
     /* scene's motion model could have been changed since previous device
      * camera update this could happen for example in case when one render
      * layer has got motion pass and another not */
     need_device_update = true;
   }
 
-  if (!is_modified()) {
+  if (!is_modified()
+      /* BEVEL: BV-MB-TEMPORAL begin */
+      && previous_bevel_motion_pass_with_blur == bevel_mp_with_blur
+      /* BEVEL: BV-MB-TEMPORAL end */)
+  {
     return;
   }
 
@@ -362,6 +373,10 @@ void Camera::update(Scene *scene)
   kcam->worldtoraster = worldtoraster;
   kcam->worldtondc = worldtondc;
   kcam->ndctoworld = ndctoworld;
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  kcam->bevel_motion_pass_worldtoraster_pre = worldtoraster;
+  kcam->bevel_motion_pass_worldtoraster_post = worldtoraster;
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   /* camera motion */
   kcam->num_motion_steps = 0;
@@ -448,6 +463,59 @@ void Camera::update(Scene *scene)
       kcam->perspective_post = screentocamera_post * rastertoscreen;
       kcam->have_perspective_motion = 1;
     }
+
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    if (bevel_mp_with_blur) {
+      const Transform cam_pre = bevel_have_motion_pass_frame ? bevel_motion_pass_cam_pre : matrix;
+      const Transform cam_post = bevel_have_motion_pass_frame ? bevel_motion_pass_cam_post :
+                                                                matrix;
+      const bool have_mp_cam = (cam_pre != matrix) || (cam_post != matrix);
+
+      kcam->motion_pass_pre = have_mp_cam ? transform_inverse(cam_pre) : worldtocamera;
+      kcam->motion_pass_post = have_mp_cam ? transform_inverse(cam_post) : worldtocamera;
+
+      if (camera_type != CAMERA_PANORAMA && camera_type != CAMERA_CUSTOM) {
+        const float mp_fov_pre = bevel_have_motion_pass_frame ? bevel_motion_pass_fov_pre : fov;
+        const float mp_fov_post = bevel_have_motion_pass_frame ? bevel_motion_pass_fov_post : fov;
+        const BoundBox2D mp_vp_pre =
+            (bevel_have_motion_pass_frame && !bevel_motion_pass_viewplane_pre.is_empty()) ?
+                bevel_motion_pass_viewplane_pre :
+                viewplane;
+        const BoundBox2D mp_vp_post =
+            (bevel_have_motion_pass_frame && !bevel_motion_pass_viewplane_post.is_empty()) ?
+                bevel_motion_pass_viewplane_post :
+                viewplane;
+
+        if (have_mp_cam || fov != mp_fov_pre || fov != mp_fov_post || viewplane != mp_vp_pre ||
+            viewplane != mp_vp_post)
+        {
+          ProjectionTransform cameratoscreen_pre = cameratoscreen;
+          ProjectionTransform cameratoscreen_post = cameratoscreen;
+          if (camera_type == CAMERA_PERSPECTIVE) {
+            cameratoscreen_pre = projection_perspective(mp_fov_pre, nearclip, farclip);
+            cameratoscreen_post = projection_perspective(mp_fov_post, nearclip, farclip);
+          }
+
+          const Transform screentoraster_pre = ndctoraster * fulltoborder *
+                                               transform_from_viewplane(mp_vp_pre);
+          const Transform screentoraster_post = ndctoraster * fulltoborder *
+                                                transform_from_viewplane(mp_vp_post);
+
+          const ProjectionTransform cameratoraster_pre = screentoraster_pre * cameratoscreen_pre;
+          const ProjectionTransform cameratoraster_post = screentoraster_post *
+                                                          cameratoscreen_post;
+
+          kcam->bevel_motion_pass_worldtoraster_pre = cameratoraster_pre * kcam->motion_pass_pre;
+          kcam->bevel_motion_pass_worldtoraster_post = cameratoraster_post *
+                                                       kcam->motion_pass_post;
+        }
+        else {
+          kcam->bevel_motion_pass_worldtoraster_pre = worldtoraster;
+          kcam->bevel_motion_pass_worldtoraster_post = worldtoraster;
+        }
+      }
+    }
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
 
   /* depth of field */
@@ -534,6 +602,9 @@ void Camera::update(Scene *scene)
   need_device_update = true;
   need_flags_update = true;
   previous_need_motion = need_motion;
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  previous_bevel_motion_pass_with_blur = bevel_mp_with_blur;
+  /* BEVEL: BV-MB-TEMPORAL end */
 }
 
 void Camera::update_interactive_motion()

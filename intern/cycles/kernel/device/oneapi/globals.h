@@ -27,7 +27,13 @@ struct KernelGlobalsGPU {
 
 #define KERNEL_DATA_ARRAY(type, name) const type *__##name = nullptr;
 #define KERNEL_DATA_ARRAY_WRITABLE(type, name) type *__##name = nullptr;
+/* BEVEL: BV-B10-3 begin */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
   IntegratorStateGPU *integrator_state;
   const KernelData *__data;
   sycl::kernel_handler kernel_handler;

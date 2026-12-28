@@ -2017,3 +2017,623 @@ if(WITH_LINUX_OFFICIAL_RELEASE_TESTS)
   unset(extra_args)
   unset(release_root_folder)
 endif()
+
+# BEVEL: F0 begin
+# ------------------------------------------------------------------------------
+# BEVEL 1.0 TESTS
+# ------------------------------------------------------------------------------
+
+set(BEVEL_STOCK_BLENDER "" CACHE FILEPATH
+  "Path to stock Blender 5.3 baseline executable for Bevel off_identity tests."
+)
+mark_as_advanced(BEVEL_STOCK_BLENDER)
+
+add_blender_test(
+  bevel_metrics
+  --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_metrics.py
+)
+set_tests_properties(bevel_metrics PROPERTIES LABELS bevel)
+
+add_blender_test(
+  bevel_gate_logic
+  --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate.py
+)
+set_tests_properties(bevel_gate_logic PROPERTIES LABELS bevel)
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_temporal.py")
+  add_blender_test(
+    bevel_gate_temporal
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_temporal.py
+  )
+  set_tests_properties(bevel_gate_temporal PROPERTIES LABELS bevel)
+endif()
+
+# BEVEL: BV-B5-0 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_anim.py")
+  add_blender_test(
+    bevel_gate_anim
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_anim.py
+  )
+  set_tests_properties(bevel_gate_anim PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-B5-0 end
+
+# BEVEL: BV-B3-3 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_temporal.py")
+  add_blender_test(
+    bevel_temporal
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_temporal.py
+  )
+  set_tests_properties(bevel_temporal PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-B3-3 end
+
+# BEVEL: BV-B5-5 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_seed.py")
+  add_blender_test(
+    bevel_seed
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_seed.py
+  )
+  set_tests_properties(bevel_seed PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-B5-5 end
+
+# BEVEL: BV-B5-1 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_tiles.py")
+  add_blender_test(
+    bevel_tiles
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_tiles.py
+  )
+  set_tests_properties(bevel_tiles PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_tiles_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_tiles.py -- --gpu TestBevelTilesGpu
+    )
+    set_tests_properties(bevel_tiles_gpu PROPERTIES RUN_SERIAL TRUE LABELS "bevel;bevel_gpu")
+  endif()
+endif()
+# BEVEL: BV-B5-1 end
+
+# BEVEL: BV-B1-4 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_path_pool.py")
+  add_blender_test(
+    bevel_path_pool
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_path_pool.py
+  )
+  set_tests_properties(bevel_path_pool PROPERTIES LABELS bevel)
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_path_pool_pressure.py")
+  add_blender_test(
+    bevel_path_pool_pressure
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_path_pool_pressure.py
+  )
+  set_tests_properties(bevel_path_pool_pressure PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_path_pool_pressure_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_path_pool_pressure.py -- --gpu
+    )
+    set_tests_properties(bevel_path_pool_pressure_gpu PROPERTIES
+      RUN_SERIAL TRUE LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-B1-4 end
+
+# BEVEL: BV-B9-0 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_vram.py")
+  add_blender_test(
+    bevel_gate_vram
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_gate_vram.py
+  )
+  set_tests_properties(bevel_gate_vram PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-B9-0 end
+
+# BEVEL: BV-B9-1 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_vram.py")
+  add_blender_test(
+    bevel_pipe_vram
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_vram.py
+  )
+  set_tests_properties(bevel_pipe_vram PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_pipe_vram_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_vram.py -- --gpu
+    )
+    # A VRAM hog landing mid-chunk can stall a render for several minutes; use a generous timeout
+    # so ctest does not kill the suite while the helper holds the GPU.
+    set_tests_properties(bevel_pipe_vram_gpu PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 7200 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-B9-1 end
+
+# BEVEL: BV-B9-2 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_evict.py")
+  add_blender_test(
+    bevel_pipe_evict
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_evict.py
+  )
+  set_tests_properties(bevel_pipe_evict PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_pipe_evict_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_evict.py -- --gpu
+    )
+    # Cap runtime so a stuck park/resume cannot hold the GPU past 30 minutes.
+    set_tests_properties(bevel_pipe_evict_gpu PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-B9-2 end
+
+# BEVEL: BV-B9-3 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_dedupe.py")
+  add_blender_test(
+    bevel_pipe_dedupe
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_dedupe.py
+  )
+  set_tests_properties(bevel_pipe_dedupe PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_pipe_dedupe_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pipe_dedupe.py -- --gpu
+    )
+    set_tests_properties(bevel_pipe_dedupe_gpu PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-B9-3 end
+
+# BEVEL: BV-B10-1 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_omm.py")
+  add_blender_test(
+    bevel_omm
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_omm.py
+  )
+  set_tests_properties(bevel_omm PROPERTIES LABELS bevel)
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_omm_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_omm_gpu.py
+    )
+    set_tests_properties(bevel_omm_gpu PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-B10-1 end
+
+add_blender_test(
+  bevel_data
+  --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_data.py
+)
+set_tests_properties(bevel_data PROPERTIES LABELS bevel)
+
+add_blender_test(
+  bevel_roundtrip
+  --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_roundtrip.py
+)
+set_tests_properties(bevel_roundtrip PROPERTIES LABELS bevel)
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_engine.py")
+  add_blender_test(
+    bevel_engine
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_engine.py
+  )
+  set_tests_properties(bevel_engine PROPERTIES LABELS bevel)
+endif()
+
+# BEVEL: BV-B2-1 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_denoise_guides.py")
+  add_blender_test(
+    bevel_denoise_guides
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_denoise_guides.py
+  )
+  set_tests_properties(bevel_denoise_guides PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-B2-1 end
+
+# BEVEL: BV-VP-1 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_viewport_wins.py")
+  add_blender_test(
+    bevel_viewport_wins
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_viewport_wins.py
+  )
+  set_tests_properties(bevel_viewport_wins PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-VP-1 end
+
+# BEVEL: BV-LT02 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_light_mixer.py")
+  add_blender_test(
+    bevel_light_mixer
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_light_mixer.py
+  )
+  set_tests_properties(bevel_light_mixer PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-LT02 end
+
+# BEVEL: BV-DISP begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_disp.py")
+  add_blender_test(
+    bevel_disp
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_disp.py
+  )
+  set_tests_properties(bevel_disp PROPERTIES LABELS bevel)
+endif()
+# BEVEL: BV-DISP end
+
+# BEVEL: BV-OPTIX-UPSCALE2X begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_optix_upscale2x.py")
+  if(WITH_CYCLES_DEVICE_OPTIX)
+    add_blender_test(
+      bevel_optix_upscale2x
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_optix_upscale2x.py
+    )
+    set_tests_properties(bevel_optix_upscale2x PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: BV-OPTIX-UPSCALE2X end
+
+# BEVEL: Phase 2C begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lt03.py")
+  add_blender_test(
+    bevel_lt03
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lt03.py
+  )
+  set_tests_properties(bevel_lt03 PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_mat08.py")
+  add_blender_test(
+    bevel_mat08
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_mat08.py
+  )
+  set_tests_properties(bevel_mat08 PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lt04.py")
+  add_blender_test(
+    bevel_lt04
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lt04.py
+  )
+  set_tests_properties(bevel_lt04 PROPERTIES LABELS bevel)
+endif()
+# BEVEL: Phase 2C end
+
+# BEVEL: Phase 3A begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_cuda_spec.py")
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_cuda_spec
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_cuda_spec.py
+    )
+    set_tests_properties(bevel_cuda_spec PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: Phase 3A end
+
+# BEVEL: Phase 4A begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_optix_opaque.py")
+  if(WITH_CYCLES_DEVICE_OPTIX)
+    add_blender_test(
+      bevel_optix_opaque
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_optix_opaque.py
+    )
+    set_tests_properties(bevel_optix_opaque PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_shadow_direct.py")
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_shadow_direct
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_shadow_direct.py
+    )
+    set_tests_properties(bevel_shadow_direct PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_perceptual_as.py")
+  add_blender_test(
+    bevel_perceptual_as
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_perceptual_as.py
+  )
+  set_tests_properties(bevel_perceptual_as PROPERTIES LABELS bevel)
+endif()
+# BEVEL: Phase 4A end
+
+# BEVEL: Phase 4B begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_smart_upscale.py")
+  add_blender_test(
+    bevel_smart_upscale
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_smart_upscale.py
+  )
+  set_tests_properties(bevel_smart_upscale PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_async_bvh.py")
+  if(WITH_CYCLES_DEVICE_OPTIX)
+    add_blender_test(
+      bevel_async_bvh
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_async_bvh.py
+    )
+    set_tests_properties(bevel_async_bvh PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: Phase 4B end
+
+# BEVEL: Phase 3C begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_packed_mip_streaming.py")
+  add_blender_test(
+    bevel_packed_mip_streaming
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_packed_mip_streaming.py
+  )
+  set_tests_properties(bevel_packed_mip_streaming PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+# BEVEL: Phase 3C end
+
+# BEVEL: Phase 4C begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_multi_work_steal.py")
+  add_blender_test(
+    bevel_multi_work_steal
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_multi_work_steal.py
+  )
+  set_tests_properties(bevel_multi_work_steal PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_metalfx.py")
+  add_blender_test(
+    bevel_metalfx
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_metalfx.py
+  )
+  set_tests_properties(bevel_metalfx PROPERTIES LABELS bevel)
+endif()
+# BEVEL: Phase 4C end
+
+# BEVEL: Phase 5A begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_light_ray_fast.py")
+  add_blender_test(
+    bevel_light_ray_fast
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_light_ray_fast.py
+  )
+  set_tests_properties(bevel_light_ray_fast PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_auto_portals.py")
+  add_blender_test(
+    bevel_auto_portals
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_auto_portals.py
+  )
+  set_tests_properties(bevel_auto_portals PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_smart_clamp.py")
+  add_blender_test(
+    bevel_smart_clamp
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_smart_clamp.py
+  )
+  set_tests_properties(bevel_smart_clamp PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+# BEVEL: Phase 5A end
+
+# BEVEL: Phase 5B begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_wavefront_slim.py")
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_wavefront_slim
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_wavefront_slim.py
+    )
+    set_tests_properties(bevel_wavefront_slim PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_vp_camfast.py")
+  add_blender_test(
+    bevel_vp_camfast
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_vp_camfast.py
+  )
+  set_tests_properties(bevel_vp_camfast PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_geom_compact.py")
+  if(WITH_CYCLES_DEVICE_OPTIX OR WITH_CYCLES_DEVICE_CUDA)
+    add_blender_test(
+      bevel_geom_compact
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_geom_compact.py
+    )
+    set_tests_properties(bevel_geom_compact PROPERTIES
+      RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+    )
+  endif()
+endif()
+# BEVEL: Phase 5B end
+
+# BEVEL: Phase 7A begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_emissive_prune.py")
+  add_blender_test(
+    bevel_emissive_prune
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_emissive_prune.py
+  )
+  set_tests_properties(bevel_emissive_prune PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pass_fast.py")
+  add_blender_test(
+    bevel_pass_fast
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_pass_fast.py
+  )
+  set_tests_properties(bevel_pass_fast PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lookdev_clay.py")
+  add_blender_test(
+    bevel_lookdev_clay
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_lookdev_clay.py
+  )
+  set_tests_properties(bevel_lookdev_clay PROPERTIES LABELS bevel)
+endif()
+# BEVEL: Phase 7A end
+
+# BEVEL: Phase 7B / 8A / 8B begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_vol_fast.py")
+  add_blender_test(
+    bevel_vol_fast
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_vol_fast.py
+  )
+  set_tests_properties(bevel_vol_fast PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_svm_opt.py")
+  add_blender_test(
+    bevel_svm_opt
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_svm_opt.py
+  )
+  set_tests_properties(bevel_svm_opt PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_sss_rr.py")
+  add_blender_test(
+    bevel_sss_rr
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_sss_rr.py
+  )
+  set_tests_properties(bevel_sss_rr PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 1800 LABELS "bevel;bevel_gpu"
+  )
+endif()
+# BEVEL: Phase 7B / 8A / 8B end
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_branding.py")
+  add_blender_test(
+    bevel_branding
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_branding.py
+  )
+  set_tests_properties(bevel_branding PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_import_prefs.py")
+  add_blender_test(
+    bevel_import_prefs
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_import_prefs.py
+  )
+  set_tests_properties(bevel_import_prefs PROPERTIES LABELS bevel)
+endif()
+
+# BEVEL: Phase 5.2 begin
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_scene_check.py")
+  add_blender_test(
+    bevel_scene_check
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_scene_check.py
+  )
+  set_tests_properties(bevel_scene_check PROPERTIES LABELS bevel)
+endif()
+# BEVEL: Phase 5.2 end
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_update_check.py")
+  add_blender_test(
+    bevel_update_check
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/test_bevel_update_check.py
+  )
+  set_tests_properties(bevel_update_check PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/build_files/bevel/test_bevel_package.py")
+  add_python_test(
+    bevel_package
+    ${CMAKE_SOURCE_DIR}/build_files/bevel/test_bevel_package.py
+  )
+  set_tests_properties(bevel_package PROPERTIES LABELS bevel)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tools/bevel/test_verify_release_manifest.py")
+  add_python_test(
+    bevel_verify_release_manifest
+    ${CMAKE_SOURCE_DIR}/tools/bevel/test_verify_release_manifest.py
+  )
+  set_tests_properties(bevel_verify_release_manifest PROPERTIES LABELS bevel)
+endif()
+
+set(_bevel_stock_blender "${BEVEL_STOCK_BLENDER}")
+if(NOT _bevel_stock_blender AND DEFINED ENV{BEVEL_STOCK_BLENDER})
+  set(_bevel_stock_blender "$ENV{BEVEL_STOCK_BLENDER}")
+endif()
+
+if(_bevel_stock_blender AND TEST_SRC_DIR_EXISTS)
+  # Ensure off_identity output directory is outside CMAKE_SOURCE_DIR even when
+  # CMAKE_BINARY_DIR is placed inside the source tree (e.g., build_ci/).
+  file(RELATIVE_PATH _bevel_out_rel "${CMAKE_SOURCE_DIR}" "${TEST_OUT_DIR}")
+  if(_bevel_out_rel MATCHES "^\\.\\." OR IS_ABSOLUTE "${_bevel_out_rel}")
+    set(_bevel_identity_out_root "${TEST_OUT_DIR}")
+  else()
+    get_filename_component(_bevel_src_parent "${CMAKE_SOURCE_DIR}" DIRECTORY)
+    set(_bevel_identity_out_root "${_bevel_src_parent}/bevel_ctest_out")
+    unset(_bevel_src_parent)
+  endif()
+  unset(_bevel_out_rel)
+
+  add_blender_test(
+    bevel_off_identity_cpu
+    --python ${CMAKE_CURRENT_LIST_DIR}/bevel/bevel_measure.py --
+    off_identity --stock "${_bevel_stock_blender}" --devices CPU --scenes tests
+    --out "${_bevel_identity_out_root}/bevel_off_identity_cpu"
+  )
+  set_tests_properties(bevel_off_identity_cpu PROPERTIES LABELS bevel)
+
+  set(_bevel_gpu_devices "")
+  if(APPLE)
+    set(_bevel_gpu_devices "METAL")
+  else()
+    if(WITH_CYCLES_DEVICE_OPTIX)
+      list(APPEND _bevel_gpu_devices "OPTIX")
+    endif()
+    if(WITH_CYCLES_DEVICE_CUDA)
+      list(APPEND _bevel_gpu_devices "CUDA")
+    endif()
+  endif()
+  if(_bevel_gpu_devices)
+    string(JOIN "," _bevel_gpu_devices_csv ${_bevel_gpu_devices})
+    add_blender_test(
+      bevel_off_identity_gpu
+      --python ${CMAKE_CURRENT_LIST_DIR}/bevel/bevel_measure.py --
+      off_identity --stock "${_bevel_stock_blender}" --devices "${_bevel_gpu_devices_csv}"
+      --scenes tests --out "${_bevel_identity_out_root}/bevel_off_identity_gpu"
+    )
+    set_tests_properties(bevel_off_identity_gpu PROPERTIES RUN_SERIAL TRUE LABELS "bevel;bevel_gpu")
+  endif()
+  unset(_bevel_gpu_devices)
+  unset(_bevel_gpu_devices_csv)
+  unset(_bevel_identity_out_root)
+endif()
+unset(_bevel_stock_blender)
+# BEVEL: F0 end

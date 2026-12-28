@@ -8,6 +8,9 @@
 
 #  include "device/metal/device.h"
 #  include "device/metal/device_impl.h"
+/* BEVEL: BV-DN05 begin */
+#  include "integrator/denoiser_metalfx.h"
+/* BEVEL: BV-DN05 end */
 #  include "integrator/denoiser_oidn_gpu.h"
 
 #endif
@@ -75,6 +78,11 @@ void device_metal_info(vector<DeviceInfo> &devices)
       info.denoisers |= DENOISER_OPENIMAGEDENOISE;
     }
 #  endif
+    /* BEVEL: BV-DN05 begin */
+    if (MetalFXDenoiser::is_metal_device_supported(device)) {
+      info.denoisers |= DENOISER_METALFX;
+    }
+    /* BEVEL: BV-DN05 end */
 
     info.has_nanovdb = true;
     info.has_mnee_ = true;
@@ -101,6 +109,12 @@ void device_metal_info(vector<DeviceInfo> &devices)
       LOG_INFO << "Device with id \"" << info.id << "\" supports "
                << denoiserTypeToHumanReadable(DENOISER_OPENIMAGEDENOISE) << ".";
     }
+    /* BEVEL: BV-DN05 begin */
+    if (info.denoisers & DENOISER_METALFX) {
+      LOG_INFO << "Device with id \"" << info.id << "\" supports "
+               << denoiserTypeToHumanReadable(DENOISER_METALFX) << ".";
+    }
+    /* BEVEL: BV-DN05 end */
   }
 }
 

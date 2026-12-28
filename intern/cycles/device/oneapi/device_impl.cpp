@@ -1293,7 +1293,14 @@ void OneapiDevice::set_global_memory(SyclQueue *queue_,
     return;
   }
   KERNEL_DATA_ARRAY(KernelData, data)
+/* BEVEL: BV-B10-3 begin */
+/* No Bevel variant on this backend (kernel/bevel_data_arrays.h). */
+#  define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #  include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#  undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
   else
   {
     std::cerr << "Can't found global/constant memory with name \"" << matched_name << "\"!"

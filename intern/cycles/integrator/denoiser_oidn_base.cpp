@@ -127,6 +127,20 @@ void OIDNDenoiserBase::release_all_resources()
   use_pass_normal_ = false;
 }
 
+/* BEVEL: BV-PASS-FAST begin */
+void OIDNDenoiserBase::bevel_reset_detached_state()
+{
+  albedo_filter_ = nullptr;
+  normal_filter_ = nullptr;
+  oidn_filter_ = nullptr;
+  oidn_device_ = nullptr;
+  is_configured_ = false;
+  configured_size_ = make_int2(0, 0);
+  use_pass_albedo_ = false;
+  use_pass_normal_ = false;
+}
+/* BEVEL: BV-PASS-FAST end */
+
 bool OIDNDenoiserBase::denoise_configure_if_needed(int width, int height)
 {
   const int2 size = make_int2(width, height);

@@ -156,7 +156,8 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
                                  bool use_particle_hair,
                                  bool show_lights,
                                  BlenderObjectCulling &culling,
-                                 TaskPool *geom_task_pool)
+                                 TaskPool *geom_task_pool,
+                                 const bool bevel_motion_pass_only)
 {
   const bool is_instance = b_deg_iter_data.dupli_object_current;
   blender::Object *b_parent = is_instance ? b_deg_iter_data.dupli_parent : &b_ob;
@@ -182,6 +183,26 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   if (!object_is_geometry(b_ob_info)) {
     return nullptr;
   }
+
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  if (bevel_motion_pass_only) {
+    const ObjectKey key(b_parent, persistent_id, b_ob_info.real_object, use_particle_hair);
+    Object *object = object_map.find(key);
+    if (object) {
+      Transform mp_tfm = tfm;
+      object->adjust_volume_tfm(mp_tfm);
+      if (motion_time < 0.0f) {
+        object->bevel_motion_pass_pre = mp_tfm;
+        object->bevel_has_motion_pass_pre = true;
+      }
+      else {
+        object->bevel_motion_pass_post = mp_tfm;
+        object->bevel_has_motion_pass_post = true;
+      }
+    }
+    return object;
+  }
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   /* Perform object culling. */
   if (object_is_light(b_ob)) {
@@ -452,7 +473,8 @@ bool BlenderSync::sync_object_attributes(blender::Object &b_ob,
 void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                                blender::bScreen *b_screen,
                                blender::View3D *b_v3d,
-                               const float motion_time)
+                               const float motion_time,
+                               const bool bevel_motion_pass_only)
 {
   /* Task pool for multithreaded geometry sync. */
   TaskPool geom_task_pool;
@@ -531,7 +553,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                   false,
                   show_lights,
                   culling,
-                  sync_hair ? nullptr : &geom_task_pool);
+                  sync_hair ? nullptr : &geom_task_pool,
+                  bevel_motion_pass_only);
     }
 
     /* Particle hair as separate object. */
@@ -543,7 +566,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                   true,
                   show_lights,
                   culling,
-                  &geom_task_pool);
+                  &geom_task_pool,
+                  bevel_motion_pass_only);
     }
 
     cancel = progress.get_cancel();
@@ -670,6 +694,39 @@ void BlenderSync::sync_objects_and_motion(blender::RenderData &b_render,
     /* sync object */
     sync_objects(b_depsgraph, b_screen, b_v3d, relative_time);
   }
+
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  if (scene->bevel_need_motion_pass_with_blur()) {
+    for (Object *ob : scene->objects) {
+      ob->bevel_has_motion_pass_pre = false;
+      ob->bevel_has_motion_pass_post = false;
+    }
+
+    Camera *cam = scene->camera;
+    cam->bevel_have_motion_pass_frame = false;
+    cam->bevel_motion_pass_cam_pre = cam->get_matrix();
+    cam->bevel_motion_pass_cam_post = cam->get_matrix();
+    cam->bevel_motion_pass_fov_pre = cam->get_fov();
+    cam->bevel_motion_pass_fov_post = cam->get_fov();
+    cam->bevel_motion_pass_viewplane_pre = cam->viewplane;
+    cam->bevel_motion_pass_viewplane_post = cam->viewplane;
+
+    for (const float delta : {-1.0f, 1.0f}) {
+      const float time = frame_center + subframe_center + frame_center_delta + delta;
+      const int frame = (int)floorf(time);
+      const float subframe = time - frame;
+      RE_engine_frame_set(b_engine, frame, subframe);
+
+      if (b_cam) {
+        bevel_sync_camera_motion_pass(b_render, b_cam, width, height, delta < 0.0f);
+      }
+      sync_objects(b_depsgraph, b_screen, b_v3d, delta, true);
+    }
+
+    cam->tag_modified();
+    scene->object_manager->tag_update(scene, ObjectManager::TRANSFORM_MODIFIED);
+  }
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   geometry_motion_attribute_synced.clear();
 

@@ -1,4 +1,15 @@
-This repository is only used as a mirror. Blender development happens on projects.blender.org.
+## Summary
 
-To get started with contributing code, please see:
-https://developer.blender.org/docs/handbook/contributing/
+<!-- Briefly describe what this PR changes and why. -->
+
+## Testing
+
+- [ ] C++ unit tests (`ctest`) pass
+- [ ] `Stock Cycles` mode stays unaffected (CPU matches Blender 5.3.1, GPU stays within repeat floor)
+- [ ] Cross-platform builds / kernel macros checked (CUDA, OptiX, Metal, CPU)
+
+## Checklist
+
+- [ ] New engine code lives in `bevel_*` files with minimal `/* BEVEL: ... */` hooks in upstream files
+- [ ] No new `.blend` DNA (`source/blender/makesdna/` untouched; ID properties only)
+- [ ] No proprietary SDKs/binaries or non-CC0 test assets added

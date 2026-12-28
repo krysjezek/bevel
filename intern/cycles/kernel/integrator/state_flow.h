@@ -56,6 +56,14 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
     return;
   }
 
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) == 0ULL) {
+    return;
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#endif
+
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_VOLUME_PRIMARY_TRANSMIT) {
     kernel_assert(kernel_data.film.pass_volume_majorant != PASS_UNUSED);
 

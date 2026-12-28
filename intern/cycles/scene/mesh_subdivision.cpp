@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "scene/attribute.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+/* BEVEL: BV-DISP end */
 #include "scene/mesh.h"
 
 #include "subd/interpolation.h"
@@ -85,6 +88,12 @@ void Mesh::tessellate(SubdParams &params)
 
     /* Split patches. */
     DiagSplit split(params);
+    /* BEVEL: BV-DISP begin */
+    BevelDispSplitConfig bevel_split_cfg;
+    if (bevel_disp_get_mesh_split_config(this, bevel_split_cfg)) {
+      split.set_bevel_config(bevel_split_cfg);
+    }
+    /* BEVEL: BV-DISP end */
     split.split_patches(osd_patches.data(), sizeof(OsdPatch));
 
     /* Setup interpolation. */
@@ -156,6 +165,12 @@ void Mesh::tessellate(SubdParams &params)
 
     /* Split patches. */
     DiagSplit split(params);
+    /* BEVEL: BV-DISP begin */
+    BevelDispSplitConfig bevel_split_cfg;
+    if (bevel_disp_get_mesh_split_config(this, bevel_split_cfg)) {
+      split.set_bevel_config(bevel_split_cfg);
+    }
+    /* BEVEL: BV-DISP end */
     split.split_patches(linear_patches.data(), sizeof(LinearQuadPatch));
 
     /* Setup interpolation. */

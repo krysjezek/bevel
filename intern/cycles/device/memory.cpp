@@ -76,6 +76,14 @@ device_memory::device_memory(Device *device,
 
 device_memory::~device_memory()
 {
+  /* BEVEL: BV-P2B-1 begin */
+  if (bevel_host_pinned_allocated_ && host_pointer != nullptr && host_pointer != shared_pointer) {
+    bevel_host_free_buffer(host_pointer, bevel_host_pinned_size_, true);
+    host_pointer = nullptr;
+    bevel_host_pinned_allocated_ = false;
+    bevel_host_pinned_size_ = 0;
+  }
+  /* BEVEL: BV-P2B-1 end */
   assert(shared_pointer == nullptr);
   assert(shared_counter == 0);
 }
@@ -90,10 +98,21 @@ string device_memory::log_name() const
   return (name_) ? name_ : "unknown";
 }
 
-void *device_memory::host_alloc(const size_t size)
+/* BEVEL: BV-P2B-1 begin */
+void *device_memory::bevel_host_alloc(const size_t size, bool &out_pinned)
 {
+  out_pinned = false;
   if (!size) {
     return nullptr;
+  }
+
+  if (flags & MEM_FLAG_HOST_PINNED) {
+    void *pinned_ptr = device->bevel_host_alloc_pinned(size);
+    if (pinned_ptr != nullptr) {
+      out_pinned = true;
+      device->stats.mem_alloc(size);
+      return pinned_ptr;
+    }
   }
 
   void *ptr = device->host_alloc(type, size);
@@ -105,13 +124,45 @@ void *device_memory::host_alloc(const size_t size)
   return ptr;
 }
 
+void device_memory::bevel_host_free_buffer(void *ptr, const size_t size, const bool is_pinned)
+{
+  if (is_pinned) {
+    device->bevel_host_free_pinned(ptr, size);
+    device->stats.mem_free(size);
+  }
+  else {
+    device->host_free(type, ptr, size);
+  }
+}
+/* BEVEL: BV-P2B-1 end */
+
+void *device_memory::host_alloc(const size_t size)
+{
+  /* BEVEL: BV-P2B-1 begin */
+  bool pinned = false;
+  void *ptr = bevel_host_alloc(size, pinned);
+  bevel_host_pinned_allocated_ = pinned;
+  bevel_host_pinned_size_ = pinned ? size : 0;
+  return ptr;
+  /* BEVEL: BV-P2B-1 end */
+}
+
 void device_memory::host_and_device_free()
 {
   if (host_pointer) {
     if (host_pointer != shared_pointer) {
-      device->host_free(type, host_pointer, memory_size());
+      /* BEVEL: BV-P2B-1 begin */
+      bevel_host_free_buffer(
+          host_pointer,
+          bevel_host_pinned_allocated_ ? bevel_host_pinned_size_ : memory_size(),
+          bevel_host_pinned_allocated_);
+      /* BEVEL: BV-P2B-1 end */
     }
     host_pointer = nullptr;
+    /* BEVEL: BV-P2B-1 begin */
+    bevel_host_pinned_allocated_ = false;
+    bevel_host_pinned_size_ = 0;
+    /* BEVEL: BV-P2B-1 end */
   }
 
   if (device_pointer) {
@@ -127,8 +178,14 @@ void device_memory::host_only_free()
 {
   /* Free only the host buffer, leaving device allocation intact. */
   if (host_pointer && host_pointer != shared_pointer) {
-    device->host_free(type, host_pointer, memory_size());
+    /* BEVEL: BV-P2B-1 begin */
+    bevel_host_free_buffer(host_pointer,
+                           bevel_host_pinned_allocated_ ? bevel_host_pinned_size_ : memory_size(),
+                           bevel_host_pinned_allocated_);
     host_pointer = nullptr;
+    bevel_host_pinned_allocated_ = false;
+    bevel_host_pinned_size_ = 0;
+    /* BEVEL: BV-P2B-1 end */
   }
 }
 

@@ -98,5 +98,11 @@ KERNEL_DATA_ARRAY_WRITABLE(uint8_t, image_texture_tile_access_state)
 KERNEL_DATA_ARRAY(KernelImageUDIM, image_texture_udims)
 KERNEL_DATA_ARRAY(KernelImageInfo, image_info)
 
+/* BEVEL: BV-B10-3 begin */
+#ifndef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+#  include "kernel/bevel_data_arrays.h"
+#endif
+/* BEVEL: BV-B10-3 end */
+
 #undef KERNEL_DATA_ARRAY
 #undef KERNEL_DATA_ARRAY_WRITABLE

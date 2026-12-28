@@ -14,6 +14,13 @@ void work_balance_do_initial(vector<WorkBalanceInfo> &work_balance_infos)
 
   if (num_infos == 1) {
     work_balance_infos[0].weight = 1.0;
+    /* BEVEL: BV-MG01 begin */
+    work_balance_infos[0].active_pixels = 0;
+    work_balance_infos[0].prev_active_pixels = 0;
+    work_balance_infos[0].total_pixels = 0;
+    work_balance_infos[0].has_active_pixels = false;
+    work_balance_infos[0].ema_rate = 0.0;
+    /* BEVEL: BV-MG01 end */
     return;
   }
   if (num_infos == 0) {
@@ -24,6 +31,13 @@ void work_balance_do_initial(vector<WorkBalanceInfo> &work_balance_infos)
   const double weight = 1.0 / num_infos;
   for (WorkBalanceInfo &balance_info : work_balance_infos) {
     balance_info.weight = weight;
+    /* BEVEL: BV-MG01 begin */
+    balance_info.active_pixels = 0;
+    balance_info.prev_active_pixels = 0;
+    balance_info.total_pixels = 0;
+    balance_info.has_active_pixels = false;
+    balance_info.ema_rate = 0.0;
+    /* BEVEL: BV-MG01 end */
   }
 }
 

@@ -186,6 +186,43 @@ bool KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
 #endif
 }
 
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+bool BEVEL_KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
+    const ThreadKernelGlobalsCPU *kg,
+    ccl_global float *render_buffer,
+    const int x,
+    const int y,
+    const int sx,
+    const int sy,
+    const int sw,
+    const int sh,
+    const float threshold,
+    const int reset,
+    const int offset,
+    const int stride)
+{
+#ifdef KERNEL_STUB
+  STUB_ASSERT(KERNEL_ARCH, bevel_adaptive_sampling_convergence_check);
+  (void)kg;
+  (void)render_buffer;
+  (void)x;
+  (void)y;
+  (void)sx;
+  (void)sy;
+  (void)sw;
+  (void)sh;
+  (void)threshold;
+  (void)reset;
+  (void)offset;
+  (void)stride;
+  return false;
+#else
+  return bevel_film_adaptive_sampling_convergence_check(
+      kg, render_buffer, x, y, sx, sy, sw, sh, threshold, reset, offset, stride);
+#endif
+}
+/* BEVEL: BV-PERCEPTUAL-AS end */
+
 void KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_filter_x)(const ThreadKernelGlobalsCPU *kg,
                                                            ccl_global float *render_buffer,
                                                            const int y,

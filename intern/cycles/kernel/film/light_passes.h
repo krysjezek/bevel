@@ -11,6 +11,12 @@
 #include "kernel/sample/pattern.h"
 #include "util/atomic.h"
 
+#ifdef __BEVEL_SMART_CLAMP__
+/* BEVEL: BV-SMART-CLAMP begin */
+#  include "kernel/film/bevel_smart_clamp.h"
+/* BEVEL: BV-SMART-CLAMP end */
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* --------------------------------------------------------------------
@@ -27,6 +33,12 @@ ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval,
                                       const float3 wo,
                                       Spectrum value)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  /* BEVEL: Phase 15 P15-B1: Slim 3-register BsdfEval skips per-lobe diffuse/glossy tracking. */
+  (void)sc;
+  (void)wo;
+  eval->sum = value;
+#else
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
 
@@ -44,13 +56,18 @@ ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval,
   }
 
   eval->sum = value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval, Spectrum value)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  eval->sum = value;
+#else
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
   eval->sum = value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
@@ -58,6 +75,11 @@ ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
                                        const float3 wo,
                                        Spectrum value)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  (void)sc;
+  (void)wo;
+  eval->sum += value;
+#else
   if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
     eval->diffuse += value;
   }
@@ -71,6 +93,7 @@ ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
   }
 
   eval->sum += value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval, Spectrum value)
@@ -85,16 +108,24 @@ ccl_device_inline bool bsdf_eval_is_zero(ccl_private BsdfEval *eval)
 
 ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, const float value)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  eval->sum *= value;
+#else
   eval->diffuse *= value;
   eval->glossy *= value;
   eval->sum *= value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, Spectrum value)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  eval->sum *= value;
+#else
   eval->diffuse *= value;
   eval->glossy *= value;
   eval->sum *= value;
+#endif
 }
 
 ccl_device_inline Spectrum bsdf_eval_sum(const ccl_private BsdfEval *eval)
@@ -104,16 +135,26 @@ ccl_device_inline Spectrum bsdf_eval_sum(const ccl_private BsdfEval *eval)
 
 ccl_device_inline Spectrum bsdf_eval_pass_diffuse_weight(const ccl_private BsdfEval *eval)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  (void)eval;
+  return zero_spectrum();
+#else
   /* Ratio of diffuse weight to recover proportions for writing to render pass.
    * We assume reflection, transmission and volume scatter to be exclusive. */
   return safe_divide(eval->diffuse, eval->sum);
+#endif
 }
 
 ccl_device_inline Spectrum bsdf_eval_pass_glossy_weight(const ccl_private BsdfEval *eval)
 {
+#if defined(BEVEL_SPEC_NO_LIGHT_PASSES) && !defined(__BEVEL_LT04__)
+  (void)eval;
+  return zero_spectrum();
+#else
   /* Ratio of glossy weight to recover proportions for writing to render pass.
    * We assume reflection, transmission and volume scatter to be exclusive. */
   return safe_divide(eval->glossy, eval->sum);
+#endif
 }
 
 /* --------------------------------------------------------------------
@@ -389,6 +430,36 @@ ccl_device_inline void film_write_combined_transparent_pass(
   film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, contribution);
 }
 
+#if defined(__PASSES__) && defined(__BEVEL_LT03__)
+/* BEVEL: BV-LT03 begin */
+#  ifndef BEVEL_LT03_COLD
+#    if defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__)
+#      define BEVEL_LT03_COLD ccl_device_forceinline
+#    else
+#      define BEVEL_LT03_COLD ccl_attr_maybe_unused static ccl_never_inline
+#    endif
+#  endif
+/* Capture emitters seen through clear architectural glass in the Emission pass without
+ * altering Combined or any other light pass. Directly visible paths (`!(path_flag &
+ * PATH_RAY_ANY_PASS)`) are already written by stock `film_write_emission_or_background_pass`. */
+BEVEL_LT03_COLD void bevel_lt03_write_behind_glass_emission(
+    KernelGlobals kg,
+    const uint32_t path_flag,
+    const bool is_shadowcatcher,
+    const int pass,
+    const Spectrum contribution,
+    ccl_global float *ccl_restrict buffer)
+{
+  if (!is_shadowcatcher && (path_flag & PATH_RAY_ANY_PASS) != 0U &&
+      (path_flag & PATH_RAY_BEVEL_CLEAR_TRANSMIT) != 0U && pass != PASS_UNUSED &&
+      pass == kernel_data.film.pass_emission)
+  {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_emission, contribution);
+  }
+}
+/* BEVEL: BV-LT03 end */
+#endif
+
 /* Write background or emission to appropriate pass. */
 ccl_device_inline void film_write_emission_or_background_pass(
     KernelGlobals kg,
@@ -419,12 +490,25 @@ ccl_device_inline void film_write_emission_or_background_pass(
 #  endif /* __DENOISING_FEATURES__ */
 
   const bool is_shadowcatcher = (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) != 0;
+#  ifndef BEVEL_SPEC_NO_DATA_PASSES
   if (!is_shadowcatcher && lightgroup != LIGHTGROUP_NONE &&
       kernel_data.film.pass_lightgroup != PASS_UNUSED)
   {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
                              contribution);
   }
+#  else
+  (void)lightgroup;
+#  endif
+
+#  ifdef __BEVEL_LT03__
+  /* BEVEL: BV-LT03 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL)) {
+    bevel_lt03_write_behind_glass_emission(
+        kg, path_flag, is_shadowcatcher, pass, contribution, buffer);
+  }
+  /* BEVEL: BV-LT03 end */
+#  endif
 
   if (!(path_flag & PATH_RAY_ANY_PASS)) {
     /* Directly visible, write to emission or background pass. */
@@ -435,6 +519,7 @@ ccl_device_inline void film_write_emission_or_background_pass(
      * compositing back together of the combined pass. */
     return;
   }
+#  ifndef BEVEL_SPEC_NO_LIGHT_PASSES
   else if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
     if (path_flag & PATH_RAY_SURFACE_PASS) {
       /* Indirectly visible through reflection. */
@@ -477,6 +562,7 @@ ccl_device_inline void film_write_emission_or_background_pass(
                         kernel_data.film.pass_volume_indirect;
     }
   }
+#  endif
 
   /* Single write call for GPU coherence. */
   if (pass_offset != PASS_UNUSED) {
@@ -492,7 +578,22 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
 {
   /* The throughput for shadow paths already contains the light shader evaluation. */
   Spectrum contribution = INTEGRATOR_STATE(state, shadow_path, throughput);
+#ifdef __BEVEL_SMART_CLAMP__
+  /* BEVEL: BV-SMART-CLAMP begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_SMART_CLAMP) != 0ULL)) {
+    bevel_smart_clamp_light_cold(kg,
+                                 &contribution,
+                                 INTEGRATOR_STATE(state, shadow_path, bounce),
+                                 INTEGRATOR_STATE(state, shadow_path, diffuse_bounce),
+                                 INTEGRATOR_STATE(state, shadow_path, flag));
+  }
+  else {
+    film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+  }
+  /* BEVEL: BV-SMART-CLAMP end */
+#else
   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+#endif
 
   ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
 
@@ -518,7 +619,7 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
   /* Direct light shadow. */
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
 
-#ifdef __PASSES__
+#if defined(__PASSES__) && (!defined(BEVEL_SPEC_NO_DATA_PASSES) || !defined(BEVEL_SPEC_NO_LIGHT_PASSES))
   if (kernel_data.film.light_pass_flag & PASS_ANY) {
     const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
 
@@ -528,13 +629,16 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
       return;
     }
 
+#  ifndef BEVEL_SPEC_NO_DATA_PASSES
     /* Write lightgroup pass. LIGHTGROUP_NONE is ~0 so decode from unsigned to signed */
     const int lightgroup = (int)(INTEGRATOR_STATE(state, shadow_path, lightgroup)) - 1;
     if (lightgroup != LIGHTGROUP_NONE && kernel_data.film.pass_lightgroup != PASS_UNUSED) {
       film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
                                contribution);
     }
+#  endif
 
+#  ifndef BEVEL_SPEC_NO_LIGHT_PASSES
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
       int pass_offset = PASS_UNUSED;
 
@@ -584,6 +688,7 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
         film_write_pass_spectrum(buffer + pass_offset, contribution);
       }
     }
+#  endif
   }
 #endif
 }
@@ -635,7 +740,22 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
                                              ccl_global float *ccl_restrict render_buffer)
 {
   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L;
+#ifdef __BEVEL_SMART_CLAMP__
+  /* BEVEL: BV-SMART-CLAMP begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_SMART_CLAMP) != 0ULL)) {
+    bevel_smart_clamp_light_cold(kg,
+                                 &contribution,
+                                 INTEGRATOR_STATE(state, path, bounce) - 1,
+                                 INTEGRATOR_STATE(state, path, diffuse_bounce),
+                                 INTEGRATOR_STATE(state, path, flag));
+  }
+  else {
+    film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+  }
+  /* BEVEL: BV-SMART-CLAMP end */
+#else
   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+#endif
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
@@ -665,7 +785,22 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
                                                   const int lightgroup = LIGHTGROUP_NONE)
 {
   Spectrum contribution = L;
+#ifdef __BEVEL_SMART_CLAMP__
+  /* BEVEL: BV-SMART-CLAMP begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_SMART_CLAMP) != 0ULL)) {
+    bevel_smart_clamp_light_cold(kg,
+                                 &contribution,
+                                 INTEGRATOR_STATE(state, path, bounce) - 1,
+                                 INTEGRATOR_STATE(state, path, diffuse_bounce),
+                                 INTEGRATOR_STATE(state, path, flag));
+  }
+  else {
+    film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+  }
+  /* BEVEL: BV-SMART-CLAMP end */
+#else
   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+#endif
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
@@ -685,7 +820,22 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
                                                    const int lightgroup = LIGHTGROUP_NONE)
 {
   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L * mis_weight;
+#ifdef __BEVEL_SMART_CLAMP__
+  /* BEVEL: BV-SMART-CLAMP begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_SMART_CLAMP) != 0ULL)) {
+    bevel_smart_clamp_light_cold(kg,
+                                 &contribution,
+                                 INTEGRATOR_STATE(state, path, bounce) - 1,
+                                 INTEGRATOR_STATE(state, path, diffuse_bounce),
+                                 INTEGRATOR_STATE(state, path, flag));
+  }
+  else {
+    film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+  }
+  /* BEVEL: BV-SMART-CLAMP end */
+#else
   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+#endif
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);

@@ -40,6 +40,14 @@ class OptiXDenoiser : public DenoiserGPU {
   /* Configure existing OptiX denoiser descriptor for the use for the given task. */
   virtual bool denoise_configure_if_needed(DenoiseContext &context) override;
 
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  /* Read and preprocess into a dedicated packed 1x input buffer when 2x upscaling so OptiX never
+   * aliases input and 2x output in-place inside `render_buffers`. */
+  virtual void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass) override;
+  virtual bool denoise_filter_color_preprocess(const DenoiseContext &context,
+                                               const DenoisePass &pass) override;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
   /* Run configured denoiser. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) override;
 
@@ -55,6 +63,13 @@ class OptiXDenoiser : public DenoiserGPU {
    * The memory layout goes as following: [denoiser state][scratch buffer]. */
   device_only_memory<unsigned char> state_;
   OptixDenoiserSizes sizes_ = {};
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  /* Dedicated packed 1x input buffer (`input_w * input_h * num_components`) used only when
+   * `use_upscale_model_` is active, avoiding concurrent in-place read/write overlap with 2x
+   * upscaled output in `render_buffers`. */
+  device_only_memory<float> upscale_input_;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
   bool use_pass_albedo_ = false;
   bool use_pass_normal_ = false;

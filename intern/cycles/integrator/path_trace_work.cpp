@@ -55,6 +55,22 @@ RenderBuffers *PathTraceWork::get_render_buffers()
   return buffers_.get();
 }
 
+/* BEVEL: BV-B9-1 begin */
+void PathTraceWork::bevel_free_transient_device_memory(BevelPipeFreedBytes &freed)
+{
+  if (!buffers_) {
+    return;
+  }
+  freed.buffers += buffers_->buffer.device_pointer ? buffers_->buffer.memory_size() : 0;
+  /* As `PathTrace::device_free()`: empty parameters free the buffer; the next frame's reset
+   * allocates it again. */
+  BufferParams empty_params;
+  empty_params.pass_stride = 0;
+  empty_params.update_offset_stride();
+  buffers_->reset(empty_params);
+}
+/* BEVEL: BV-B9-1 end */
+
 void PathTraceWork::set_effective_buffer_params(
     const BufferParams &effective_big_tile_params,
     const BufferParams &effective_buffer_params,

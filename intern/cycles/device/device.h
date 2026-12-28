@@ -32,6 +32,16 @@ class Scene;
 
 struct OSLGlobals;
 struct ThreadKernelGlobalsCPU;
+/* BEVEL: BV-B9-1 begin */
+struct BevelVramReclaimBudget;
+/* BEVEL: BV-B9-1 end */
+/* BEVEL: BV-B10-2 begin */
+struct BevelCutoutBakeImage;
+/* BEVEL: BV-B10-2 end */
+/* BEVEL: BV-SMART-UPSCALE-GPU begin */
+struct BevelSmartUpscaleLanczosParams;
+struct BevelSmartUpscaleRcasParams;
+/* BEVEL: BV-SMART-UPSCALE-GPU end */
 
 /* Device Types */
 
@@ -84,6 +94,11 @@ class DeviceInfo {
   string id = "CPU";
   int num = 0;
   bool display_device = false;          /* GPU is used as a display device. */
+  /* BEVEL: BV-B1-4: true on Windows WDDM GPUs driving an active monitor (even when compute
+   * preemption is supported so stock `display_device` stays false). Leaves Stock Cycles
+   * completely untouched while letting Bevel cap its default path-state pool for desktop
+   * responsiveness / WDDM TDR safety. */
+  bool bevel_wddm_display_device = false;
   bool has_nanovdb = false;             /* Support NanoVDB volumes. */
   bool has_mnee_ = true;                /* Support MNEE. */
   bool has_osl = false;                 /* Support Open Shading Language. */
@@ -253,6 +268,133 @@ class Device {
   /* Used by Metal and OptiX. */
   virtual void release_bvh(BVH * /*bvh*/) {}
 
+  /* BEVEL: BV-B9-1 begin */
+  /* Free device memory whose release was delayed (OptiX BVH buffers freed after a rebuild).
+   * No-op for devices without delayed frees. Called by Persistent Data VRAM hygiene. */
+  virtual void bevel_flush_delayed_frees();
+  /* Move scene data that spilled to mapped host memory back to device memory, within `budget`
+   * (`device/bevel_vram_reclaim.h`). Returns the bytes moved back. 0 for devices without discrete
+   * VRAM; only CUDA/OptiX implement it. Called between frames by host reclaim (Block 9 Part 1b),
+   * when no kernel runs. */
+  virtual size_t bevel_reclaim_host_memory(const BevelVramReclaimBudget &budget);
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-B10-2 begin */
+  /* Fast Cut-Out Shadows: bake (and with `job.verify` verify) the texture-space block grid of one
+   * image on this device (`device/bevel_cutout_bake.h`). False where the device cannot (no Bevel
+   * kernel variant, image not on the device, or scratch refused for memory): the caller keeps that
+   * image's blocks UNKNOWN. */
+  virtual bool bevel_cutout_bake(BevelCutoutBakeImage & /*job*/)
+  {
+    return false;
+  }
+  /* BEVEL: BV-B10-2 end */
+
+  /* BEVEL: BV-P1-2 begin */
+  /* Enable asynchronous pinned staging of per-launch OptiX arguments (Bevel mode only; Stock
+   * Cycles mode stays on the stock synchronous path and allocates no pinned staging buffer). */
+  virtual void set_bevel_async_launch_params(bool /*enabled*/) {}
+  /* BEVEL: BV-P1-2 end */
+
+  /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+  /* Enable two-phase multi-stream batched OptiX BLAS builds and viewport TLAS refit (Bevel mode
+   * only; Stock Cycles mode stays on the stock per-BVH path and allocates no batch streams/slabs).
+   */
+  virtual void set_bevel_async_bvh(bool /*enabled*/) {}
+  virtual bool bevel_build_bvh_batch(const vector<BVH *> & /*bvhs*/,
+                                     const vector<bool> & /*refits*/,
+                                     Progress & /*progress*/)
+  {
+    return false;
+  }
+  /* BEVEL: BV-OPTIX-ASYNC-BVH end */
+
+  /* BEVEL: Phase 3A begin */
+  /* Enable asynchronous NVRTC CUDA shader specialization (Bevel mode only; Stock Cycles mode
+   * never loads NVRTC, never writes cache files, and never dispatches specialized modules). */
+  virtual void set_bevel_shader_specialization(bool /*enabled*/) {}
+  /* BEVEL: Phase 3A end */
+
+  /* BEVEL: BV-SPEC-PREFETCH begin */
+  /* Asynchronously warm-load cached `.bvcs` CUBINs and `CUmodule`s on a background thread during
+   * scene sync so `optimize_for_scene()` can adopt them with near-zero main-thread stall. No-op
+   * on non-CUDA devices and in Stock Cycles mode. */
+  virtual void bevel_prefetch_spec_modules(Scene * /*scene*/) {}
+  virtual void bevel_cancel_spec_prefetch() {}
+  /* BEVEL: BV-SPEC-PREFETCH end */
+
+  /* BEVEL: BV-P2B-1 begin */
+  /* Allocate/free page-locked (pinned) host memory for `MEM_FLAG_HOST_PINNED` buffers (such as
+   * wavefront queue counters). Returning `nullptr` falls back cleanly to regular `host_alloc()`.
+   */
+  virtual void *bevel_host_alloc_pinned(size_t size)
+  {
+    (void)size;
+    return nullptr;
+  }
+  virtual void bevel_host_free_pinned(void *host_pointer, size_t size)
+  {
+    (void)host_pointer;
+    (void)size;
+  }
+  /* BEVEL: BV-P2B-1 end */
+
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+  virtual bool bevel_image_copy_to_subrect(device_image & /*mem*/,
+                                           size_t /*x_offset*/,
+                                           size_t /*y_offset*/,
+                                           size_t /*width*/,
+                                           size_t /*height*/)
+  {
+    return false;
+  }
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
+
+  /* BEVEL: Phase 5B begin */
+  /* Monotonic epoch bumped whenever the device reloads or swaps its active kernel module. */
+  virtual uint64_t bevel_const_copy_epoch() const
+  {
+    return 0;
+  }
+  /* Monotonic epoch bumped whenever the device reloads its active kernel module OR binds a new
+   * `integrator_state` constant-memory struct, so PathTraceWorkGPU never skips re-binding the
+   * main `integrator_state` after a module swap. */
+  virtual uint64_t bevel_integrator_state_epoch() const
+  {
+    return 0;
+  }
+  /* BEVEL: Phase 5B end */
+
+  /* BEVEL: BV-SMART-UPSCALE-GPU begin */
+  /* GPU-resident Smart Upscale kernels (Anti-Ringed Lanczos-3 + AMD FidelityFX FSR 1.0 RCAS) and
+   * raw device scratch helpers (allocated directly via `cuMemAlloc` without `generic_alloc`
+   * host-mapping side effects). Base defaults return false / 0 so CPU, Metal, HIP, oneAPI, and
+   * multi-devices stay transparently on the host TBB path. */
+  virtual bool bevel_smart_upscale_gpu_supported() const
+  {
+    return false;
+  }
+  virtual bool bevel_smart_upscale_gpu_lanczos(const BevelSmartUpscaleLanczosParams & /*params*/)
+  {
+    return false;
+  }
+  virtual bool bevel_smart_upscale_gpu_rcas(const BevelSmartUpscaleRcasParams & /*params*/)
+  {
+    return false;
+  }
+  virtual bool bevel_device_buffer_copy_dtod(device_ptr /*dst*/,
+                                             device_ptr /*src*/,
+                                             size_t /*bytes*/)
+  {
+    return false;
+  }
+  virtual device_ptr bevel_device_scratch_alloc(size_t /*bytes*/)
+  {
+    return 0;
+  }
+  virtual void bevel_device_scratch_free(device_ptr /*ptr*/) {}
+  /* BEVEL: BV-SMART-UPSCALE-GPU end */
+
   /* Inform of BVH limits, return true to force-rebuild all BVHs and kernels. */
   virtual bool set_bvh_limits(size_t /*instance_count*/, size_t /*max_prim_count*/)
   {
@@ -317,6 +459,21 @@ class Device {
   {
     return nullptr;
   }
+
+  /* BEVEL: BV-B1-4 begin */
+  /* Bytes of this device's allocations that live in mapped host memory (textures moved to the
+   * host, or allocations that did not fit). 0 for devices without host mapping. */
+  virtual size_t bevel_host_mapped_bytes() const
+  {
+    return 0;
+  }
+  /* Device-wide free memory (all processes), when the back-end can tell (CUDA/OptiX through
+   * NVML, Windows only). False otherwise; callers then use the per-process query. */
+  virtual bool bevel_device_wide_free_memory(size_t & /*free*/) const
+  {
+    return false;
+  }
+  /* BEVEL: BV-B1-4 end */
 
   /* Guiding */
 
@@ -408,6 +565,13 @@ class GPUDevice : public Device {
   /* Returns true if the image info was copied to the device (meaning, some more
    * re-initialization might be needed). */
   virtual bool load_image_info(DeviceQueue *queue);
+
+  /* BEVEL: BV-B1-4 begin */
+  size_t bevel_host_mapped_bytes() const override
+  {
+    return map_host_used;
+  }
+  /* BEVEL: BV-B1-4 end */
 
  protected:
   /* Memory allocation, only accessed through device_memory. */

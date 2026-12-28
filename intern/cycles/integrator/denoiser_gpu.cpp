@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "integrator/denoiser_gpu.h"
+/* BEVEL: BV-LT02 begin */
+#include "integrator/bevel_light_mixer_denoise.h"
+/* BEVEL: BV-LT02 end */
 
 #include "device/denoise.h"
 #include "device/device.h"
@@ -85,6 +88,9 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
     if (!denoise_ensure(context)) {
       return false;
     }
+    /* BEVEL: BV-B1-4 begin */
+    bevel_has_denoised_ = true;
+    /* BEVEL: BV-B1-4 end */
 
     if (!denoise_filter_guiding_preprocess(context)) {
       LOG_ERROR << "Error preprocessing guiding passes.";
@@ -99,6 +105,64 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
       return false;
     }
 
+    /* BEVEL: BV-LT02 begin */
+    if ((params_.type == DENOISER_OPTIX || params_.type == DENOISER_OPENIMAGEDENOISE) &&
+        bevel_light_mixer_denoise_should_run(
+            params_, bevel_light_mixer_count_passes(buffer_params)) &&
+        buffer_params.width == denoised_buffer_params.width &&
+        buffer_params.height == denoised_buffer_params.height)
+    {
+      for (const BufferPass &bp : buffer_params.passes) {
+        if (bp.type != PASS_COMBINED || bp.lightgroup.empty() || bp.offset == PASS_UNUSED) {
+          continue;
+        }
+        DenoisePass lg_pass(PASS_COMBINED, buffer_params);
+        lg_pass.noisy_offset = bp.offset;
+        lg_pass.denoised_offset = bp.offset;
+        lg_pass.num_components = 3;
+        lg_pass.use_denoising_albedo = true;
+
+        PassAccessor::PassAccessInfo pass_access_info;
+        pass_access_info.type = PASS_COMBINED;
+        pass_access_info.mode = PassMode::NOISY;
+        pass_access_info.is_lightgroup = true;
+        pass_access_info.offset = bp.offset;
+        pass_access_info.use_approximate_shadow_catcher = false;
+        pass_access_info.use_approximate_shadow_catcher_background = false;
+        pass_access_info.show_active_pixels = false;
+
+        const PassAccessorGPU pass_accessor(
+            denoiser_queue_.get(), pass_access_info, 1.0f, context.num_samples);
+        PassAccessor::Destination destination(pass_access_info.type, pass_access_info.mode);
+        destination.d_pixels = context.render_buffers->buffer.device_pointer;
+        destination.num_components = 3;
+        destination.pixel_offset = bp.offset;
+        destination.pixel_stride = context.buffer_params.pass_stride;
+
+        BufferParams read_params = context.buffer_params;
+        read_params.window_x = 0;
+        read_params.window_y = 0;
+        read_params.window_width = read_params.width;
+        read_params.window_height = read_params.height;
+
+        pass_accessor.get_render_tile_pixels(context.render_buffers, read_params, destination);
+
+        if (!denoise_filter_color_preprocess(context, lg_pass)) {
+          return false;
+        }
+        if (!denoise_run(context, lg_pass)) {
+          return false;
+        }
+        if (!denoise_filter_color_postprocess(context, lg_pass)) {
+          return false;
+        }
+        if (!denoiser_queue_->synchronize()) {
+          return false;
+        }
+      }
+    }
+    /* BEVEL: BV-LT02 end */
+
     /* Passes which do not need albedo and hence if real is present it needs to become fake. */
     if (!denoise_pass(context, PASS_SHADOW_CATCHER)) {
       return false;
@@ -112,6 +176,50 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
                                       denoised_buffer_params,
                                       &local_render_buffers,
                                       local_render_buffers.params);
+
+    /* BEVEL: BV-LT02 begin */
+    if ((params_.type == DENOISER_OPTIX || params_.type == DENOISER_OPENIMAGEDENOISE) &&
+        bevel_light_mixer_denoise_should_run(
+            params_, bevel_light_mixer_count_passes(buffer_params)) &&
+        buffer_params.width == denoised_buffer_params.width &&
+        buffer_params.height == denoised_buffer_params.height)
+    {
+      const int64_t width = buffer_params.width;
+      const int64_t height = buffer_params.height;
+      const int64_t dst_stride = denoised_buffer_params.stride * denoised_buffer_params.pass_stride;
+      const int64_t src_stride = local_render_buffers.params.stride *
+                                 local_render_buffers.params.pass_stride;
+      const int64_t dst_base = (denoised_buffer_params.offset + denoised_buffer_params.full_x +
+                                denoised_buffer_params.full_y * denoised_buffer_params.stride) *
+                               denoised_buffer_params.pass_stride;
+      const int64_t src_base = (local_render_buffers.params.offset +
+                                local_render_buffers.params.full_x +
+                                local_render_buffers.params.full_y *
+                                    local_render_buffers.params.stride) *
+                               local_render_buffers.params.pass_stride;
+      float *dst_buf = render_buffers->buffer.data();
+      const float *src_buf = local_render_buffers.buffer.data();
+      if (dst_buf != nullptr && src_buf != nullptr) {
+        for (const BufferPass &bp : buffer_params.passes) {
+          if (bp.type != PASS_COMBINED || bp.lightgroup.empty() || bp.offset == PASS_UNUSED) {
+            continue;
+          }
+          for (int64_t y = 0; y < height; ++y) {
+            float *dst_row = dst_buf + dst_base + y * dst_stride;
+            const float *src_row = src_buf + src_base + y * src_stride;
+            for (int64_t x = 0; x < width; ++x) {
+              float *dst_px = dst_row + x * denoised_buffer_params.pass_stride + bp.offset;
+              const float *src_px = src_row + x * local_render_buffers.params.pass_stride +
+                                    bp.offset;
+              dst_px[0] = src_px[0];
+              dst_px[1] = src_px[1];
+              dst_px[2] = src_px[2];
+            }
+          }
+        }
+      }
+    }
+    /* BEVEL: BV-LT02 end */
 
     render_buffers->copy_to_device();
   }
@@ -208,7 +316,14 @@ DenoiserGPU::DenoiseContext::DenoiseContext(Device *device,
   }
 
   if (use_guiding_passes) {
-    if (allow_inplace_modification) {
+    /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+    /* Never alias guiding passes inside `render_buffers` when upscaling, since the 2x denoised
+     * output writes across the full buffer layout and would overlap 1x in-place guiding storage. */
+    const bool allow_inplace_guiding = allow_inplace_modification &&
+                                       buffer_params.width == denoised_buffer_params.width &&
+                                       buffer_params.height == denoised_buffer_params.height;
+    /* BEVEL: BV-OPTIX-UPSCALE2X end */
+    if (allow_inplace_guiding) {
       guiding_params.device_pointer = render_buffers->buffer.device_pointer;
 
       guiding_params.pass_albedo = pass_denoising_albedo;
@@ -249,6 +364,14 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
 
   const int work_size = buffer_params.width * buffer_params.height;
 
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  const float effective_upscale_factor =
+      (context.buffer_params.width != context.denoised_buffer_params.width ||
+       context.buffer_params.height != context.denoised_buffer_params.height) ?
+          params_.upscale_factor :
+          1.0f;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
   const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
                                    &buffer_params.full_x,
                                    &buffer_params.full_y,
@@ -262,7 +385,7 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
                                    &pass.denoised_offset,
                                    &context.pass_sample_count,
                                    &pass.num_components,
-                                   &params_.upscale_factor);
+                                   &effective_upscale_factor);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
 }

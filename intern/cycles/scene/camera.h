@@ -200,6 +200,18 @@ class Camera : public Node {
   bool need_flags_update;
   int previous_need_motion;
 
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  /* 1-frame (t_center +/- 1) camera state synced alongside MOTION_BLUR for Bevel temporal. */
+  bool bevel_have_motion_pass_frame = false;
+  Transform bevel_motion_pass_cam_pre = transform_identity();
+  Transform bevel_motion_pass_cam_post = transform_identity();
+  float bevel_motion_pass_fov_pre = M_PI_4_F;
+  float bevel_motion_pass_fov_post = M_PI_4_F;
+  BoundBox2D bevel_motion_pass_viewplane_pre;
+  BoundBox2D bevel_motion_pass_viewplane_post;
+  bool previous_bevel_motion_pass_with_blur = false;
+  /* BEVEL: BV-MB-TEMPORAL end */
+
   /* Kernel camera data, copied here for dicing. */
   KernelCamera kernel_camera;
   array<DecomposedTransform> kernel_camera_motion;

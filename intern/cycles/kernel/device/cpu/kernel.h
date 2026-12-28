@@ -27,6 +27,13 @@ void *kernel_osl_memory(const KernelGlobalsCPU *kg);
 bool kernel_osl_use(const KernelGlobalsCPU *kg);
 
 void kernel_const_copy(KernelGlobalsCPU *kg, const char *name, void *host, const size_t size);
+/* BEVEL: BV-B10-3: binds a Bevel kernel data array by name; returns false for any other name. */
+struct BevelKernelArraysCPU;
+bool bevel_kernel_global_memory_copy(BevelKernelArraysCPU *arrays,
+                                     const char *name,
+                                     void *mem,
+                                     size_t size);
+
 void kernel_global_memory_copy(KernelGlobalsCPU *kg,
                                const char *name,
                                void *mem,

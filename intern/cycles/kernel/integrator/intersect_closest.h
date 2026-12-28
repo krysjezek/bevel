@@ -9,6 +9,11 @@
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/path_state.h"
 #include "kernel/integrator/shadow_catcher.h"
+#if defined(__BEVEL_SHADOW_DIRECT__) && !defined(__KERNEL_OPTIX__)
+/* BEVEL: BV-BG-DIRECT begin */
+#  include "kernel/integrator/bevel_bg_direct.h"
+/* BEVEL: BV-BG-DIRECT end */
+#endif
 
 #include "kernel/light/light.h"
 
@@ -289,6 +294,15 @@ ccl_device_forceinline void integrator_intersect_next_kernel(
     if (integrator_intersect_skip_lights(kg, state)) {
       integrator_path_terminate(kg, state, render_buffer, current_kernel);
     }
+#if defined(__BEVEL_SHADOW_DIRECT__) && !defined(__KERNEL_OPTIX__)
+    /* BEVEL: BV-BG-DIRECT begin */
+    else if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_SHADOW_DIRECT) != 0ULL &&
+             bevel_try_background_direct_write(kg, state, render_buffer, current_kernel))
+    {
+      /* Background contribution written directly and path terminated. */
+    }
+    /* BEVEL: BV-BG-DIRECT end */
+#endif
     else {
       integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
     }

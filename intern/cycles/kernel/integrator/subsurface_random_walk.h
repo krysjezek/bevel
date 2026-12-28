@@ -8,6 +8,16 @@
 
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/path_state.h"
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-SSS-RR begin */
+#  include "kernel/integrator/bevel_turbo_transport.h"
+/* BEVEL: BV-SSS-RR end */
+#endif
+#ifdef __KERNEL_BEVEL_VARIANT__
+/* BEVEL: BV-SSS-WALK-FAST begin */
+#  include "kernel/sample/mapping.h"
+/* BEVEL: BV-SSS-WALK-FAST end */
+#endif
 
 #include "util/color.h"
 
@@ -199,6 +209,54 @@ ccl_device_forceinline Spectrum subsurface_random_walk_pdf(Spectrum sigma_t,
  * and the value represents the cutoff level */
 #  define SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL 9
 
+#  ifdef __BEVEL_TURBO_TRANSPORT__
+/* BEVEL: BV-SSS-RR begin */
+/* Opposite-interface probe cap (`6 / min(sigma_t)` instead of `10 / min(sigma_t)`). Unbiased
+ * because `opposite_distance` only configures Dwivedi `backward_fraction` symmetrically in
+ * direction sampling and MIS PDF, while `max(t, ...)` keeps the exit test `ray.tmax < t` exact. */
+bevel_turbo_func float bevel_turbo_sss_opposite_probe_tmax(const float t, const Spectrum sigma_t)
+{
+  return max(t, 6.0f / reduce_min(sigma_t));
+}
+
+/* Unbiased Russian Roulette for deep random-walk SSS bounces (`bounce >= 16`).
+ * Draws from reserved `BEVEL_PRNG_SUBSURFACE_RR` (15), returning `false` on termination or scaling
+ * `*throughput = *throughput / p` and returning `true` on survival (exact 0% mean bias). */
+bevel_turbo_func bool bevel_turbo_sss_rr_survive(KernelGlobals kg,
+                                                 const ccl_private RNGState *ccl_restrict
+                                                     rng_state,
+                                                 const int bounce,
+                                                 const Spectrum alpha,
+                                                 ccl_private Spectrum *ccl_restrict throughput)
+{
+  /* `kernel_data.integrator.sample_clamp_indirect` stores `ui_sample_clamp_indirect * 3.0f`
+   * (sum of RGB channels) or `FLT_MAX` when unclamped (`scene/integrator.cpp`). Convert back to
+   * per-channel scale for the Jensen clamp RR guard. */
+  const float kernel_clamp_indirect = kernel_data.integrator.sample_clamp_indirect;
+  const float sample_clamp_indirect = (kernel_clamp_indirect == FLT_MAX) ?
+                                          FLT_MAX :
+                                          (kernel_clamp_indirect * (1.0f / 3.0f));
+
+  const float p = bevel_turbo_sss_rr_probability(
+      bounce, reduce_max(fabs(*throughput)), reduce_max(alpha), sample_clamp_indirect);
+  if (p >= 1.0f) {
+    return true;
+  }
+  if (!(p > 0.0f)) {
+    return false;
+  }
+
+  const float rand_rr = path_state_rng_1D(kg, rng_state, BEVEL_PRNG_SUBSURFACE_RR);
+  if (rand_rr >= p) {
+    return false;
+  }
+
+  *throughput = *throughput / p;
+  return true;
+}
+/* BEVEL: BV-SSS-RR end */
+#  endif
+
 ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
                                               IntegratorState state,
                                               RNGState rng_state,
@@ -293,6 +351,40 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
   const float guided_fraction_org = guided_fraction;
 #  endif
 
+#  ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-SSS-WALK-FAST begin */
+  /* Hoist loop-invariant Dwivedi scalars and surface normal orthonormal basis ONCE outside the
+   * 256-bounce random walk (exact algebraic/bit invariants; N is const across all bounces). */
+  const float inv_diffusion_length = 1.0f / diffusion_length;
+  const float inv_phase_log_2pi = M_1_2PI_F / phase_log;
+  const float inv_phase_log_iso = 2.0f / phase_log; /* == M_1_2PI_F / (phase_log * M_1_4PI_F) */
+  float3 N_T;
+  float3 N_B;
+  make_orthonormals(N, &N_T, &N_B);
+#    ifdef __KERNEL_OPTIX__
+  /* Pre-fetch per-object direct-BLAS handle, inverse transform, and primitive type ONCE outside
+   * the 256-bounce loop instead of reloading them from global memory on every bounce. */
+  OptixTraversableHandle bevel_blas_handle = 0;
+  if (object >= 0 &&
+      (kernel_params.bevel_optix_flags & BEVEL_OPTIX_FLAG_DIRECT_BLAS_ENABLED) != 0u &&
+      kernel_params.bevel_object_blas_handle != nullptr)
+  {
+    bevel_blas_handle = (OptixTraversableHandle)kernel_params.bevel_object_blas_handle[object];
+  }
+  const bool bevel_has_itfm = (bevel_blas_handle != 0) &&
+                              !(kernel_data_fetch(object_flag, object) &
+                                SD_OBJECT_TRANSFORM_APPLIED);
+  Transform bevel_itfm ccl_optional_struct_init;
+  if (bevel_has_itfm) {
+    bevel_itfm = object_fetch_transform(kg, object, OBJECT_INVERSE_TRANSFORM);
+  }
+  const int bevel_obj_prim_type = (bevel_blas_handle != 0) ?
+                                      kernel_data_fetch(objects, object).primitive_type :
+                                      0;
+#    endif
+  /* BEVEL: BV-SSS-WALK-FAST end */
+#  endif
+
   for (int bounce = 0; bounce < BSSRDF_MAX_BOUNCES; bounce++) {
     /* Advance random number offset. */
     rng_state.rng_offset += PRNG_BOUNCE_NUM;
@@ -331,6 +423,11 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
     float forward_stretching = 1.0f;
     float backward_pdf_factor = 0.0f;
     float backward_stretching = 1.0f;
+#  ifdef __KERNEL_BEVEL_VARIANT__
+    /* BEVEL: BV-SSS-WALK-FAST begin */
+    float cos_over_v = 0.0f;
+    /* BEVEL: BV-SSS-WALK-FAST end */
+#  endif
 
     /* For the initial ray, we already know the direction, so just do classic distance sampling. */
     if (bounce > 0) {
@@ -348,8 +445,15 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
          * and the assumed opposite interface (the parallel plane that contains the point we
          * found in our ray query for the opposite side). */
         const float x = clamp(dot(ray.P - P, -N), 0.0f, opposite_distance);
+#  ifdef __KERNEL_BEVEL_VARIANT__
+        /* BEVEL: BV-SSS-WALK-FAST begin */
+        backward_fraction = 1.0f /
+                            (1.0f + expf((opposite_distance - 2.0f * x) * inv_diffusion_length));
+        /* BEVEL: BV-SSS-WALK-FAST end */
+#  else
         backward_fraction = 1.0f /
                             (1.0f + expf((opposite_distance - 2.0f * x) / diffusion_length));
+#  endif
         guide_backward = path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_DIRECTION) <
                          backward_fraction;
       }
@@ -357,6 +461,65 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
       /* Sample scattering direction. */
       const float2 rand_scatter = path_state_rng_2D(kg, &rng_state, PRNG_SUBSURFACE_BSDF);
       float cos_theta;
+#  ifdef __KERNEL_BEVEL_VARIANT__
+      /* BEVEL: BV-SSS-WALK-FAST begin */
+      /* Exact isotropic fast path (always active for `bounce > SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL`
+       * where `anisotropy == 0.0f`, and also when the material itself is isotropic):
+       * - `phase_henyey_greenstein(cos, 0)` == `M_1_4PI_F` (skips `dot` + `sqrt`/`pow`).
+       * - `phase_henyey_greenstein_sample(D, 0, rand)` == `sample_uniform_sphere(rand)` with
+       *   exact PDF `M_1_4PI_F` (skips `make_orthonormals(ray.D)` + frame rotation).
+       * - Guided sampling uses loop-hoisted `(N_T, N_B)` instead of calling `make_orthonormals(N)`
+       *   every bounce. */
+      float pdf_scale;
+      const bool is_isotropic = (fabsf(anisotropy) < 1e-3f);
+      if (guided) {
+        cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
+        /* The backwards guiding distribution is just mirrored along `sd->N`, so swapping the
+         * sign here is enough to sample from that instead. */
+        if (guide_backward) {
+          cos_theta = -cos_theta;
+        }
+        const float phi = M_2PI_F * rand_scatter.y;
+        const float3 newD = to_global(spherical_cos_to_direction(cos_theta, phi), N_T, N_B, N);
+        if (is_isotropic) {
+          pdf_scale = inv_phase_log_iso;
+        }
+        else {
+          const float hg_pdf = phase_henyey_greenstein(dot(ray.D, newD), anisotropy);
+          pdf_scale = inv_phase_log_2pi / hg_pdf;
+        }
+        ray.D = newD;
+      }
+      else if (is_isotropic) {
+        const float3 newD = sample_uniform_sphere(rand_scatter);
+        cos_theta = dot(newD, N);
+        pdf_scale = inv_phase_log_iso;
+        ray.D = newD;
+      }
+      else {
+        float hg_pdf;
+        const float3 newD = phase_henyey_greenstein_sample(
+            ray.D, anisotropy, rand_scatter, &hg_pdf);
+        cos_theta = dot(newD, N);
+        pdf_scale = inv_phase_log_2pi / hg_pdf;
+        ray.D = newD;
+      }
+
+      forward_pdf_factor = pdf_scale / (diffusion_length - cos_theta);
+      if (have_opposite_interface) {
+        backward_pdf_factor = pdf_scale / (diffusion_length + cos_theta);
+      }
+
+      cos_over_v = cos_theta * inv_diffusion_length;
+      forward_stretching = 1.0f - cos_over_v;
+      if (have_opposite_interface) {
+        backward_stretching = 1.0f + cos_over_v;
+      }
+      if (guided) {
+        sample_sigma_t *= guide_backward ? backward_stretching : forward_stretching;
+      }
+      /* BEVEL: BV-SSS-WALK-FAST end */
+#  else
       float hg_pdf;
       if (guided) {
         cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
@@ -395,6 +558,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
       if (guided) {
         sample_sigma_t *= guide_backward ? backward_stretching : forward_stretching;
       }
+#  endif
     }
 
     /* Sample distance along ray. */
@@ -405,7 +569,18 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
      * chance of connecting to it.
      * TODO: Maybe use less than 10 times the mean free path? */
     if (bounce == 0) {
+#  ifdef __BEVEL_TURBO_TRANSPORT__
+      /* BEVEL: BV-SSS-RR begin */
+      if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) {
+        ray.tmax = bevel_turbo_sss_opposite_probe_tmax(t, sigma_t);
+      }
+      else {
+        ray.tmax = max(t, 10.0f / (reduce_min(sigma_t)));
+      }
+      /* BEVEL: BV-SSS-RR end */
+#  else
       ray.tmax = max(t, 10.0f / (reduce_min(sigma_t)));
+#  endif
     }
     else {
       ray.tmax = t;
@@ -413,7 +588,20 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
       ray.self.object = OBJECT_NONE;
       ray.self.prim = PRIM_NONE;
     }
+#  if defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__)
+    /* BEVEL: BV-SSS-WALK-FAST begin */
+    bevel_scene_intersect_local_single_cached(kg,
+                                              &ray,
+                                              &ss_isect,
+                                              object,
+                                              bevel_blas_handle,
+                                              bevel_has_itfm,
+                                              &bevel_itfm,
+                                              bevel_obj_prim_type);
+    /* BEVEL: BV-SSS-WALK-FAST end */
+#  else
     scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1);
+#  endif
     hit = (ss_isect.num_hits > 0);
 
     if (hit) {
@@ -439,6 +627,48 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
     /* Advance to new scatter location. */
     ray.P += t * ray.D;
 
+#  ifdef __KERNEL_BEVEL_VARIANT__
+    /* BEVEL: BV-SSS-WALK-FAST begin */
+    const Spectrum sigma_t_t = sigma_t * t;
+    const Spectrum transmittance = exp(-sigma_t_t);
+    Spectrum pdf = hit ? transmittance : sigma_t * transmittance;
+    if (bounce > 0) {
+      /* Compute PDF just like we do for classic sampling, but with the stretched sigma_t. */
+      Spectrum guided_pdf;
+      if (have_opposite_interface) {
+        /* Exact algebraic reduction (9 expf -> 6 expf per bounce):
+         *   T_fwd = exp(-(1 - c) * x) = exp(-x) * exp(+c * x) = T * E
+         *   T_bwd = exp(-(1 + c) * x) = exp(-x) / exp(+c * x) = T / E
+         * Guarded by `reduce_max(sigma_t_t) <= 80.0f` so both `T` and `E` stay strictly in normal
+         * float32 range (zero GPU FTZ underflow loss, zero subnormal loss, zero 0 * Inf NaN);
+         * rare extreme optical depths (> 80 MFP) fall back to direct `exp`. */
+        Spectrum T_fwd;
+        Spectrum T_bwd;
+        if (reduce_max(sigma_t_t) <= 80.0f) {
+          const Spectrum E = exp(cos_over_v * sigma_t_t);
+          T_fwd = transmittance * E;
+          T_bwd = transmittance / E;
+        }
+        else {
+          T_fwd = exp(-forward_stretching * sigma_t_t);
+          T_bwd = exp(-backward_stretching * sigma_t_t);
+        }
+        const Spectrum fwd_pdf = hit ? T_fwd : (forward_stretching * sigma_t) * T_fwd;
+        const Spectrum back_pdf = hit ? T_bwd : (backward_stretching * sigma_t) * T_bwd;
+        guided_pdf = mix(
+            fwd_pdf * forward_pdf_factor, back_pdf * backward_pdf_factor, backward_fraction);
+      }
+      else {
+        const Spectrum T_fwd = exp(-forward_stretching * sigma_t_t);
+        const Spectrum fwd_pdf = hit ? T_fwd : (forward_stretching * sigma_t) * T_fwd;
+        guided_pdf = fwd_pdf * forward_pdf_factor;
+      }
+
+      /* Now we apply the MIS balance heuristic between the classic and guided sampling. */
+      pdf = mix(pdf, guided_pdf, guided_fraction);
+    }
+    /* BEVEL: BV-SSS-WALK-FAST end */
+#  else
     Spectrum transmittance;
     Spectrum pdf = subsurface_random_walk_pdf(sigma_t, t, hit, &transmittance);
     if (bounce > 0) {
@@ -462,6 +692,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
       /* Now we apply the MIS balance heuristic between the classic and guided sampling. */
       pdf = mix(pdf, guided_pdf, guided_fraction);
     }
+#  endif
 
     /* Finally, we're applying MIS again to combine the three color channels.
      * Altogether, the MIS computation combines up to nine different estimators:
@@ -476,6 +707,17 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
       /* Avoid unnecessary work and precision issue when throughput gets really small. */
       break;
     }
+#  ifdef __BEVEL_TURBO_TRANSPORT__
+    /* BEVEL: BV-SSS-RR begin */
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) &&
+        bounce >= BEVEL_SSS_RR_START_BOUNCE)
+    {
+      if (!bevel_turbo_sss_rr_survive(kg, &rng_state, bounce, alpha, &throughput)) {
+        break;
+      }
+    }
+    /* BEVEL: BV-SSS-RR end */
+#  endif
   }
 
   if (hit) {

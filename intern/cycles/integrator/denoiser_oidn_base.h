@@ -38,6 +38,11 @@ class OIDNDenoiserBase {
   bool create_filters(DenoiserQuality quality, bool denoise_abledo, bool denoise_normal);
   void load_custom_weights();
   void release_all_resources();
+  /* BEVEL: BV-PASS-FAST begin */
+  /* Clear handle pointers and configuration flags after ownership has been moved into the
+   * persistent GPU cache (does NOT call `oidnRelease*`). */
+  void bevel_reset_detached_state();
+  /* BEVEL: BV-PASS-FAST end */
   bool denoise_configure_if_needed(int width, int height);
 
  private:

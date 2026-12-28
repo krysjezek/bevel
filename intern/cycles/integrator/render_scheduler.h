@@ -4,6 +4,11 @@
 
 #pragma once
 
+/* BEVEL: P15-A begin */
+#include <algorithm>
+#include <cmath>
+/* BEVEL: P15-A end */
+
 #include "integrator/adaptive_sampling.h"
 #include "integrator/denoiser.h"
 
@@ -102,16 +107,56 @@ class RenderScheduler {
    * as possible. */
   void set_need_schedule_rebalance(bool need_schedule_rebalance);
 
+  /* BEVEL: BV-P1-3 begin */
+  /* Allow batching the initial Sample 0 work in single-device offline renders without a time
+   * limit, avoiding a 1-sample low-occupancy GPU drain. Off by default (Stock Cycles behavior). */
+  void set_bevel_sample0_batch(bool enabled);
+  /* BEVEL: BV-P1-3 end */
+
+  /* BEVEL: BV-VP-1 begin */
+  /* Enable Bevel mode interactive viewport optimizations (occupancy compensation, GPU-denoiser
+   * navigation FPS target, resolution-divider hysteresis, early-sample denoise pacing, and
+   * time-bounded viewport Sample-0 batching). Off by default (Stock Cycles behavior). */
+  void set_bevel_mode(bool enabled);
+  bool is_bevel_mode() const;
+  /* BEVEL: BV-VP-1 end */
+
+  /* BEVEL: BV-MG01 begin */
+  /* Enable Bevel Multi-GPU Adaptive Work-Stealing scheduling (<= 2.0s adaptive chunk cap on
+   * multi-device renders and immediate rebalance requests on starvation/imbalance). Off by default
+   * (Stock Cycles behavior). */
+  void set_bevel_multi_work_steal(bool enabled);
+  bool is_bevel_multi_work_steal() const;
+  /* Request an immediate rebalance on the next scheduled RenderWork (bypasses the 1s interval
+   * when Bevel Multi-GPU Adaptive Work-Stealing is active). */
+  void request_immediate_rebalance();
+  /* BEVEL: BV-MG01 end */
+
   bool is_background() const;
 
   void set_denoiser_params(const DenoiseParams &params);
   bool is_denoiser_gpu_used() const;
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  /* Effective upscale factor after applying denoiser-type, single-tile, and even-dimension
+   * guards. Returns 1.0f whenever upscaling is inactive or unsupported for current buffers. */
+  float get_effective_upscale_factor() const;
+  double get_start_render_time() const
+  {
+    return state_.start_render_time;
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
   /* Check whether a real-time denoiser like DLSS is active. */
   bool is_denoiser_interactive() const;
 
   void set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling);
   bool is_adaptive_sampling_used() const;
+  /* BEVEL: P15-A begin */
+  /* Effective adaptive sampling threshold after applying the resolution-aware upscale guard
+   * (`1 / sqrt(effective_upscale_factor)`) when Bevel mode and spatial upscaling are active. */
+  float get_effective_adaptive_threshold() const;
+  /* BEVEL: P15-A end */
 
   /* Setup parameters defining the sampling range.
    *
@@ -394,6 +439,12 @@ class RenderScheduler {
     /* Value of -1 means display was never updated. */
     int last_display_update_sample = -1;
 
+    /* BEVEL: BV-VP-1 begin */
+    /* Point in time the latest tile denoise was scheduled/finished at the current resolution
+     * divider (0.0 means no denoise has occurred yet at this resolution divider). */
+    double last_denoise_time = 0.0;
+    /* BEVEL: BV-VP-1 end */
+
     /* Point in time at which last rebalance has been performed. */
     double last_rebalance_time = 0.0;
 
@@ -405,6 +456,10 @@ class RenderScheduler {
     int num_rebalance_changes = 0;
 
     bool need_rebalance_at_next_work = false;
+
+    /* BEVEL: BV-MG01 begin */
+    bool bevel_immediate_rebalance_requested = false;
+    /* BEVEL: BV-MG01 end */
 
     /* Denotes whether the latest performed rebalance work cause an actual rebalance of work across
      * devices. */
@@ -427,6 +482,10 @@ class RenderScheduler {
     double start_render_time = 0.0;
     double end_render_time = 0.0;
 
+    /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+    bool logged_upscale_clamp = false;
+    /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
     /* Measured occupancy of the render devices measured normalized to the number of samples.
      *
      * In a way it is "trailing": when scheduling new work this occupancy is measured when the
@@ -439,9 +498,11 @@ class RenderScheduler {
    * resolution. This timing information is used to estimate resolution divider for fats
    * navigation. */
   struct {
-    double path_trace_per_sample;
-    double denoise_time;
-    double display_update_time;
+    /* BEVEL: BV-VP-CAMFAST begin */
+    double path_trace_per_sample = 0.0;
+    double denoise_time = 0.0;
+    double display_update_time = 0.0;
+    /* BEVEL: BV-VP-CAMFAST end */
   } first_render_time_;
 
   TimeWithAverage path_trace_time_;
@@ -502,11 +563,34 @@ class RenderScheduler {
    * desired one. This call assumes linear dependency of render time from number of pixels
    * (quadratic dependency from the resolution divider): resolution divider of 2 brings render time
    * down by a factor of 4. */
-  int calculate_resolution_divider_for_time(const double desired_time, const double actual_time);
+  int calculate_resolution_divider_for_time(const double desired_time,
+                                            const double actual_time) const;
 
   /* If the number of samples per rendering progression should be limited because of path guiding
    * being activated or is still inside its training phase */
   int limit_samples_per_update_ = 0;
+
+  /* BEVEL: BV-P1-3 begin */
+  /* Whether Sample 0 may be batched (4 samples max) in single-device offline untimed renders. */
+  bool bevel_sample0_batch_ = false;
+  /* BEVEL: BV-P1-3 end */
+
+  /* BEVEL: BV-VP-1 begin */
+  /* Whether Bevel mode is active on the scene integrator. Off by default (Stock Cycles). */
+  bool bevel_mode_ = false;
+  /* Whether `start_resolution_divider_` has been computed from at least one real render timing
+   * measurement (so +/-15% hysteresis stabilizes measured dividers rather than the initial guess).
+   */
+  bool has_measured_resolution_divider_ = false;
+  /* Trailing full-resolution (divider=1) per-sample path-trace time preserved across resets for
+   * time-bounded viewport Sample-0 batching (<= 50 ms cap). Zero until first timing report. */
+  double last_viewport_sample_time_ = 0.0;
+  /* BEVEL: BV-VP-1 end */
+
+  /* BEVEL: BV-MG01 begin */
+  /* Whether Bevel Multi-GPU Adaptive Work-Stealing is enabled. Off by default (Stock Cycles). */
+  bool bevel_multi_work_steal_ = false;
+  /* BEVEL: BV-MG01 end */
 };
 
 int calculate_resolution_divider_for_resolution(const int width,
@@ -516,5 +600,72 @@ int calculate_resolution_divider_for_resolution(const int width,
 int calculate_resolution_for_divider(const int width,
                                      const int height,
                                      const int resolution_divider);
+
+/* BEVEL: BV-OPTIX-UPSCALE2X begin */
+/* Returns true if `buffer_params` satisfies OptiX `UPSCALE2X` dimension requirements:
+ * even width and height >= 4 (so output_w == 2 * input_w and output_h == 2 * input_h exactly). */
+bool bevel_optix_upscale2x_dims_valid(const BufferParams &buffer_params);
+/* BEVEL: BV-OPTIX-UPSCALE2X end */
+
+/* BEVEL: BV-SMART-UPSCALE begin */
+/* Returns true if `buffer_params` satisfies cross-platform OIDN Smart Upscale dimension
+ * requirements for `factor` in (1.0f, 2.0f]: target width/height >= 8 and traced low-res
+ * dimensions >= 4 and strictly smaller than target (including full_width/full_height if set). */
+bool bevel_smart_upscale_dims_valid(const BufferParams &buffer_params, float factor);
+/* BEVEL: BV-SMART-UPSCALE end */
+
+/* BEVEL: P15-A begin */
+/* Returns true if adaptive sampling may remain enabled under the given denoiser and upscale
+ * configuration.
+ * - Stock mode (`!bevel_enabled`): preserves exact upstream Cycles behavior (disables AS whenever
+ *   `use_denoise` is enabled and `upscale_factor != 1.0f || denoiser_type == DENOISER_DLSS`).
+ * - Bevel mode (`bevel_enabled`): keeps AS enabled for Bevel spatial upscalers
+ *   (`DENOISER_OPENIMAGEDENOISE` Smart Upscale 1.5x/2.0x and `DENOISER_OPTIX` UPSCALE2X), while
+ *   still disabling AS for 1-spp temporal viewport upscalers (`DENOISER_DLSS`, `DENOISER_METALFX`)
+ *   and any unsupported denoiser type with `upscale_factor != 1.0f`. */
+inline bool bevel_upscale_allows_adaptive_sampling(const bool bevel_enabled,
+                                                   const bool use_denoise,
+                                                   const DenoiserType denoiser_type,
+                                                   const float upscale_factor)
+{
+  if (!use_denoise) {
+    return true;
+  }
+
+  if (!bevel_enabled) {
+    return !(upscale_factor != 1.0f || denoiser_type == DENOISER_DLSS);
+  }
+
+  if (denoiser_type == DENOISER_DLSS || denoiser_type == DENOISER_METALFX) {
+    return false;
+  }
+
+  if (upscale_factor != 1.0f) {
+    return denoiser_type == DENOISER_OPENIMAGEDENOISE || denoiser_type == DENOISER_OPTIX;
+  }
+
+  return true;
+}
+
+/* Resolution-aware adaptive sampling threshold guard for spatial upscaling.
+ * When `effective_upscale_factor <= 1.0f` or `base_threshold <= 0.0f` (or non-finite inputs),
+ * returns `base_threshold` unchanged (zero drift for 1.0x renders or automatic threshold 0.0f).
+ * Otherwise scales gently by `1.0f / sqrtf(effective_upscale_factor)` (`1.5x -> 0.8165x`,
+ * `2.0x -> 0.7071x`), clamped safely to `>= min(base_threshold, 1e-4f)` so standard thresholds
+ * never drop below `1e-4f` and tiny thresholds are never raised. */
+inline float bevel_upscale_adaptive_threshold(const float base_threshold,
+                                              const float effective_upscale_factor)
+{
+  if (!std::isfinite(base_threshold) || !std::isfinite(effective_upscale_factor) ||
+      base_threshold <= 0.0f || effective_upscale_factor <= 1.0f)
+  {
+    return base_threshold;
+  }
+
+  const float scaled = base_threshold / sqrtf(effective_upscale_factor);
+  const float floor_thresh = std::min(base_threshold, 1e-4f);
+  return std::max(scaled, floor_thresh);
+}
+/* BEVEL: P15-A end */
 
 CCL_NAMESPACE_END

@@ -6,6 +6,15 @@
 
 #include "device/device.h"
 
+/* BEVEL: BV-B1-4 begin */
+#include "integrator/bevel_path_pool.h"
+/* BEVEL: BV-B1-4 end */
+/* BEVEL: BV-WAVEFRONT-SLIM begin */
+#include <cstdlib>
+#include <cstring>
+
+#include "integrator/bevel_wavefront_slim.h"
+/* BEVEL: BV-WAVEFRONT-SLIM end */
 #include "integrator/pass_accessor_gpu.h"
 #include "integrator/path_trace_display.h"
 
@@ -14,42 +23,73 @@
 
 #include "util/log.h"
 #include "util/string.h"
+/* BEVEL: BV-B1-4 begin */
+#include "util/time.h"
+/* BEVEL: BV-B1-4 end */
 
 #include "kernel/device/gpu/block_sizes.h"
 #include "kernel/types.h"
 
 CCL_NAMESPACE_BEGIN
 
-static size_t estimate_single_state_size(const uint64_t kernel_features,
-                                         const int volume_stack_size)
+/* BEVEL: P14-E2 begin */
+static bool bevel_wavefront_batch_disabled()
 {
-  size_t state_size = 0;
+  static const bool env_disabled = []() {
+    const char *val = getenv("BEVEL_DISABLE_WAVEFRONT_BATCH");
+    return val != nullptr && val[0] != '\0' && strcmp(val, "0") != 0;
+  }();
+  return env_disabled;
+}
+/* BEVEL: P14-E2 end */
+
+/* BEVEL: BV-PATH-POOL-SLIM begin */
+struct BevelStateSizeEstimate {
+  size_t main_bytes = 0;
+  size_t shadow_bytes = 0;
+
+  size_t total() const
+  {
+    return main_bytes + shadow_bytes;
+  }
+};
+
+static BevelStateSizeEstimate estimate_state_sizes(const uint64_t kernel_features,
+                                                   const int volume_stack_size,
+                                                   const bool transparent_shadows)
+{
+  BevelStateSizeEstimate sizes;
+  size_t *target_size = &sizes.main_bytes;
 
 #define KERNEL_STRUCT_VOLUME_STACK_SIZE (volume_stack_size)
 #define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
 
 #ifdef __INTEGRATOR_GPU_PACKED_STATE__
 #  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-    state_size += (KernelFeatureRequest(feature).test(kernel_features)) ? \
-                      sizeof(gpu_state_storage<type>::gpu_type) : \
-                      0;
+    *target_size += (KernelFeatureRequest(feature).test(kernel_features) && \
+                     bevel_state_member_needed(kernel_features, #parent_struct, #name)) ? \
+                        sizeof(gpu_state_storage<type>::gpu_type) : \
+                        0;
 #  define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
     KERNEL_STRUCT_BEGIN(parent_struct) \
     KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
 #else
 #  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-    state_size += (KernelFeatureRequest(feature).test(kernel_features)) ? \
-                      sizeof(gpu_state_storage<type>::gpu_type) : \
-                      0;
+    *target_size += (KernelFeatureRequest(feature).test(kernel_features) && \
+                     bevel_state_member_needed(kernel_features, #parent_struct, #name)) ? \
+                        sizeof(gpu_state_storage<type>::gpu_type) : \
+                        0;
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #endif
 
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
-  state_size += (KernelFeatureRequest(feature).test(kernel_features)) ? \
-                    sizeof(gpu_state_storage<type>::gpu_type) : \
-                    0;
+  *target_size += (KernelFeatureRequest(feature).test(kernel_features) && \
+                   bevel_state_array_member_needed( \
+                       kernel_features, transparent_shadows, #parent_struct, #name, array_index)) ? \
+                      sizeof(gpu_state_storage<type>::gpu_type) : \
+                      0;
 #define KERNEL_STRUCT_END(name) \
   (void)array_index; \
   break; \
@@ -62,6 +102,7 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
 
 #include "kernel/integrator/state_template.h"
 
+  target_size = &sizes.shadow_bytes;
 #include "kernel/integrator/shadow_state_template.h"
 
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -73,7 +114,18 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 
-  return state_size;
+  return sizes;
+}
+/* BEVEL: BV-PATH-POOL-SLIM end */
+
+static size_t estimate_single_state_size(const uint64_t kernel_features,
+                                         const int volume_stack_size,
+                                         /* BEVEL: BV-WAVEFRONT-SLIM begin */
+                                         const bool transparent_shadows
+                                         /* BEVEL: BV-WAVEFRONT-SLIM end */
+)
+{
+  return estimate_state_sizes(kernel_features, volume_stack_size, transparent_shadows).total();
 }
 
 PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
@@ -105,14 +157,314 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
           device, "integrator_next_shadow_path_index", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       queued_paths_(device, "queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+      /* BEVEL: BV-WAVEFRONT-SLIM begin */
+      adaptive_sampling_num_active_pixels_(
+          device, "adaptive_sampling_num_active_pixels", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+      /* BEVEL: BV-WAVEFRONT-SLIM end */
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
       max_num_paths_(0),
+      max_num_shadow_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
 {
   memset(&integrator_state_gpu_, 0, sizeof(integrator_state_gpu_));
 }
+
+/* BEVEL: BV-B1-4 begin */
+BevelPathPoolMemory PathTraceWorkGPU::bevel_path_pool_memory(const size_t pool_bytes) const
+{
+  BevelPathPoolMemory memory = bevel_path_pool_frame_;
+  size_t total_memory = 0;
+  size_t free_memory = 0;
+  queue_->bevel_get_memory_info(total_memory, free_memory);
+  /* BEVEL: BV-B9-1 begin */
+  /* With VRAM hygiene active, subtract what a frame-end transient free left for the next
+   * frame to re-allocate before this sizing (`bevel_pipe_budget_free_bytes`); exactly the raw
+   * figure otherwise. */
+  {
+    BevelVramState budget_state;
+    budget_state.free = free_memory;
+    budget_state.pending_realloc = bevel_pipe_pending_realloc_;
+    free_memory = bevel_pipe_budget_free_bytes(bevel_pipe_hygiene_active_, budget_state);
+  }
+  /* BEVEL: BV-B9-1 end */
+  memory.total_bytes = total_memory;
+  memory.free_bytes = free_memory + pool_bytes;
+  memory.host_mapped_bytes = device_->bevel_host_mapped_bytes();
+  return memory;
+}
+
+bool PathTraceWorkGPU::bevel_path_pool_needs_realloc(const uint64_t kernel_features,
+                                                     const int volume_stack_size,
+                                                     const bool transparent_shadows)
+{
+  if (bevel_path_pool_factor_ <= 1) {
+    return false;
+  }
+  if (bevel_path_pool_released_) {
+    return true;
+  }
+  const bool reset = bevel_path_pool_reset_;
+  bevel_path_pool_reset_ = false;
+  /* Between two chunks of a tile only an enlarged pool can need to shrink: no memory query for a
+   * stock-size pool. */
+  if (!reset && (max_num_paths_ <= bevel_path_pool_stock_states_ || integrator_state_soa_.empty()))
+  {
+    return false;
+  }
+
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  const char *bevel_pool_env = getenv("BEVEL_PATH_POOL_FACTOR");
+  const int requested_factor = bevel_path_pool_apply_env_override(bevel_path_pool_factor_,
+                                                                  bevel_pool_env);
+  const bool explicit_bevel_override = (bevel_pool_env != nullptr && bevel_pool_env[0] != '\0');
+  const int factor = bevel_path_pool_effective_factor(
+      requested_factor,
+      device_->info.type,
+      device_->info.display_device,
+      getenv("CYCLES_CONCURRENT_STATES_FACTOR") != nullptr,
+      device_->info.bevel_wddm_display_device,
+      explicit_bevel_override);
+  if (factor <= 1 || bevel_path_pool_stock_states_ <= 0) {
+    return false;
+  }
+
+  /* Size the pool would get now, without freeing it first: count the current pool as free, the
+   * state arrays and the `queued_paths_` index, as `bytes_per_state` does. */
+  size_t soa_bytes = 0;
+  for (auto &&soa_memory : integrator_state_soa_) {
+    soa_bytes += soa_memory->memory_size();
+  }
+  const size_t pool_bytes = bevel_path_pool_freeable_bytes(soa_bytes, queued_paths_.memory_size());
+  const BevelStateSizeEstimate state_sizes = estimate_state_sizes(
+      kernel_features, volume_stack_size, transparent_shadows);
+  const bool allow_split_shadow =
+      ((kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL) &&
+      (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX);
+  const bool force_half_shadow = allow_split_shadow &&
+                                 bevel_path_pool_shadow_half_override(
+                                     getenv("BEVEL_PATH_POOL_SHADOW_HALF"));
+  const size_t main_bytes_per_state = state_sizes.main_bytes + sizeof(int);
+  const size_t shadow_bytes_per_state = state_sizes.shadow_bytes;
+  const BevelPathPoolPlan current_plan{
+      max_num_paths_, max_num_shadow_paths_, max_num_shadow_paths_ < max_num_paths_};
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+  if (!reset) {
+    /* Pressure re-check between two chunks of the same tile (E2: a process that allocates after
+     * the pool was sized over-commits the device until the next reset). The wavefront is drained
+     * between `render_samples` calls, so the pool can be re-allocated here. Shrink only. */
+    const double check_start = time_dt();
+    const BevelPathPoolMemory memory = bevel_path_pool_memory(pool_bytes);
+    bevel_path_pool_chunk_check_seconds_ += time_dt() - check_start;
+    bevel_path_pool_chunk_checks_++;
+    LOG_DEBUG << "Bevel path pool: chunk re-check " << bevel_path_pool_chunk_checks_ << ", mean "
+              << (bevel_path_pool_chunk_check_seconds_ * 1e6 /
+                  double(bevel_path_pool_chunk_checks_))
+              << " us per memory query (free " << (memory.free_bytes >> 20)
+              << " MiB with the pool " << (pool_bytes >> 20) << " MiB, frame reserve "
+              << (bevel_path_pool_frame_reserve_bytes(memory) >> 20) << " MiB, host-mapped "
+              << (memory.host_mapped_bytes >> 20) << " MiB)";
+    const size_t current_pool_bytes = current_plan.pool_bytes(main_bytes_per_state,
+                                                              shadow_bytes_per_state);
+    if (!bevel_path_pool_under_pressure(
+            bevel_path_pool_host_mapped_at_alloc_, current_pool_bytes, memory))
+    {
+      return false;
+    }
+    const BevelPathPoolPlan target_plan = bevel_path_pool_plan_states(
+        bevel_path_pool_stock_states_,
+        factor,
+        main_bytes_per_state,
+        shadow_bytes_per_state,
+        memory,
+        allow_split_shadow,
+        force_half_shadow);
+    if (target_plan.main_states >= max_num_paths_ &&
+        target_plan.shadow_states >= max_num_shadow_paths_)
+    {
+      return false;
+    }
+    const int64_t next_main = std::min<int64_t>(target_plan.main_states, max_num_paths_);
+    const int64_t next_shadow = std::min<int64_t>(target_plan.shadow_states,
+                                                  max_num_shadow_paths_);
+    LOG_INFO << "Bevel path pool: re-sizing under VRAM pressure between chunks, concurrent states "
+             << max_num_paths_ << "/" << max_num_shadow_paths_ << " -> " << next_main << "/"
+             << next_shadow << " ("
+             << string_human_readable_size(memory.free_bytes -
+                                           std::min(memory.free_bytes, pool_bytes))
+             << " free besides the pool, frame reserve "
+             << string_human_readable_size(bevel_path_pool_frame_reserve_bytes(memory))
+             << ", host-mapped " << string_human_readable_size(memory.host_mapped_bytes)
+             << ", was " << string_human_readable_size(bevel_path_pool_host_mapped_at_alloc_)
+             << ")";
+    bevel_path_pool_shrink_cap_ = int(next_main);
+    return true;
+  }
+
+  const BevelPathPoolMemory memory = bevel_path_pool_memory(pool_bytes);
+  /* After a between-chunks pressure shrink the pool does not grow again before the next frame
+   * (an external process whose use drops at a tile reset and rises mid-tile would otherwise
+   * cycle it once per tile). */
+  const BevelPathPoolPlan target_plan = bevel_path_pool_apply_shrink_cap(
+      bevel_path_pool_plan_states(bevel_path_pool_stock_states_,
+                                  factor,
+                                  main_bytes_per_state,
+                                  shadow_bytes_per_state,
+                                  memory,
+                                  allow_split_shadow,
+                                  force_half_shadow),
+      bevel_path_pool_shrink_cap_,
+      bevel_path_pool_stock_states_);
+  if (!bevel_path_pool_plan_should_reallocate(current_plan,
+                                              target_plan,
+                                              bevel_path_pool_stock_states_,
+                                              main_bytes_per_state,
+                                              shadow_bytes_per_state,
+                                              memory,
+                                              bevel_path_pool_shrink_cap_ > 0))
+  {
+    return false;
+  }
+  LOG_INFO << "Bevel path pool: re-sizing at render reset, concurrent states " << max_num_paths_
+           << "/" << max_num_shadow_paths_ << " -> " << target_plan.main_states << "/"
+           << target_plan.shadow_states;
+  return true;
+}
+
+void PathTraceWorkGPU::bevel_release_path_pool()
+{
+  if (bevel_path_pool_released_ || bevel_path_pool_factor_allocated_ <= 1 ||
+      integrator_state_soa_.empty() || max_num_paths_ <= bevel_path_pool_stock_states_)
+  {
+    return;
+  }
+  LOG_INFO << "Bevel path pool: released " << max_num_paths_
+           << " concurrent states for the full-frame denoise";
+  integrator_state_soa_.clear();
+  bevel_path_pool_released_ = true;
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  integrator_state_gpu_uploaded_valid_ = false;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+}
+/* BEVEL: BV-B1-4 end */
+
+/* BEVEL: BV-B9-1 begin */
+void PathTraceWorkGPU::bevel_free_transient_device_memory(BevelPipeFreedBytes &freed)
+{
+  if (queue_) {
+    queue_->synchronize();
+  }
+
+  /* Render buffers. */
+  PathTraceWork::bevel_free_transient_device_memory(freed);
+
+  /* Path states. The feature keys are reset so the next `alloc_integrator_soa()` sizes the pool
+   * again against the free VRAM of that moment (the Block 1 pool included). */
+  size_t soa_bytes = 0;
+  for (auto &&soa_memory : integrator_state_soa_) {
+    soa_bytes += soa_memory->memory_size();
+  }
+  /* The `queued_paths_` index is part of the pool (`bevel_path_pool_freeable_bytes`). */
+  freed.pool += bevel_path_pool_freeable_bytes(
+      soa_bytes, queued_paths_.device_pointer ? queued_paths_.memory_size() : 0);
+  integrator_state_soa_.clear();
+  integrator_state_soa_kernel_features_ = 0;
+  integrator_state_soa_volume_stack_size_ = 0;
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  integrator_state_soa_transparent_shadows_ = false;
+  integrator_state_gpu_uploaded_valid_ = false;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+  memset(&integrator_state_gpu_, 0, sizeof(integrator_state_gpu_));
+  max_num_paths_ = 0;
+  max_num_shadow_paths_ = 0;
+  min_num_active_main_paths_ = 0;
+  max_active_main_path_index_ = 0;
+
+  /* Wavefront queue, sort, path-split and work-tile scratch, and the display half buffer. Each
+   * allocator re-allocates on size 0 and writes its pointer into `integrator_state_gpu_` again. */
+  device_memory *scratch[] = {&integrator_queue_counter_,
+                              &integrator_shader_sort_counter_,
+                              &integrator_shader_raytrace_sort_counter_,
+                              &integrator_shader_sort_prefix_sum_,
+                              &integrator_shader_sort_partition_key_offsets_,
+                              &integrator_next_main_path_index_,
+                              &integrator_next_shadow_path_index_,
+                              &num_queued_paths_,
+                              /* BEVEL: BV-WAVEFRONT-SLIM begin */
+                              &adaptive_sampling_num_active_pixels_,
+                              /* BEVEL: BV-WAVEFRONT-SLIM end */
+                              &work_tiles_,
+                              &display_rgba_half_};
+  for (device_memory *mem : scratch) {
+    freed.scratch += mem->device_pointer ? mem->memory_size() : 0;
+  }
+  integrator_queue_counter_.free();
+  integrator_shader_sort_counter_.free();
+  integrator_shader_raytrace_sort_counter_.free();
+  integrator_shader_sort_prefix_sum_.free();
+  integrator_shader_sort_partition_key_offsets_.free();
+  integrator_next_main_path_index_.free();
+  integrator_next_shadow_path_index_.free();
+  queued_paths_.free();
+  num_queued_paths_.free();
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  adaptive_sampling_num_active_pixels_.free();
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+  work_tiles_.free();
+  display_rgba_half_.free();
+}
+
+bool PathTraceWorkGPU::bevel_vram_info(
+    size_t &total, size_t &free, size_t &map_host_used, size_t &pool_bytes, const bool device_wide)
+{
+  if (!queue_) {
+    return false;
+  }
+  if (device_wide) {
+    queue_->bevel_get_memory_info(total, free);
+  }
+  else {
+    queue_->bevel_get_process_memory_info(total, free);
+  }
+  map_host_used = device_->bevel_host_mapped_bytes();
+  size_t soa_bytes = 0;
+  for (auto &&soa_memory : integrator_state_soa_) {
+    soa_bytes += soa_memory->memory_size();
+  }
+  /* Only what is allocated now: after a free the vector may keep a stale size. */
+  pool_bytes = bevel_path_pool_freeable_bytes(
+      soa_bytes, queued_paths_.device_pointer ? queued_paths_.memory_size() : 0);
+  return true;
+}
+/* BEVEL: BV-B9-1 end */
+
+/* BEVEL: BV-B5-1 begin */
+size_t PathTraceWorkGPU::bevel_path_pool_stock_bytes() const
+{
+  if (!queue_) {
+    return 0;
+  }
+  const size_t single_state_size = estimate_single_state_size(
+      device_scene_->data.kernel_features,
+      device_scene_->data.volume_stack_size,
+      device_scene_->data.integrator.transparent_shadows != 0);
+  if (single_state_size == 0) {
+    /* No kernel features yet (the scene is not on the device: a fresh session's frame begin).
+     * Unknown; stock's sizing would divide by this size. */
+    return 0;
+  }
+  /* The pool's stock floor once it was sized (`bevel_path_pool_stock_floor`), else stock's own
+   * count for the free memory now (the first frame decides before the first allocation). */
+  int64_t stock_states = std::max(int64_t(bevel_path_pool_stock_states_),
+                                  int64_t(bevel_path_pool_session_stock_));
+  if (stock_states <= 0) {
+    /* Quiet: this estimate re-sizes nothing (stock's own sizing logs when it does). */
+    stock_states = queue_->bevel_num_concurrent_states_quiet(single_state_size);
+  }
+  return size_t(stock_states) * (single_state_size + sizeof(int));
+}
+/* BEVEL: BV-B5-1 end */
 
 void PathTraceWorkGPU::alloc_integrator_soa()
 {
@@ -123,13 +475,30 @@ void PathTraceWorkGPU::alloc_integrator_soa()
    * allocations, so we check for equality. */
   const int volume_stack_size = device_scene_->data.volume_stack_size;
   const uint64_t kernel_features = device_scene_->data.kernel_features;
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  const bool transparent_shadows = device_scene_->data.integrator.transparent_shadows != 0;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
   if (integrator_state_soa_kernel_features_ == kernel_features &&
-      integrator_state_soa_volume_stack_size_ == volume_stack_size)
+      integrator_state_soa_volume_stack_size_ == volume_stack_size
+      /* BEVEL: BV-WAVEFRONT-SLIM begin */
+      && integrator_state_soa_transparent_shadows_ == transparent_shadows
+      /* BEVEL: BV-WAVEFRONT-SLIM end */
+      /* BEVEL: BV-B1-4 begin */
+      && bevel_path_pool_factor_allocated_ == bevel_path_pool_factor_ &&
+      !bevel_path_pool_needs_realloc(kernel_features, volume_stack_size, transparent_shadows)
+      /* BEVEL: BV-B1-4 end */
+  )
   {
     return;
   }
   integrator_state_soa_kernel_features_ = kernel_features;
   integrator_state_soa_volume_stack_size_ = volume_stack_size;
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  integrator_state_soa_transparent_shadows_ = transparent_shadows;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+  /* BEVEL: BV-B1-4 begin */
+  bevel_path_pool_factor_allocated_ = bevel_path_pool_factor_;
+  /* BEVEL: BV-B1-4 end */
 
   /* Free existing state, before state size estimation which takes into account free memory. */
   integrator_state_soa_.clear();
@@ -140,10 +509,105 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
   /* Determine the number of path states. Deferring this for as long as possible allows the
    * back-end to make better decisions about memory availability. */
-  const size_t single_state_size = estimate_single_state_size(
-      kernel_features, integrator_state_soa_volume_stack_size_);
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  const BevelStateSizeEstimate state_sizes = estimate_state_sizes(
+      kernel_features, integrator_state_soa_volume_stack_size_, transparent_shadows);
+  const size_t single_state_size = state_sizes.total();
+  /* BEVEL: BV-PATH-POOL-SLIM end */
 
   max_num_paths_ = queue_->num_concurrent_states(single_state_size);
+  max_num_shadow_paths_ = max_num_paths_;
+
+  /* BEVEL: BV-B1-4 / BV-PATH-POOL-SLIM begin */
+  /* Enlarge the pool to factor x the stock count, limited by the free VRAM measured here (the
+   * old pool was freed above, the new one is not allocated yet): keep the frame reserve free
+   * (base reserve, the render buffer still to be allocated, the GPU denoiser of an untiled
+   * render) and give the extra states at most 1/2 of the free memory (1/4 in viewport). Stock
+   * count while any device memory is host-mapped. Factor 1, a non-CUDA/OptiX device, a display
+   * device or a set CYCLES_CONCURRENT_STATES_FACTOR leave the stock count. Shadow states are
+   * VRAM-pressure-adaptive: 1:1 with main states when full `factor` fits, falling back to 0.5x
+   * split shadow (`max(main / 2, stock)`) before shrinking main states. Re-checked at every
+   * render reset (`bevel_path_pool_needs_realloc`). */
+  {
+    bevel_path_pool_stock_states_ = max_num_paths_;
+    bevel_path_pool_released_ = false;
+    bevel_path_pool_reset_ = false;
+    const char *bevel_pool_env = getenv("BEVEL_PATH_POOL_FACTOR");
+    const int requested_factor = bevel_path_pool_apply_env_override(bevel_path_pool_factor_,
+                                                                    bevel_pool_env);
+    const bool explicit_bevel_override = (bevel_pool_env != nullptr && bevel_pool_env[0] != '\0');
+    const int factor = bevel_path_pool_effective_factor(
+        requested_factor,
+        device_->info.type,
+        device_->info.display_device,
+        getenv("CYCLES_CONCURRENT_STATES_FACTOR") != nullptr,
+        device_->info.bevel_wddm_display_device,
+        explicit_bevel_override);
+    if (requested_factor > 1 && device_->info.display_device) {
+      LOG_INFO << "Bevel path pool: display device, keeping the stock pool size (TDR risk)";
+    }
+    else if (requested_factor > factor && device_->info.bevel_wddm_display_device) {
+      LOG_INFO << "Bevel path pool: active WDDM display GPU, capping pool factor "
+               << requested_factor << " -> " << factor
+               << " for desktop responsiveness (override with BEVEL_PATH_POOL_FACTOR)";
+    }
+    if (factor > 1) {
+      const bool allow_split_shadow =
+          ((kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL) &&
+          (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX);
+      const bool force_half_shadow = allow_split_shadow &&
+                                     bevel_path_pool_shadow_half_override(
+                                         getenv("BEVEL_PATH_POOL_SHADOW_HALF"));
+      const size_t main_bytes_per_state = state_sizes.main_bytes + sizeof(int);
+      const size_t shadow_bytes_per_state = state_sizes.shadow_bytes;
+      const size_t stock_bytes_per_state = main_bytes_per_state + shadow_bytes_per_state;
+      const BevelPathPoolMemory memory = bevel_path_pool_memory(0);
+      /* Never below the session's unpressured stock count: stock keeps its first count for the
+       * whole session, while `num_concurrent_states` halves it under pressure. */
+      const int stock_now = max_num_paths_;
+      const int stock_num_paths = int(bevel_path_pool_stock_floor(
+          bevel_path_pool_session_stock_, stock_now, stock_bytes_per_state, memory.free_bytes));
+      bevel_path_pool_session_stock_ = std::max(bevel_path_pool_session_stock_, stock_now);
+      bevel_path_pool_stock_states_ = stock_num_paths;
+      /* A between-chunks re-size only shrinks, even when a fresh measurement says more, and
+       * the cap holds until the next frame reset. */
+      const BevelPathPoolPlan plan = bevel_path_pool_apply_shrink_cap(
+          bevel_path_pool_plan_states(stock_num_paths,
+                                      factor,
+                                      main_bytes_per_state,
+                                      shadow_bytes_per_state,
+                                      memory,
+                                      allow_split_shadow,
+                                      force_half_shadow),
+          bevel_path_pool_shrink_cap_,
+          stock_num_paths);
+      max_num_paths_ = int(plan.main_states);
+      max_num_shadow_paths_ = int(plan.shadow_states);
+      const size_t actual_pool_bytes = plan.pool_bytes(main_bytes_per_state,
+                                                       shadow_bytes_per_state);
+      bevel_path_pool_host_mapped_at_alloc_ = memory.host_mapped_bytes;
+      if (stock_num_paths != stock_now) {
+        LOG_INFO << "Bevel path pool: stock floor " << stock_num_paths
+                 << " concurrent states (stock adjusted to " << stock_now << " under pressure)";
+      }
+      LOG_INFO << "Bevel path pool: concurrent states " << stock_num_paths << " -> "
+               << max_num_paths_ << " main / " << max_num_shadow_paths_ << " shadow"
+               << (plan.split_shadow ? " [0.5x adaptive shadow]" : " [1:1 shadow]") << " (factor "
+               << factor << ", " << string_human_readable_size(actual_pool_bytes) << " of "
+               << string_human_readable_size(memory.free_bytes) << " free, reserve "
+               << string_human_readable_size(bevel_path_pool_frame_reserve_bytes(memory))
+               << (memory.tiled ? ", tiled" : "")
+               << (memory.gpu_denoiser ?
+                       (memory.denoiser_resident ? ", GPU denoiser resident" : ", GPU denoiser") :
+                       "")
+               << ")";
+      if (memory.host_mapped_bytes > 0) {
+        LOG_INFO << "Bevel path pool: " << string_human_readable_size(memory.host_mapped_bytes)
+                 << " of device memory is host-mapped, keeping the stock pool size";
+      }
+    }
+  }
+  /* BEVEL: BV-B1-4 / BV-PATH-POOL-SLIM end */
 
   /* A 1:4 busy:total ratio was found to give good performance, independent of the
    * total state count. This is the number of states which keeps the device occupied
@@ -157,12 +621,14 @@ void PathTraceWorkGPU::alloc_integrator_soa()
    * TODO: store float3 in separate XYZ arrays. */
 #define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
 #define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-  if (KernelFeatureRequest(feature).test(kernel_features)) { \
+  if (KernelFeatureRequest(feature).test(kernel_features) && \
+      bevel_state_member_needed(kernel_features, #parent_struct, #name)) \
+  { \
     string name_str = string_printf("%sintegrator_state_" #parent_struct "_" #name, \
                                     shadow ? "shadow_" : ""); \
     auto array = make_unique<device_only_memory<gpu_state_storage<type>::gpu_type>>( \
         device_, name_str.c_str()); \
-    array->alloc_to_device(max_num_paths_); \
+    array->alloc_to_device(shadow ? max_num_shadow_paths_ : max_num_paths_); \
     memcpy(&integrator_state_gpu_.parent_struct.name, \
            &array->device_pointer, \
            sizeof(array->device_pointer)); \
@@ -184,17 +650,32 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #endif
 
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  size_t bevel_shadow_isect_alloc_bytes_per_state = 0;
+  size_t bevel_shadow_isect_saved_bytes_per_state = 0;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
   if (KernelFeatureRequest(feature).test(kernel_features)) { \
-    string name_str = string_printf( \
-        "%sintegrator_state_" #name "_%d", shadow ? "shadow_" : "", array_index); \
-    auto array = make_unique<device_only_memory<gpu_state_storage<type>::gpu_type>>( \
-        device_, name_str.c_str()); \
-    array->alloc_to_device(max_num_paths_); \
-    memcpy(&integrator_state_gpu_.parent_struct[array_index].name, \
-           &array->device_pointer, \
-           sizeof(array->device_pointer)); \
-    integrator_state_soa_.emplace_back(std::move(array)); \
+    if (bevel_state_array_member_needed( \
+            kernel_features, transparent_shadows, #parent_struct, #name, array_index)) \
+    { \
+      string name_str = string_printf( \
+          "%sintegrator_state_" #name "_%d", shadow ? "shadow_" : "", array_index); \
+      auto array = make_unique<device_only_memory<gpu_state_storage<type>::gpu_type>>( \
+          device_, name_str.c_str()); \
+      array->alloc_to_device(shadow ? max_num_shadow_paths_ : max_num_paths_); \
+      memcpy(&integrator_state_gpu_.parent_struct[array_index].name, \
+             &array->device_pointer, \
+             sizeof(array->device_pointer)); \
+      integrator_state_soa_.emplace_back(std::move(array)); \
+      if (std::strcmp(#parent_struct, "shadow_isect") == 0) { \
+        bevel_shadow_isect_alloc_bytes_per_state += sizeof(gpu_state_storage<type>::gpu_type); \
+      } \
+    } \
+    else if (std::strcmp(#parent_struct, "shadow_isect") == 0) { \
+      bevel_shadow_isect_saved_bytes_per_state += sizeof(gpu_state_storage<type>::gpu_type); \
+    } \
   }
 #define KERNEL_STRUCT_END(name) \
   (void)array_index; \
@@ -222,6 +703,20 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
 
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  if (bevel_shadow_isect_saved_bytes_per_state > 0) {
+    const size_t full_bytes = bevel_shadow_isect_alloc_bytes_per_state +
+                              bevel_shadow_isect_saved_bytes_per_state;
+    const size_t total_saved = bevel_shadow_isect_saved_bytes_per_state *
+                               size_t(max_num_shadow_paths_);
+    LOG_INFO << "Bevel Wavefront Slim: shadow_isect compacted " << full_bytes << " -> "
+             << bevel_shadow_isect_alloc_bytes_per_state << " B/state (saved "
+             << bevel_shadow_isect_saved_bytes_per_state << " B/state, "
+             << string_human_readable_size(total_saved) << " across " << max_num_shadow_paths_
+             << " shadow states)";
+  }
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+
   if (LOG_IS_ON(LOG_LEVEL_TRACE)) {
     size_t total_soa_size = 0;
     for (auto &&soa_memory : integrator_state_soa_) {
@@ -234,6 +729,50 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
 void PathTraceWorkGPU::alloc_integrator_queue()
 {
+  /* BEVEL: BV-P2B-1 begin */
+  /* In Bevel mode, allocate page-locked (pinned) host memory for the tiny wavefront queue counter
+   * buffers so `cuMemcpyDtoHAsync` does not stall on pageable host staging copies. Stock mode
+   * leaves flags and allocations untouched. */
+  const bool use_pinned = (device_scene_->data.kernel_features &
+                           KERNEL_FEATURE_BEVEL_VARIANT_MASK) != 0;
+  auto sync_pinned_flag = [use_pinned](device_memory &mem) {
+    const bool has_pinned_flag = (mem.flags & MEM_FLAG_HOST_PINNED) != 0;
+    if (has_pinned_flag != use_pinned) {
+      if (use_pinned) {
+        mem.flags |= MEM_FLAG_HOST_PINNED;
+      }
+      else {
+        mem.flags &= ~MEM_FLAG_HOST_PINNED;
+      }
+      return true;
+    }
+    return false;
+  };
+  if (sync_pinned_flag(integrator_queue_counter_) && integrator_queue_counter_.size() != 0) {
+    if (queue_) {
+      queue_->synchronize();
+    }
+    integrator_queue_counter_.free();
+    integrator_state_gpu_.queue_counter = nullptr;
+  }
+  if (sync_pinned_flag(num_queued_paths_) && num_queued_paths_.size() != 0) {
+    if (queue_) {
+      queue_->synchronize();
+    }
+    num_queued_paths_.free();
+  }
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  if (sync_pinned_flag(adaptive_sampling_num_active_pixels_) &&
+      adaptive_sampling_num_active_pixels_.size() != 0)
+  {
+    if (queue_) {
+      queue_->synchronize();
+    }
+    adaptive_sampling_num_active_pixels_.free();
+  }
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+  /* BEVEL: BV-P2B-1 end */
+
   if (integrator_queue_counter_.size() == 0) {
     integrator_queue_counter_.alloc(1);
     integrator_queue_counter_.zero_to_device();
@@ -331,6 +870,29 @@ void PathTraceWorkGPU::init_execution()
 {
   queue_->init_execution();
 
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  if ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL) {
+    const uint64_t current_epoch = device_->bevel_integrator_state_epoch();
+    if (!bevel_integrator_state_upload_needed(integrator_state_gpu_uploaded_valid_,
+                                              integrator_state_gpu_uploaded_epoch_,
+                                              current_epoch,
+                                              &integrator_state_gpu_uploaded_,
+                                              &integrator_state_gpu_,
+                                              sizeof(integrator_state_gpu_)))
+    {
+      return;
+    }
+    device_->const_copy_to(
+        "integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
+    memcpy(
+        &integrator_state_gpu_uploaded_, &integrator_state_gpu_, sizeof(integrator_state_gpu_));
+    integrator_state_gpu_uploaded_epoch_ = device_->bevel_integrator_state_epoch();
+    integrator_state_gpu_uploaded_valid_ = true;
+    return;
+  }
+  integrator_state_gpu_uploaded_valid_ = false;
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+
   /* Copy to device side struct in constant memory. */
   device_->const_copy_to(
       "integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
@@ -344,6 +906,10 @@ bool PathTraceWorkGPU::update_queue_counter_and_cache()
   if (!queue_->synchronize()) {
     return false;
   }
+
+  /* BEVEL: Phase 3A begin */
+  queue_->bevel_poll_specialized_kernels();
+  /* BEVEL: Phase 3A end */
 
   /* Update image cache if needed. */
   /* TODO: If the number of kernels with cache misses is small compared to the total
@@ -365,6 +931,10 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
                                       const int samples_num,
                                       const int sample_offset)
 {
+  /* BEVEL: Phase 3A begin */
+  queue_->bevel_poll_specialized_kernels();
+  /* BEVEL: Phase 3A end */
+
   /* Limit number of states for the tile and rely on a greedy scheduling of tiles. This allows to
    * add more work (because tiles are smaller, so there is higher chance that more paths will
    * become busy after adding new tiles). This is especially important for the shadow catcher which
@@ -395,8 +965,17 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
     }
 
     if (is_cancel_requested()) {
+      /* BEVEL: P14-E2 begin */
+      if (bevel_init_sync_skipped_) {
+        bevel_init_sync_skipped_ = false;
+        queue_->synchronize();
+      }
+      /* BEVEL: P14-E2 end */
       break;
     }
+    /* BEVEL: P14-E2 begin */
+    bevel_init_sync_skipped_ = false;
+    /* BEVEL: P14-E2 end */
 
     /* Stop if no more work remaining. */
     if (finished) {
@@ -451,9 +1030,19 @@ DeviceKernel PathTraceWorkGPU::get_most_queued_kernel() const
 
 void PathTraceWorkGPU::enqueue_reset()
 {
-  const DeviceKernelArguments args(&max_num_paths_);
-
-  queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, max_num_paths_, args);
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_VARIANT_MASK) != 0ULL &&
+      (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX))
+  {
+    const int reset_work_size = max(max_num_paths_, max_num_shadow_paths_);
+    const DeviceKernelArguments args(&max_num_paths_, &max_num_shadow_paths_);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, reset_work_size, args);
+  }
+  else {
+    const DeviceKernelArguments args(&max_num_paths_);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, max_num_paths_, args);
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
   queue_->zero_to_device(integrator_queue_counter_);
   if (integrator_shader_sort_counter_.size() != 0) {
     queue_->zero_to_device(integrator_shader_sort_counter_);
@@ -505,7 +1094,8 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     /* Number of shadow paths that may be created for every scheduled path. */
     const int shadow_paths_per_path = kernel_creates_ao_paths(kernel) ? 2 : 1;
 
-    int available_shadow_paths = max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
+    int available_shadow_paths = max_num_shadow_paths_ -
+                                 integrator_next_shadow_path_index_.data()[0];
 
     if (available_shadow_paths < queue_counter->num_queued[kernel] * shadow_paths_per_path) {
       if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE]) {
@@ -517,6 +1107,26 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
         return true;
       }
       if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW]) {
+        /* BEVEL: P14-E2 begin */
+        if (bevel_can_batch_leaf_kernels(
+                device_scene_->data.kernel_features,
+                bevel_wavefront_batch_disabled(),
+                has_shadow_catcher(),
+                DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW,
+                queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW],
+                queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND],
+                queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD]))
+        {
+          enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+          if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND] > 0) {
+            enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
+          }
+          if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD] > 0) {
+            enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
+          }
+          return true;
+        }
+        /* BEVEL: P14-E2 end */
         enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
         return true;
       }
@@ -525,7 +1135,8 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
        * to run the kernel with 1 path, in this case we must force compaction. */
       if (available_shadow_paths < shadow_paths_per_path) {
         compact_shadow_paths(true);
-        available_shadow_paths = max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
+        available_shadow_paths = max_num_shadow_paths_ -
+                                 integrator_next_shadow_path_index_.data()[0];
       }
     }
 
@@ -538,9 +1149,49 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
        * kernel that can release MNEE shadow paths. */
       const int num_mnee_paths =
           queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING];
-      num_paths_limit = min(num_paths_limit, max(max_num_paths_ / 2 - num_mnee_paths, 1));
+      num_paths_limit = min(num_paths_limit, max(max_num_shadow_paths_ / 2 - num_mnee_paths, 1));
     }
   }
+
+  /* BEVEL: P14-E2 begin */
+  /* Chain mutually-disjoint kernels back-to-back on the FIFO GPU stream before a single
+   * `update_queue_counter_and_cache()` sync (strictly gated on Bevel mode). */
+  if (bevel_can_batch_intersect_pair(
+          device_scene_->data.kernel_features,
+          bevel_wavefront_batch_disabled(),
+          has_shadow_catcher(),
+          /*shadow_pressure_drain=*/false,
+          kernel,
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW],
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST]))
+  {
+    /* Main paths and shadow paths occupy disjoint SoA state arrays and queue counters. */
+    enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+    return true;
+  }
+
+  if (bevel_can_batch_leaf_kernels(
+          device_scene_->data.kernel_features,
+          bevel_wavefront_batch_disabled(),
+          has_shadow_catcher(),
+          kernel,
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW],
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND],
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD]))
+  {
+    if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW] > 0) {
+      enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+    }
+    if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND] > 0) {
+      enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
+    }
+    if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD] > 0) {
+      enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
+    }
+    return true;
+  }
+  /* BEVEL: P14-E2 end */
 
   /* Schedule kernel with maximum number of queued items. */
   enqueue_path_iteration(kernel, num_paths_limit);
@@ -563,7 +1214,17 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
   IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
   const int num_queued = queue_counter->num_queued[kernel];
 
-  if (kernel_uses_sorting(kernel)) {
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION begin */
+  /* Bypass the 2-pass local-atomic shader sort when there is <= 1 shader or <= 32 queued paths
+   * (single warp, zero coherence gain from sorting). Only active when `sort_key_counter[kernel]`
+   * is null (2-pass local-atomic sort) so legacy prefix-sum counters are never left stale. */
+  const bool bypass_shader_sort =
+      ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL) &&
+      (integrator_state_gpu_.sort_key_counter[kernel] == nullptr) &&
+      (device_scene_->data.max_shaders <= 1 || num_queued <= 32);
+  /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION end */
+
+  if (kernel_uses_sorting(kernel) && !bypass_shader_sort) {
     /* Compute array of active paths, sorted by shader. */
     work_size = num_queued;
     d_path_index = queued_paths_.device_pointer;
@@ -586,7 +1247,7 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
 
   work_size = min(work_size, num_paths_limit);
 
-  DCHECK_LE(work_size, max_num_paths_);
+  DCHECK_LE(work_size, kernel_is_shadow_path(kernel) ? max_num_shadow_paths_ : max_num_paths_);
 
   switch (kernel) {
     case DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA: {
@@ -612,7 +1273,22 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
       break;
     }
 
-    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW: {
+      /* BEVEL: BV-SHADOW-DIRECT begin */
+      if ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_SHADOW_DIRECT) != 0ULL &&
+          (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX))
+      {
+        /* Pass render_buffer as the 3rd argument for unoccluded shadow direct-write bypass. */
+        const DeviceKernelArguments args(
+            &d_path_index, &work_size, &buffers_->buffer.device_pointer);
+        queue_->enqueue(kernel, work_size, args);
+        break;
+      }
+      /* BEVEL: BV-SHADOW-DIRECT end */
+      const DeviceKernelArguments args(&d_path_index, &work_size);
+      queue_->enqueue(kernel, work_size, args);
+      break;
+    }
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE:
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK:
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT:
@@ -661,11 +1337,18 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
     const DeviceKernelArguments args(
         &work_size, &partition_size, &num_paths_limit, &d_queued_paths, &d_queued_kernel);
 
+    /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION begin */
+    const int active_partitions =
+        ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL) ?
+            bevel_active_sort_partitions(work_size, partition_size, num_sort_partitions_) :
+            num_sort_partitions_;
+    /* BEVEL: BV-WAVEFRONT-ZERO-CONTENTION end */
+
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_partitions,
                     args);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_partitions,
                     args);
     return;
   }
@@ -828,6 +1511,29 @@ void PathTraceWorkGPU::compact_paths(const int num_active_paths,
     queue_->enqueue(compact_paths_kernel, work_size, args);
   }
 
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  if ((device_scene_->data.kernel_features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC) != 0ULL &&
+      (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX))
+  {
+    /* Launch compaction with the exact host-side upper bound and device-resident count pointer
+     * `d_num_queued_paths`, avoiding the synchronous DtoH copy + stream stall. */
+    int work_size = bevel_compact_paths_upper_bound(num_active_paths, max_active_path_index);
+    if (work_size > 0) {
+      int active_states_offset = 0;
+      int terminated_states_offset = num_active_paths;
+
+      const DeviceKernelArguments args(&d_compact_paths,
+                                       &active_states_offset,
+                                       &terminated_states_offset,
+                                       &work_size,
+                                       &d_num_queued_paths);
+
+      queue_->enqueue(compact_kernel, work_size, args);
+    }
+    return;
+  }
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
+
   queue_->copy_from_device(num_queued_paths_);
   queue_->synchronize();
 
@@ -848,6 +1554,10 @@ void PathTraceWorkGPU::compact_paths(const int num_active_paths,
 
 bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
 {
+  /* BEVEL: P14-E2 begin */
+  bevel_init_sync_skipped_ = false;
+  /* BEVEL: P14-E2 end */
+
   /* If there are existing paths wait them to go to intersect closest kernel, which will align the
    * wavefront of the existing and newly added paths. */
   /* TODO: Check whether counting new intersection kernels here will have positive affect on the
@@ -937,6 +1647,40 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
                      work_tiles.size(),
                      num_active_paths,
                      num_predicted_splits);
+
+  /* BEVEL: P14-E2 begin */
+  /* On a clean bounce-0 perspective/orthographic camera launch with no adaptive sampling,
+   * volumes, baking, or shadow catchers, `INIT_FROM_CAMERA` deterministically queues every new
+   * path into `INTERSECT_CLOSEST` with zero cache misses or early terminations. Update the host
+   * mirror directly and chain `INTERSECT_CLOSEST` on the same FIFO stream without a CPU<->GPU
+   * sync stall. */
+  const int new_paths = num_paths - num_active_paths;
+  if (num_active_paths == 0 && new_paths > 0 && integrator_queue_counter_.data() != nullptr) {
+    IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
+    bool all_queues_empty = true;
+    for (int i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
+      if (queue_counter->num_queued[i] != 0) {
+        all_queues_empty = false;
+        break;
+      }
+    }
+    if (bevel_can_skip_init_from_camera_sync(
+            device_scene_->data.kernel_features,
+            bevel_wavefront_batch_disabled(),
+            device_scene_->data.bake.use != 0,
+            device_scene_->data.film.pass_adaptive_aux_buffer != PASS_UNUSED,
+            device_scene_->data.cam.is_inside_volume != 0,
+            has_shadow_catcher(),
+            device_scene_->data.cam.type,
+            all_queues_empty,
+            new_paths))
+    {
+      queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST] = new_paths;
+      bevel_init_sync_skipped_ = true;
+      return false;
+    }
+  }
+  /* BEVEL: P14-E2 end */
 
   return true;
 }
@@ -1181,15 +1925,18 @@ int PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active(const float
 int PathTraceWorkGPU::adaptive_sampling_convergence_check_count_active(const float threshold,
                                                                        bool reset)
 {
-  device_vector<uint> num_active_pixels(device_, "num_active_pixels", MEM_READ_WRITE);
-  num_active_pixels.alloc(1);
-
-  queue_->zero_to_device(num_active_pixels);
-
   const int work_size = effective_buffer_params_.width * effective_buffer_params_.height;
   if (!work_size) {
     return 0;
   }
+
+  /* BEVEL: BV-WAVEFRONT-SLIM begin */
+  if (adaptive_sampling_num_active_pixels_.size() == 0) {
+    adaptive_sampling_num_active_pixels_.alloc(1);
+  }
+
+  queue_->zero_to_device(adaptive_sampling_num_active_pixels_);
+  /* BEVEL: BV-WAVEFRONT-SLIM end */
 
   const int reset_int = reset; /* No bool kernel arguments. */
 
@@ -1202,14 +1949,14 @@ int PathTraceWorkGPU::adaptive_sampling_convergence_check_count_active(const flo
                                    &reset_int,
                                    &effective_buffer_params_.offset,
                                    &effective_buffer_params_.stride,
-                                   &num_active_pixels.device_pointer);
+                                   &adaptive_sampling_num_active_pixels_.device_pointer);
 
   queue_->enqueue(DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_CHECK, work_size, args);
 
-  queue_->copy_from_device(num_active_pixels);
+  queue_->copy_from_device(adaptive_sampling_num_active_pixels_);
   queue_->synchronize();
 
-  return num_active_pixels.data()[0];
+  return adaptive_sampling_num_active_pixels_.data()[0];
 }
 
 void PathTraceWorkGPU::enqueue_adaptive_sampling_filter_x()
@@ -1293,7 +2040,11 @@ bool PathTraceWorkGPU::copy_render_buffers_from_device()
     return false;
   }
 
-  queue_->copy_from_device(buffers_->buffer);
+  /* BEVEL: BV-PASS-FAST begin */
+  if (!queue_->bevel_copy_from_device_pinned(buffers_->buffer)) {
+    queue_->copy_from_device(buffers_->buffer);
+  }
+  /* BEVEL: BV-PASS-FAST end */
 
   /* Synchronize so that the CPU-side buffer is available at the exit of this function. */
   return queue_->synchronize();

@@ -1,0 +1,95 @@
+# BEVEL: BV-B10-3 -- expected Bevel hooks in the stock CPU kernel (`bevel_cpu_kernel_identity.py
+# --expect-hooks`). One MSVC-mangled function name per line. Each may differ from main only by a
+# new call to Bevel code; any other changed stock function fails the check. A block that adds a
+# hook adds its functions here, in its own section.
+
+# Block 10 (Fast Cut-Out Shadows): the shadow-all filter hook (`bevel_cutout_state`), in the BVH
+# shadow-all traversals and the Embree occlusion callbacks that inline the filter.
+?BVH_bvh_intersect_shadow_all@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEIBURay@1@AEIAUBVHShadowAllPayload@1@@Z
+?BVH_bvh_intersect_shadow_all_hair@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEIBURay@1@AEIAUBVHShadowAllPayload@1@@Z
+?BVH_bvh_intersect_shadow_all_hair_motion@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEIBURay@1@AEIAUBVHShadowAllPayload@1@@Z
+?BVH_bvh_intersect_shadow_all_motion@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEIBURay@1@AEIAUBVHShadowAllPayload@1@@Z
+?kernel_embree_custom_occluded_func_impl@ccl@@YAXPEBURTCOccludedFunctionNArguments@@@Z
+?kernel_embree_filter_occluded_shadow_all_func_impl@ccl@@YAXPEBURTCFilterFunctionNArguments@@@Z
+
+# Phase 1 Item 4 (BV-P1-4, Bounded VNDF GGX): runtime-gated hooks in GGX eval/sample calling
+# never-inlined `bevel_bsdf_microfacet_ggx_eval_bounded` / `bevel_bsdf_microfacet_ggx_sample_bounded`.
+??$bsdf_microfacet_eval@$00@ccl@@YA?AUfloat3@0@PEBUThreadKernelGlobalsCPU@0@PEBUShaderClosure@0@U10@2PEAM@Z
+??$bsdf_microfacet_sample@$00@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEBUShaderClosure@0@Ufloat3@0@22PEAU30@3PEAMPEAUfloat2@0@4@Z
+
+# Phase 2B (BV-GLASS-SHADOW): multi-round transparent shadow accumulation guard (`bevel_shadow_mark_accum_done`).
+?integrate_intersect_shadow_transparent@ccl@@YA_NPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@PEBURay@1@I@Z
+
+# Phase 2B (BV-TURBO-TRANSPORT): runtime-gated hooks calling never-inlined
+# `bevel_turbo_shadow_rr_bsdf`, `bevel_turbo_shadow_rr_nee`, `bevel_turbo_continuation_probability`,
+# and `bevel_turbo_glass_tir_terminate`.
+??$integrate_surface@$0HLL@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEIAM@Z
+??$integrate_surface@$0HPL@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEIAM@Z
+??$integrate_surface_direct_light@$0HLL@@ccl@@YA?AW4ShaderEvalResult@0@PEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEBURNGState@0@@Z
+??$integrate_surface_direct_light@$0HPL@@ccl@@YA?AW4ShaderEvalResult@0@PEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEBURNGState@0@@Z
+?integrate_light_nee@ccl@@YA?AW4ShaderEvalResult@1@PEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@@Z
+?integrator_intersect_closest@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEIAM@Z
+
+# Phase 2B (BV-TURBO-TRANSPORT & BV-FAST-VOLUME-INDIRECT): runtime-gated volume hooks calling
+# never-inlined `bevel_turbo_shadow_rr_bsdf`, `bevel_volume_integrate_heterogeneous_indirect`,
+# `bevel_volume_shadow_null_scattering`, `bevel_volume_ray_marching_step_shadow`, and
+# `bevel_volume_ray_marching_step_indirect`.
+?volume_integrate@ccl@@YA?AW4VolumeIntegrateEvent@1@PEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEIAURay@1@PEIAM@Z
+?volume_integrate_null_scattering@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@QEAUIntegratorStateCPU@1@PEIBURay@1@PEIAUShaderData@1@PEBURNGState@1@PEIAMPEAULightSample@1@AEAUVolumeIntegrateResult@1@@Z
+?volume_integrate_ray_marching@ccl@@YA?AW4VolumeIntegrateEvent@1@PEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEIAURay@1@PEIAM@Z
+?volume_shadow_null_scattering@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@PEIAURay@1@PEIAUShaderData@1@PEIAUfloat3@1@@Z
+?volume_shadow_ray_marching@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@PEIAURay@1@PEIAUShaderData@1@PEIAUfloat3@1@M@Z
+
+# Phase 2C (BV-MAT08, Ray-Free Round Edges): dedicated `NODE_BEVEL_ROUND_EDGES` opcode in
+# `svm_eval_nodes` calling never-inlined `bevel_svm_node_round_edges`.
+??$svm_eval_nodes@$0ECC@$0A@UIntegratorBakeState@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@UIntegratorBakeState@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0ECG@$00UIntegratorBakeState@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@UIntegratorBakeState@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0EDI@$01UIntegratorBakeState@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@UIntegratorBakeState@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0FCC@$0A@PEAUIntegratorShadowStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorShadowStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0FCC@$0A@PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0FCG@$00PEAUIntegratorShadowStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorShadowStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0FCG@$00PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0FKC@$0A@PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0GDL@$0A@UIntegratorBakeState@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@UIntegratorBakeState@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0HDL@$0A@PEAUIntegratorShadowStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorShadowStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0HDL@$0A@PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0HLL@$0A@PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+??$svm_eval_nodes@$0HPL@$0A@PEAUIntegratorStateCPU@ccl@@@ccl@@YAXPEBUThreadKernelGlobalsCPU@0@PEAUIntegratorStateCPU@0@PEAUShaderData@0@PEAMII@Z
+
+# Phase 2C (BV-LT03, Clean Glass Shadows & Emission Through Glass): runtime-gated hooks calling
+# never-inlined `bevel_lt03_eval_glass_shadow_cold`, `bevel_lt03_thin_glass_shadow_cold`,
+# `bevel_lt03_tag_clear_transmit_cold`, `bevel_lt03_path_state_next_flag`, and
+# `bevel_lt03_write_behind_glass_emission`.
+# Note: the 3 non-BSDF `svm_node_closure_bsdf` instantiations (`0ECC`, `0FCC`, `0FKC`) compile out
+# the BSDF branch and differ only in MSVC `$LN` jump-table label numbering; `integrate_surface_ray_portal`
+# differs on AVX2 by a single commutative `vmulps xmm13,xmm2,xmm0` -> `vmulps xmm13,xmm0,xmm2` swap.
+inline ??$svm_node_closure_bsdf@$0ECC@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+inline ??$svm_node_closure_bsdf@$0FCC@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+inline ??$svm_node_closure_bsdf@$0FKC@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+??$svm_node_closure_bsdf@$0GDL@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+??$svm_node_closure_bsdf@$0HDL@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+??$svm_node_closure_bsdf@$0HLL@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+??$svm_node_closure_bsdf@$0HPL@$0A@@ccl@@YAHPEBUThreadKernelGlobalsCPU@0@PEAUShaderData@0@PEIAMUfloat3@0@AEIBUSVMNodeClosureBsdf@0@IIH@Z
+?bsdf_thin_glass_setup@ccl@@YA?AUFresnelCoeff@1@PEBUThreadKernelGlobalsCPU@1@PEAUShaderData@1@_N2U21@Ufloat3@1@4MMUFresnelThinFilm@1@II@Z
+inline ?integrate_surface_ray_portal@ccl@@YAHPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEAUShaderData@1@PEBUShaderClosure@1@@Z
+?surface_shader_bsdf_guided_sample_closure_mis@ccl@@YAHPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEAUShaderData@1@PEBUShaderClosure@1@Ufloat3@1@PEAUBsdfEval@1@PEAU61@PEAM7PEAUfloat2@1@7AEAM@Z
+?surface_shader_bsdf_guided_sample_closure_ris@ccl@@YAHPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEAUShaderData@1@PEBUShaderClosure@1@Ufloat3@1@PEBURNGState@1@PEAUBsdfEval@1@PEAU61@PEAM88PEAUfloat2@1@8AEAM@Z
+?surface_shader_bsdf_sample_closure@ccl@@YAHPEBUThreadKernelGlobalsCPU@1@PEAUShaderData@1@PEBUShaderClosure@1@Ufloat3@1@PEAUBsdfEval@1@PEAU51@PEAMPEAUfloat2@1@6AEAM@Z
+
+# Phase 2C (BV-LT04, Per-Light Multipliers & Linear Shadow Opacity, plus BV-LT03 behind-glass
+# emission pass hooks): runtime-gated hooks calling never-inlined `bevel_lt04_*_cold`.
+?integrator_intersect_shadow@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@@Z
+?integrator_shade_background@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEIAM@Z
+?integrator_shade_light_forward@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@PEIAM@Z
+?integrator_shade_shadow@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorShadowStateCPU@1@PEIAM@Z
+
+# Phase 8A (BV-SSS-RR): runtime-gated hooks in `subsurface_random_walk` (inlined into
+# `integrator_intersect_subsurface`) calling never-inlined `bevel_turbo_sss_rr_survive` and
+# `bevel_turbo_sss_opposite_probe_tmax`.
+?integrator_intersect_subsurface@ccl@@YAXPEBUThreadKernelGlobalsCPU@1@PEAUIntegratorStateCPU@1@@Z
+
+# Phase 10 (BV-LIGHT-FAST): runtime-gated hooks calling never-inlined
+# `bevel_light_distribution_sample_alias` and `bevel_light_tree_node_importance_precomp`.
+??$light_tree_node_importance@$00@ccl@@YAXUfloat3@0@0M_NPEBUKernelLightTreeNode@0@AEAM3@Z
+??$light_tree_node_importance@$0A@@ccl@@YAXUfloat3@0@0M_NPEBUKernelLightTreeNode@0@AEAM3@Z
+?light_distribution_sample@ccl@@YA_NPEBUThreadKernelGlobalsCPU@1@MPEAULightSample@1@@Z

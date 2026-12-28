@@ -12,17 +12,53 @@
 #include "kernel/closure/bsdf_diffuse_ramp.h"
 #include "kernel/closure/bsdf_microfacet.h"
 #include "kernel/closure/bsdf_burley.h"
-#include "kernel/closure/bsdf_sheen.h"
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
+#  include "kernel/closure/bsdf_sheen.h"
+#endif
 #include "kernel/closure/bsdf_transparent.h"
 #include "kernel/closure/bsdf_ray_portal.h"
-#include "kernel/closure/bsdf_ashikhmin_shirley.h"
+#ifndef BEVEL_SPEC_SLIM_CLOSURE
+#  include "kernel/closure/bsdf_ashikhmin_shirley.h"
+#endif
 #include "kernel/closure/bsdf_toon.h"
 #include "kernel/closure/bsdf_hair.h"
-#include "kernel/closure/bsdf_principled_hair_chiang.h"
-#include "kernel/closure/bsdf_principled_hair_huang.h"
+#ifdef __PRINCIPLED_HAIR__
+#  include "kernel/closure/bsdf_principled_hair_chiang.h"
+#  include "kernel/closure/bsdf_principled_hair_huang.h"
+#endif
 // clang-format on
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: Phase 5A begin */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+#  define BEVEL_BSDF_CLOSURE_USED(cid) \
+      (((BEVEL_CUDA_SPEC_CLOSURE_MASK) & (1ULL << uint64_t(cid))) != 0ULL)
+#  define BEVEL_BSDF_PRUNE_IF_UNUSED(cid) \
+      if constexpr (!BEVEL_BSDF_CLOSURE_USED(cid)) { \
+        break; \
+      }
+#  define BEVEL_BSDF_PRUNE_IF_NONE(expr) \
+      if constexpr (!(expr)) { \
+        break; \
+      }
+#  define BEVEL_BSDF_GGX_ANY \
+      (BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_ID) || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID))
+#  define BEVEL_BSDF_BECKMANN_ANY \
+      (BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
+#  define BEVEL_BSDF_MICROFACET_ANY \
+      (BEVEL_BSDF_GGX_ANY || BEVEL_BSDF_BECKMANN_ANY || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) || \
+       BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID))
+#else
+#  define BEVEL_BSDF_PRUNE_IF_UNUSED(cid)
+#  define BEVEL_BSDF_PRUNE_IF_NONE(expr)
+#endif
+/* BEVEL: Phase 5A end */
 
 /* Returns the square of the roughness of the closure if it has roughness,
  * 0 for singular closures and 1 otherwise. */
@@ -170,6 +206,35 @@ ccl_device_inline bool bsdf_is_transmission(const ccl_private ShaderClosure *sc,
   return dot(sc->N, wo) < 0.0f;
 }
 
+#ifdef __BEVEL_LT03__
+/* BEVEL: BV-LT03 begin */
+ccl_device_inline bool bevel_lt03_is_clear_glass_transmission(const KernelGlobals kg,
+                                                              const ccl_private ShaderClosure *sc)
+{
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) == 0ULL) {
+    return false;
+  }
+
+  if (CLOSURE_IS_GLASS(sc->type) || CLOSURE_IS_REFRACTION(sc->type) ||
+      sc->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+  {
+    const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+    return bevel_lt03_is_clear_glass_alpha(bsdf->alpha_x, bsdf->alpha_y);
+  }
+
+  return false;
+}
+
+BEVEL_LT03_COLD int bevel_lt03_tag_clear_transmit_cold(const KernelGlobals kg,
+                                                       const ccl_private ShaderClosure *sc,
+                                                       const int label)
+{
+  return bevel_lt03_is_clear_glass_transmission(kg, sc) ? (label | LABEL_BEVEL_CLEAR_TRANSMIT) :
+                                                          label;
+}
+/* BEVEL: BV-LT03 end */
+#endif
+
 ccl_device_inline int bsdf_sample(KernelGlobals kg,
                                   ccl_private ShaderData *sd,
                                   const ccl_private ShaderClosure *sc,
@@ -190,16 +255,19 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_ID)
       label = bsdf_diffuse_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_OREN_NAYAR_ID)
       label = bsdf_oren_nayar_sample(
           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID)
       label = bsdf_rough_translucent_sample(
           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
       break;
@@ -220,11 +288,13 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
       break;
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSLUCENT_ID)
       label = bsdf_translucent_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSPARENT_ID)
       label = bsdf_transparent_sample(sc, Ng, sd->wi, eval, wo, pdf);
       *sampled_roughness = zero_float2();
       *eta = 1.0f;
@@ -236,65 +306,81 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_GGX_ANY)
       label = bsdf_microfacet_ggx_sample(
           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
       label = bsdf_thin_glass_transmission_sample(
           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       break;
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_BECKMANN_ANY)
       label = bsdf_microfacet_beckmann_sample(
           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       break;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       label = bsdf_ashikhmin_shirley_sample(
           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
       *eta = 1.0f;
       break;
+#  endif
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
       label = bsdf_ashikhmin_velvet_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_TOON_ID)
       label = bsdf_diffuse_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_GLOSSY_TOON_ID)
       label = bsdf_glossy_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       // double check if this is valid
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_REFLECTION_ID)
       label = bsdf_hair_reflection_sample(
           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
       label = bsdf_hair_transmission_sample(
           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
       *eta = 1.0f;
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_CHIANG_ID)
       label = bsdf_hair_chiang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_HUANG_ID)
       label = bsdf_hair_huang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
       *eta = 1.0f;
       break;
 #  endif
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_SHEEN_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_SHEEN_ID)
       label = bsdf_sheen_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
+#  endif
 #endif
     default:
       label = LABEL_NONE;
@@ -310,6 +396,13 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
         label |= LABEL_TRANSMIT_TRANSPARENT;
       }
     }
+#ifdef __BEVEL_LT03__
+    /* BEVEL: BV-LT03 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL)) {
+      label = bevel_lt03_tag_clear_transmit_cold(kg, sc, label);
+    }
+    /* BEVEL: BV-LT03 end */
+#endif
   }
   else if (label != LABEL_NONE) {
     /* Shadow terminator offset. */
@@ -336,16 +429,26 @@ ccl_device_inline void bsdf_roughness_eta(const ccl_private ShaderClosure *sc,
                                           ccl_private float *eta)
 {
 #ifdef __SVM__
+#  if !defined(BEVEL_SPEC_SLOT) || defined(__OSL__) || defined(__PRINCIPLED_HAIR__) || \
+      !defined(BEVEL_SPEC_SLIM_CLOSURE)
   float alpha = 1.0f;
+#  endif
+#endif
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  *roughness = one_float2();
+  *eta = 1.0f;
 #endif
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_ID)
       *roughness = one_float2();
       *eta = 1.0f;
       break;
 #ifdef __SVM__
     case CLOSURE_BSDF_OREN_NAYAR_ID:
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_OREN_NAYAR_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID))
       *roughness = one_float2();
       *eta = 1.0f;
       break;
@@ -365,11 +468,14 @@ ccl_device_inline void bsdf_roughness_eta(const ccl_private ShaderClosure *sc,
       break;
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSLUCENT_ID)
       *roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
     case CLOSURE_BSDF_RAY_PORTAL_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_TRANSPARENT_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_RAY_PORTAL_ID))
       *roughness = zero_float2();
       *eta = 1.0f;
       break;
@@ -380,57 +486,73 @@ ccl_device_inline void bsdf_roughness_eta(const ccl_private ShaderClosure *sc,
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID: {
+      BEVEL_BSDF_PRUNE_IF_NONE(
+          BEVEL_BSDF_GGX_ANY || BEVEL_BSDF_BECKMANN_ANY ||
+          BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID))
       const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
       *roughness = make_float2(bsdf->alpha_x, bsdf->alpha_y);
       *eta = (bsdf_is_transmission(sc, wo)) ? bsdf->ior : 1.0f;
       break;
     }
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID: {
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
       *roughness = make_float2(bsdf->alpha_x, bsdf->alpha_y);
       *eta = 1.0f;
       break;
     }
+#  endif
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
       *roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_TOON_ID)
       *roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_GLOSSY_TOON_ID)
       // double check if this is valid
       *roughness = one_float2();
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_REFLECTION_ID)
       *roughness = make_float2(((ccl_private HairBsdf *)sc)->roughness1,
                                ((ccl_private HairBsdf *)sc)->roughness2);
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
       *roughness = make_float2(((ccl_private HairBsdf *)sc)->roughness1,
                                ((ccl_private HairBsdf *)sc)->roughness2);
       *eta = 1.0f;
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_CHIANG_ID)
       alpha = ((ccl_private ChiangHairBSDF *)sc)->m0_roughness;
       *roughness = make_float2(alpha, alpha);
       *eta = 1.0f;
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_HUANG_ID)
       alpha = ((ccl_private HuangHairBSDF *)sc)->roughness;
       *roughness = make_float2(alpha, alpha);
       *eta = 1.0f;
       break;
 #  endif
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_SHEEN_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_SHEEN_ID)
       alpha = ((ccl_private SheenBsdf *)sc)->roughness;
       *roughness = make_float2(alpha, alpha);
       *eta = 1.0f;
       break;
+#  endif
 #endif
     default:
       *roughness = one_float2();
@@ -445,17 +567,27 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
 {
   /* For curves use the smooth normal, particularly for ribbons the geometric
    * normal gives too much darkening otherwise. */
+#ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+  int label = LABEL_NONE;
+#else
   int label;
+#endif
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
     case CLOSURE_BSSRDF_BURLEY_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_DIFFUSE_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSSRDF_BURLEY_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID))
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
 #ifdef __SVM__
     case CLOSURE_BSDF_OREN_NAYAR_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_OREN_NAYAR_ID)
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
 #  ifdef __OSL__
@@ -471,12 +603,16 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_TRANSLUCENT_ID) ||
+                               BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID))
       label = LABEL_TRANSMIT | LABEL_DIFFUSE;
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSPARENT_ID)
       label = LABEL_TRANSMIT | LABEL_TRANSPARENT;
       break;
     case CLOSURE_BSDF_RAY_PORTAL_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_RAY_PORTAL_ID)
       label = LABEL_TRANSMIT | LABEL_RAY_PORTAL;
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
@@ -485,34 +621,45 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID: {
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_GGX_ANY || BEVEL_BSDF_BECKMANN_ANY)
       const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
       label = ((bsdf_is_transmission(sc, wo)) ? LABEL_TRANSMIT : LABEL_REFLECT) |
               ((bsdf_microfacet_eval_flag(bsdf)) ? LABEL_GLOSSY : LABEL_SINGULAR);
       break;
     }
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
       label = LABEL_TRANSMIT | LABEL_GLOSSY;
       break;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       label = LABEL_REFLECT | LABEL_GLOSSY;
       break;
+#  endif
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_TOON_ID)
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_GLOSSY_TOON_ID)
       label = LABEL_REFLECT | LABEL_GLOSSY;
       break;
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_REFLECTION_ID)
       label = LABEL_REFLECT | LABEL_GLOSSY;
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
       label = LABEL_TRANSMIT | LABEL_GLOSSY;
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_CHIANG_ID)
       if (bsdf_is_transmission(sc, wo)) {
         label = LABEL_TRANSMIT | LABEL_GLOSSY;
       }
@@ -521,12 +668,16 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
       }
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_HUANG_ID)
       label = LABEL_REFLECT | LABEL_GLOSSY;
       break;
 #  endif
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_SHEEN_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_SHEEN_ID)
       label = LABEL_REFLECT | LABEL_DIFFUSE;
       break;
+#  endif
 #endif
     default:
       label = LABEL_NONE;
@@ -542,6 +693,13 @@ ccl_device_inline int bsdf_label(const KernelGlobals kg,
         label |= LABEL_TRANSMIT_TRANSPARENT;
       }
     }
+#ifdef __BEVEL_LT03__
+    /* BEVEL: BV-LT03 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT03) != 0ULL)) {
+      label = bevel_lt03_tag_clear_transmit_cold(kg, sc, label);
+    }
+    /* BEVEL: BV-LT03 end */
+#endif
   }
   return label;
 }
@@ -567,13 +725,16 @@ ccl_device_inline
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_ID)
       eval = bsdf_diffuse_eval(sc, sd->wi, wo, pdf);
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_OREN_NAYAR_ID)
       eval = bsdf_oren_nayar_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID)
       eval = bsdf_rough_translucent_eval(sc, sd->wi, wo, pdf);
       break;
 #  ifdef __OSL__
@@ -588,56 +749,75 @@ ccl_device_inline
       break;
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSLUCENT_ID)
       eval = bsdf_translucent_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_TRANSPARENT_ID)
       eval = bsdf_transparent_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_RAY_PORTAL_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_RAY_PORTAL_ID)
       eval = bsdf_ray_portal_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_GGX_ANY)
       eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
       eval = bsdf_thin_glass_transmission_eval(kg, sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(BEVEL_BSDF_BECKMANN_ANY)
       eval = bsdf_microfacet_beckmann_eval(kg, sc, sd->wi, wo, pdf);
       break;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       eval = bsdf_ashikhmin_shirley_eval(sc, sd->wi, wo, pdf);
       break;
+#  endif
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
       eval = bsdf_ashikhmin_velvet_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_DIFFUSE_TOON_ID)
       eval = bsdf_diffuse_toon_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_GLOSSY_TOON_ID)
       eval = bsdf_glossy_toon_eval(sc, sd->wi, wo, pdf);
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_CHIANG_ID)
       eval = bsdf_hair_chiang_eval(kg, sd, sc, wo, pdf);
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_HUANG_ID)
       eval = bsdf_hair_huang_eval(kg, sd, sc, wo, pdf);
       break;
 #  endif
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_REFLECTION_ID)
       eval = bsdf_hair_reflection_eval(sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
       eval = bsdf_hair_transmission_eval(sc, sd->wi, wo, pdf);
       break;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_SHEEN_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_SHEEN_ID)
       eval = bsdf_sheen_eval(sc, sd->wi, wo, pdf);
       break;
+#  endif
 #endif
     default:
       break;
@@ -674,17 +854,25 @@ ccl_device void bsdf_blur(ccl_private ShaderClosure *sc, const float roughness)
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+      BEVEL_BSDF_PRUNE_IF_NONE(
+          BEVEL_BSDF_GGX_ANY || BEVEL_BSDF_BECKMANN_ANY ||
+          BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID))
       /* TODO: Recompute energy preservation after blur? */
       bsdf_microfacet_blur(sc, roughness);
       break;
+#  ifndef BEVEL_SPEC_SLIM_CLOSURE
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       bsdf_ashikhmin_shirley_blur(sc, roughness);
       break;
+#  endif
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_CHIANG_ID)
       bsdf_hair_chiang_blur(sc, roughness);
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
+      BEVEL_BSDF_PRUNE_IF_UNUSED(CLOSURE_BSDF_HAIR_HUANG_ID)
       bsdf_hair_huang_blur(sc, roughness);
       break;
 #  endif
@@ -712,17 +900,35 @@ ccl_device_inline Spectrum bsdf_albedo(KernelGlobals kg,
    * extra overhead though. */
 #if defined(__SVM__) || defined(__OSL__)
   if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
-    albedo = bsdf_microfacet_estimate_albedo(
-        kg, sd->wi, (const ccl_private MicrofacetBsdf *)sc, reflection, transmission);
+#  ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_BSDF_MICROFACET_ANY) {
+#  endif
+      albedo = bsdf_microfacet_estimate_albedo(
+          kg, sd->wi, (const ccl_private MicrofacetBsdf *)sc, reflection, transmission);
+#  ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    }
+#  endif
   }
 #  ifdef __PRINCIPLED_HAIR__
   else if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
-    /* TODO(lukas): Principled Hair could also be split into a glossy and a transmission component,
-     * similar to Glass BSDFs. */
-    albedo = bsdf_hair_chiang_albedo(sd, sc);
+#    ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_HAIR_CHIANG_ID)) {
+#    endif
+      /* TODO(lukas): Principled Hair could also be split into a glossy and a transmission
+       * component, similar to Glass BSDFs. */
+      albedo = bsdf_hair_chiang_albedo(sd, sc);
+#    ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    }
+#    endif
   }
   else if (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID) {
-    albedo = bsdf_hair_huang_albedo(sd, sc);
+#    ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    if constexpr (BEVEL_BSDF_CLOSURE_USED(CLOSURE_BSDF_HAIR_HUANG_ID)) {
+#    endif
+      albedo = bsdf_hair_huang_albedo(sd, sc);
+#    ifdef BEVEL_CUDA_SPEC_CLOSURE_MASK
+    }
+#    endif
   }
 #  endif
 #endif

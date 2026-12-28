@@ -14,6 +14,10 @@ set(SRC_KERNEL_DEVICE_OPTIX
   kernel.cu
   kernel_mnee.cu
   kernel_shader_raytrace.cu
+  # BEVEL: BV-B10-3
+  kernel_bevel.cu
+  kernel_mnee_bevel.cu
+  kernel_shader_raytrace_bevel.cu
 )
 
 if(WITH_CYCLES_OSL)
@@ -81,6 +85,9 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
       DEPENDS
         ${input}
         ${SRC_KERNEL_DEVICE_OPTIX_HEADERS}
+        # BEVEL: Phase 12 begin
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../device/optix/bevel_optix_hw_trace.h"
+        # BEVEL: Phase 12 end
         $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
       COMMAND
         ${cuda_nvcc_executable}
@@ -118,6 +125,24 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "${cuda_nvcc_executable}" "${cuda_version}"
     "kernel_shader_raytrace.cu"
     "--keep-device-functions")
+  # BEVEL: BV-B10-3 begin
+  # Bevel variant of every module in a non-OSL pipeline (they share `kernel_params`).
+  cycles_optix_kernel_add(
+    kernel_optix_bevel
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_bevel.cu"
+    "")
+  cycles_optix_kernel_add(
+    kernel_optix_mnee_bevel
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_mnee_bevel.cu"
+    "")
+  cycles_optix_kernel_add(
+    kernel_optix_shader_raytrace_bevel
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_shader_raytrace_bevel.cu"
+    "--keep-device-functions")
+  # BEVEL: BV-B10-3 end
   if(WITH_CYCLES_OSL)
     cycles_optix_kernel_add(
       kernel_optix_osl
@@ -175,3 +200,6 @@ endif()
 
 delayed_install(${CMAKE_CURRENT_SOURCE_DIR} "${SRC_KERNEL_DEVICE_OPTIX}" ${CYCLES_INSTALL_PATH}/source/kernel/device/optix)
 delayed_install(${CMAKE_CURRENT_SOURCE_DIR} "${SRC_KERNEL_DEVICE_OPTIX_HEADERS}" ${CYCLES_INSTALL_PATH}/source/kernel/device/optix)
+# BEVEL: Phase 12 begin
+delayed_install("${CMAKE_CURRENT_SOURCE_DIR}/../../../device/optix" "bevel_optix_hw_trace.h" ${CYCLES_INSTALL_PATH}/source/device/optix)
+# BEVEL: Phase 12 end

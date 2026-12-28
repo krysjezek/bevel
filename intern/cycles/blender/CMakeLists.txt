@@ -36,6 +36,19 @@ set(SRC
   texture_cache.cpp
   viewport.cpp
   volume.cpp
+  # BEVEL: BV-B3-3 begin
+  bevel_temporal_session.cpp
+  # BEVEL: BV-B3-3 end
+  # BEVEL: BV-B3-5 begin
+  bevel_temporal_bake.cpp
+  # BEVEL: BV-B3-5 end
+  # BEVEL: BV-B3-6 begin
+  bevel_temporal_replay.cpp
+  bevel_temporal_overlap.cpp # BEVEL: BV-B5-7
+  # BEVEL: BV-B3-6 end
+  # BEVEL: BV-B9-0 begin
+  bevel_pipe_settings.cpp
+  # BEVEL: BV-B9-0 end
 
   attribute_convert.h
   CCL_api.h
@@ -50,6 +63,22 @@ set(SRC
   session.h
   util.h
   viewport.h
+  # BEVEL: BV-B3-3 begin
+  bevel_temporal_session.h
+  # BEVEL: BV-B3-3 end
+  # BEVEL: BV-B3-5 begin
+  bevel_temporal_bake.h
+  # BEVEL: BV-B3-5 end
+  # BEVEL: BV-B3-6 begin
+  bevel_temporal_replay.h
+  bevel_temporal_overlap.h # BEVEL: BV-B5-7
+  # BEVEL: BV-B3-6 end
+  # BEVEL: BV-B5-5 begin
+  bevel_seed.h
+  # BEVEL: BV-B5-5 end
+  # BEVEL: BV-B9-0 begin
+  bevel_pipe_settings.h
+  # BEVEL: BV-B9-0 end
 )
 
 set(LIB
@@ -83,6 +112,16 @@ set(LIB
 
 set(ADDON_FILES
   addon/__init__.py
+  # BEVEL: F0 begin
+  addon/bevel_engine.py
+  addon/bevel_ui.py
+  # BEVEL: F0 end
+  # BEVEL: BV-B3-7 begin
+  addon/bevel_temporal.py
+  # BEVEL: BV-B3-7 end
+  # BEVEL: BV-LT02 begin
+  addon/bevel_light_mixer.py
+  # BEVEL: BV-LT02 end
   addon/camera.py
   addon/engine.py
   addon/maketx.py

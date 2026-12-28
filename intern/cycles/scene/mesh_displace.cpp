@@ -7,6 +7,10 @@
 #include "integrator/shader_eval.h"
 
 #include "scene/mesh.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+#include "scene/integrator.h"
+/* BEVEL: BV-DISP end */
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -14,6 +18,15 @@
 #include "util/progress.h"
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: BV-DISP begin */
+bool bevel_disp_compute_weld_groups(const packed_float3 *positions,
+                                    size_t num_verts,
+                                    const int *triangles,
+                                    size_t num_triangles,
+                                    vector<int> &out_weld_groups,
+                                    float weld_eps = 1e-5f);
+/* BEVEL: BV-DISP end */
 
 /* Fill in coordinates for mesh displacement shader evaluation on device. */
 static int fill_shader_input(const Scene *scene,
@@ -31,6 +44,9 @@ static int fill_shader_input(const Scene *scene,
   vector<bool> done(num_verts, false);
 
   const int num_triangles = mesh->num_triangles();
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
   for (int i = 0; i < num_triangles; i++) {
     const Mesh::Triangle t = mesh->get_triangle(i);
     const int shader_index = mesh_shaders[i];
@@ -38,9 +54,13 @@ static int fill_shader_input(const Scene *scene,
                          static_cast<Shader *>(mesh_used_shaders[shader_index]) :
                          scene->default_surface;
 
-    if (!shader->has_displacement || shader->get_displacement_method() == DISPLACE_BUMP) {
+    /* BEVEL: BV-DISP begin */
+    if (!shader->has_displacement ||
+        bevel_disp_effective_method(shader, bevel_enabled) == DISPLACE_BUMP)
+    {
       continue;
     }
+    /* BEVEL: BV-DISP end */
 
     for (int j = 0; j < 3; j++) {
       if (done[t.v[j]]) {
@@ -86,7 +106,13 @@ static int fill_shader_input(const Scene *scene,
 /* Read back mesh displacement shader output. */
 static void read_shader_output(const Scene *scene,
                                Mesh *mesh,
-                               const device_vector<float> &d_output)
+                               const device_vector<float> &d_output
+                               /* BEVEL: BV-DISP begin */
+                               ,
+                               const vector<int> *bevel_weld_groups = nullptr,
+                               const bool bevel_has_welded_seams = false
+                               /* BEVEL: BV-DISP end */
+)
 {
   const array<int> &mesh_shaders = mesh->get_shader();
   const array<Node *> &mesh_used_shaders = mesh->get_used_shaders();
@@ -103,6 +129,54 @@ static void read_shader_output(const Scene *scene,
     attr_P = nullptr;
   }
   const int num_triangles = mesh->num_triangles();
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  if (bevel_enabled && bevel_has_welded_seams && bevel_weld_groups != nullptr) {
+    vector<float3> offsets(num_verts, zero_float3());
+    for (int i = 0; i < num_triangles; i++) {
+      const Mesh::Triangle t = mesh->get_triangle(i);
+      const int shader_index = mesh_shaders[i];
+      Shader *shader = (shader_index < mesh_used_shaders.size()) ?
+                           static_cast<Shader *>(mesh_used_shaders[shader_index]) :
+                           scene->default_surface;
+
+      if (!shader->has_displacement ||
+          bevel_disp_effective_method(shader, true) == DISPLACE_BUMP)
+      {
+        continue;
+      }
+
+      for (int j = 0; j < 3; j++) {
+        if (!done[t.v[j]]) {
+          done[t.v[j]] = true;
+          float3 off = make_float3(d_output_data[d_output_index + 0],
+                                   d_output_data[d_output_index + 1],
+                                   d_output_data[d_output_index + 2]);
+          d_output_index += 3;
+          offsets[t.v[j]] = ensure_finite(off);
+        }
+      }
+    }
+
+    /* Weld displacement offsets across coincident UV/seam vertices so seams never crack open. */
+    bevel_disp_weld_offsets(*bevel_weld_groups, done, offsets);
+
+    for (int v = 0; v < num_verts; v++) {
+      if (!done[v]) {
+        continue;
+      }
+      const float3 off = offsets[v];
+      mesh_verts[v] = float3(mesh_verts[v]) + off;
+      if (attr_P != nullptr) {
+        for (int step = 1; step < num_motion_steps; step++) {
+          packed_float3 *mP = attr_P->data_for_write<packed_float3>(step);
+          mP[v] = float3(mP[v]) + off;
+        }
+      }
+    }
+    return;
+  }
+  /* BEVEL: BV-DISP end */
   for (int i = 0; i < num_triangles; i++) {
     const Mesh::Triangle t = mesh->get_triangle(i);
     const int shader_index = mesh_shaders[i];
@@ -110,9 +184,13 @@ static void read_shader_output(const Scene *scene,
                          static_cast<Shader *>(mesh_used_shaders[shader_index]) :
                          scene->default_surface;
 
-    if (!shader->has_displacement || shader->get_displacement_method() == DISPLACE_BUMP) {
+    /* BEVEL: BV-DISP begin */
+    if (!shader->has_displacement ||
+        bevel_disp_effective_method(shader, bevel_enabled) == DISPLACE_BUMP)
+    {
       continue;
     }
+    /* BEVEL: BV-DISP end */
 
     for (int j = 0; j < 3; j++) {
       if (!done[t.v[j]]) {
@@ -350,10 +428,12 @@ static void recompute_displaced_vertex_normals(Mesh *mesh,
 
 bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progress &progress)
 {
-  /* verify if we have a displacement shader */
-  if (!mesh->has_true_displacement()) {
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  if (!bevel_disp_geometry_has_true_displacement(mesh, bevel_enabled)) {
     return false;
   }
+  /* BEVEL: BV-DISP end */
 
   const size_t num_verts = mesh->num_verts();
   const size_t num_triangles = mesh->num_triangles();
@@ -361,6 +441,21 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
   if (num_triangles == 0) {
     return false;
   }
+
+  /* BEVEL: BV-DISP begin */
+  /* Only run Bevel seam welding and grazing normal stabilization on meshes that opted into
+   * Bevel adaptive displacement, keeping pre-existing stock displaced meshes 100% identical. */
+  const bool bevel_disp_active = bevel_disp_mesh_wants_auto_subd(mesh, bevel_enabled);
+  vector<int> bevel_weld_groups;
+  bool bevel_has_welded_seams = false;
+  if (bevel_disp_active) {
+    bevel_has_welded_seams = bevel_disp_compute_weld_groups(mesh->get_position(),
+                                                            num_verts,
+                                                            mesh->get_triangles().data(),
+                                                            num_triangles,
+                                                            bevel_weld_groups);
+  }
+  /* BEVEL: BV-DISP end */
 
   /* Corner normals for sharp edges and faces should be preserved, but we can not
    * individually displace corners as the mesh would break apart. Instead we
@@ -404,8 +499,10 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
           [scene, mesh, object_index](device_vector<KernelShaderEvalInput> &d_input) {
             return fill_shader_input(scene, mesh, object_index, d_input);
           },
-          [scene, mesh](const device_vector<float> &d_output) {
-            read_shader_output(scene, mesh, d_output);
+          [scene, mesh, &bevel_weld_groups, bevel_has_welded_seams](
+              const device_vector<float> &d_output) {
+            read_shader_output(
+                scene, mesh, d_output, &bevel_weld_groups, bevel_has_welded_seams);
           }))
   {
     return false;
@@ -416,7 +513,11 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
    * from the non-displaced vertex normals to avoid applying the perturbation twice. */
   for (Node *node : mesh->get_used_shaders()) {
     Shader *shader = static_cast<Shader *>(node);
-    if (shader->has_displacement && shader->get_displacement_method() == DISPLACE_TRUE) {
+    /* BEVEL: BV-DISP begin */
+    if (shader->has_displacement &&
+        bevel_disp_effective_method(shader, bevel_enabled) == DISPLACE_TRUE)
+    /* BEVEL: BV-DISP end */
+    {
       need_recompute_vertex_normals = true;
       break;
     }
@@ -433,13 +534,48 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
                              static_cast<Shader *>(mesh->used_shaders[shader_index]) :
                              scene->default_surface;
 
-        tri_recompute[i] = shader->has_displacement &&
-                           shader->get_displacement_method() == DISPLACE_TRUE;
+        /* BEVEL: BV-DISP begin */
+        tri_recompute[i] =
+            (shader->has_displacement &&
+             bevel_disp_effective_method(shader, bevel_enabled) == DISPLACE_TRUE);
+        /* BEVEL: BV-DISP end */
       }
     }
 
     vector<float3> vN_float(num_verts, zero_float3());
     compute_vertex_normals(mesh, mesh->get_position(), tri_recompute, vN_float);
+
+    /* BEVEL: BV-DISP begin */
+    /* Weld post-displacement vertex normals across split UV/seam corners sharing identical
+     * pre-displacement positions so hard seams remain shading-continuous. */
+    if (bevel_disp_active && bevel_has_welded_seams && bevel_weld_groups.size() == num_verts) {
+      int max_group = -1;
+      for (const int g : bevel_weld_groups) {
+        if (g > max_group) {
+          max_group = g;
+        }
+      }
+      if (max_group >= 0) {
+        vector<float3> group_vN(static_cast<size_t>(max_group + 1), zero_float3());
+        vector<int> group_cnt(static_cast<size_t>(max_group + 1), 0);
+        for (size_t v = 0; v < num_verts; ++v) {
+          if (!is_zero(vN_float[v])) {
+            const int g = bevel_weld_groups[v];
+            if (g >= 0) {
+              group_vN[g] += vN_float[v];
+              ++group_cnt[g];
+            }
+          }
+        }
+        for (size_t v = 0; v < num_verts; ++v) {
+          const int g = bevel_weld_groups[v];
+          if (g >= 0 && group_cnt[g] > 1 && !is_zero(vN_float[v])) {
+            vN_float[v] = group_vN[g];
+          }
+        }
+      }
+    }
+    /* BEVEL: BV-DISP end */
 
     if (has_corner_normals) {
       recompute_displaced_corner_normals(
@@ -448,6 +584,75 @@ bool GeometryManager::displace(Device *device, Scene *scene, Mesh *mesh, Progres
     else {
       recompute_displaced_vertex_normals(mesh, vN_float, tri_recompute, flip);
     }
+
+    /* BEVEL: BV-DISP begin */
+    /* Grazing terminator stability: gently bias smooth shading normals that point behind their
+     * displaced micro-triangle geometric normal so grazing micro-facets never self-shadow black.
+     */
+    if (bevel_disp_active) {
+      const packed_float3 *verts = mesh->get_position();
+      const bool *smooth = mesh->get_smooth().data();
+      if (has_corner_normals) {
+        Attribute *attr_cN = mesh->attributes.find(ATTR_STD_CORNER_NORMAL);
+        if (attr_cN != nullptr) {
+          packed_normal *cN = attr_cN->data_for_write<packed_normal>();
+          for (size_t i = 0; i < num_triangles; ++i) {
+            if (!tri_recompute[i] || (smooth && !smooth[i])) {
+              continue;
+            }
+            const Mesh::Triangle tri = mesh->get_triangle(i);
+            float3 Ng = tri.compute_normal(verts);
+            if (flip) {
+              Ng = -Ng;
+            }
+            if (is_zero(Ng)) {
+              continue;
+            }
+            for (size_t j = 0; j < 3; ++j) {
+              float3 N = cN[i * 3 + j].decode();
+              const float ndotg = dot(N, Ng);
+              if (ndotg < 0.05f) {
+                N = safe_normalize(N + (0.15f - ndotg) * Ng);
+                if (!is_zero(N)) {
+                  cN[i * 3 + j] = packed_normal(N);
+                }
+              }
+            }
+          }
+        }
+      }
+      else {
+        Attribute *attr_vN = mesh->attributes.find(ATTR_STD_VERTEX_NORMAL);
+        if (attr_vN != nullptr) {
+          packed_normal *vN = attr_vN->data_for_write<packed_normal>();
+          for (size_t i = 0; i < num_triangles; ++i) {
+            if (!tri_recompute[i] || (smooth && !smooth[i])) {
+              continue;
+            }
+            const Mesh::Triangle tri = mesh->get_triangle(i);
+            float3 Ng = tri.compute_normal(verts);
+            if (flip) {
+              Ng = -Ng;
+            }
+            if (is_zero(Ng)) {
+              continue;
+            }
+            for (size_t j = 0; j < 3; ++j) {
+              const int v = tri.v[j];
+              float3 N = vN[v].decode();
+              const float ndotg = dot(N, Ng);
+              if (ndotg < 0.05f) {
+                N = safe_normalize(N + (0.15f - ndotg) * Ng);
+                if (!is_zero(N)) {
+                  vN[v] = packed_normal(N);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    /* BEVEL: BV-DISP end */
   }
 
   mesh->update_tangents(scene, false);

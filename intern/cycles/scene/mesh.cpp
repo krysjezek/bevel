@@ -10,6 +10,10 @@
 #include "device/device.h"
 
 #include "scene/attribute.h"
+/* BEVEL: BV-MAT08 begin */
+#include "scene/bevel_mesh_curvature.h"
+#include "scene/integrator.h"
+/* BEVEL: BV-MAT08 end */
 #include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
@@ -595,6 +599,16 @@ void Mesh::apply_transform(const Transform &tfm, const bool apply_to_motion)
     }
   }
 
+  /* BEVEL: BV-MAT08 begin */
+  if (attributes.find(ustring("__bevel_round_n")) != nullptr ||
+      attributes.find(ustring("__bevel_edge_n")) != nullptr ||
+      attributes.find(ustring("__bevel_edge_data")) != nullptr)
+  {
+    const bool flip_normals = (transform_negative_scaled != transform_negative_scale(tfm));
+    bevel_mesh_curvature_recompute_if_present(this, flip_normals);
+  }
+  /* BEVEL: BV-MAT08 end */
+
   if (apply_to_motion) {
     Attribute *attr_P = attributes.find(ATTR_STD_POSITION);
 
@@ -868,6 +882,17 @@ void Mesh::update_tangents(Scene *scene, bool undisplaced)
                             tangent_sign_postfix); /* sign */
     }
   }
+
+  /* BEVEL: BV-MAT08 begin */
+  if (!undisplaced && scene != nullptr && scene->integrator != nullptr) {
+    const bool bevel_enabled = scene->integrator->get_bevel_enabled();
+    const bool bevel_mat08_active = bevel_enabled &&
+                                    scene->integrator->get_bevel_mat08_round_edges();
+    if (bevel_mat08_active && bevel_mesh_curvature_mesh_needs(this, bevel_enabled)) {
+      bevel_mesh_curvature_compute(this);
+    }
+  }
+  /* BEVEL: BV-MAT08 end */
 }
 
 void Mesh::pack_shaders(Scene *scene, uint *tri_shader)

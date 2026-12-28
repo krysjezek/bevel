@@ -629,11 +629,16 @@ ccl_device_forceinline float4 camera_motion_vector(KernelGlobals kg,
     ProjectionTransform projection = kernel_data.cam.worldtoraster;
     motion_center = transform_perspective(&projection, motion_center);
 
-    projection = kernel_data.cam.perspective_pre;
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    const bool use_bevel_mb_pass = (kernel_data.cam.shuttertime != -1.0f);
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_pre :
+                                     kernel_data.cam.perspective_pre;
     motion_pre = transform_perspective(&projection, motion_pre);
 
-    projection = kernel_data.cam.perspective_post;
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_post :
+                                     kernel_data.cam.perspective_post;
     motion_post = transform_perspective(&projection, motion_post);
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
   else {
     /* Panorama cameras have their own inverse mappings. */
@@ -698,22 +703,32 @@ ccl_device_forceinline float4 camera_motion_vector_direction(KernelGlobals kg,
     ProjectionTransform projection = kernel_data.cam.worldtoraster;
     motion_center = transform_perspective(&projection, point_far);
 
-    projection = kernel_data.cam.perspective_pre;
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    const bool use_bevel_mb_pass = (kernel_data.cam.shuttertime != -1.0f);
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_pre :
+                                     kernel_data.cam.perspective_pre;
     motion_pre = transform_perspective(&projection, point_far);
 
-    projection = kernel_data.cam.perspective_post;
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_post :
+                                     kernel_data.cam.perspective_post;
     motion_post = transform_perspective(&projection, point_far);
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
   else if (kernel_data.cam.type != CAMERA_PANORAMA) {
     /* Perspective and orthographics camera use the world-to-raster matrix. */
     ProjectionTransform projection = kernel_data.cam.worldtoraster;
     motion_center = transform_perspective_direction(&projection, D);
 
-    projection = kernel_data.cam.perspective_pre;
+    /* BEVEL: BV-MB-TEMPORAL begin */
+    const bool use_bevel_mb_pass = (kernel_data.cam.shuttertime != -1.0f);
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_pre :
+                                     kernel_data.cam.perspective_pre;
     motion_pre = transform_perspective_direction(&projection, D);
 
-    projection = kernel_data.cam.perspective_post;
+    projection = use_bevel_mb_pass ? kernel_data.cam.bevel_motion_pass_worldtoraster_post :
+                                     kernel_data.cam.perspective_post;
     motion_post = transform_perspective_direction(&projection, D);
+    /* BEVEL: BV-MB-TEMPORAL end */
   }
   else {
     /* Panorama cameras have their own inverse mappings. */

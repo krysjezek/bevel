@@ -11,6 +11,10 @@
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
+/* BEVEL: BV-MAT08 begin */
+#include "RNA_access.hh"
+/* BEVEL: BV-MAT08 end */
+
 namespace blender {
 
 namespace nodes::node_shader_bevel_cc {
@@ -25,6 +29,16 @@ static void node_declare(NodeDeclarationBuilder &b)
 static void node_shader_buts_bevel(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "samples", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+  /* BEVEL: BV-MAT08 begin */
+  if (RNA_struct_find_property(ptr, "bevel_ray_free") != nullptr) {
+    layout.prop(ptr, "bevel_ray_free", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    if (RNA_struct_find_property(ptr, "bevel_same_object_only") != nullptr &&
+        RNA_boolean_get(ptr, "bevel_ray_free"))
+    {
+      layout.prop(ptr, "bevel_same_object_only", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    }
+  }
+  /* BEVEL: BV-MAT08 end */
 }
 
 static void node_shader_init_bevel(bNodeTree * /*ntree*/, bNode *node)

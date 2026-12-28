@@ -10,6 +10,9 @@
 #include "blender/id_map.h"
 #include "blender/util.h"
 #include "blender/viewport.h"
+/* BEVEL: BV-B3-5 begin */
+#include "blender/bevel_temporal_session.h"
+/* BEVEL: BV-B3-5 end */
 
 #include "scene/scene.h"
 #include "session/session.h"
@@ -118,6 +121,20 @@ class BlenderSync {
                                           bool background,
                                           const DeviceInfo &denoise_device);
 
+  /* BEVEL: BV-B3-5 begin */
+  /* Temporal activation inputs of the render of `b_view_layer` (bevel_temporal_session.h), and
+   * when `camera` is given the active render camera as "<object name>|<camera data name>".
+   * Optionally captures the active perspective camera's thin-lens DoF parameters and shutter
+   * duration for the frame. */
+  BevelTemporalInputs bevel_temporal_inputs(blender::ViewLayer &b_view_layer,
+                                            bool background,
+                                            const DeviceInfo &denoise_device_info,
+                                            string *camera = nullptr,
+                                            float *dof_focus_distance = nullptr,
+                                            float *dof_coc_scale = nullptr,
+                                            float *motion_shutter_time = nullptr);
+  /* BEVEL: BV-B3-5 end */
+
  private:
   /* sync */
   void sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, bool update_time);
@@ -125,7 +142,8 @@ class BlenderSync {
   void sync_objects(blender::Depsgraph &b_depsgraph,
                     blender::bScreen *b_screen,
                     blender::View3D *b_v3d,
-                    const float motion_time = 0.0f);
+                    const float motion_time = 0.0f,
+                    const bool bevel_motion_pass_only = false);
   void sync_objects_and_motion(blender::RenderData &b_render,
                                blender::Depsgraph &b_depsgraph,
                                blender::bScreen *b_screen,
@@ -165,7 +183,8 @@ class BlenderSync {
                       bool use_particle_hair,
                       bool show_lights,
                       BlenderObjectCulling &culling,
-                      TaskPool *geom_task_pool);
+                      TaskPool *geom_task_pool,
+                      bool bevel_motion_pass_only = false);
   void sync_object_motion_init(blender::Object &b_parent, blender::Object &b_ob, Object *object);
 
   void sync_procedural(blender::Object &b_ob,
@@ -206,6 +225,13 @@ class BlenderSync {
                           const int width,
                           const int height,
                           const float motion_time);
+  /* BEVEL: BV-MB-TEMPORAL begin */
+  void bevel_sync_camera_motion_pass(const blender::RenderData &b_render,
+                                     blender::Object *b_ob,
+                                     const int width,
+                                     const int height,
+                                     const bool is_pre);
+  /* BEVEL: BV-MB-TEMPORAL end */
 
   /* Geometry */
   Geometry *sync_geometry(BObjectInfo &b_ob_info,

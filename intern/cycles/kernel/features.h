@@ -85,6 +85,67 @@ CCL_NAMESPACE_BEGIN
 /* Gaussian splats. */
 #define KERNEL_FEATURE_GSPLATS (1ULL << 32ULL)
 
+/* BEVEL: Phase 5A begin */
+/* Specular-Chain Preserving C1 Soft-Knee Firefly Suppressor (BV-SMART-CLAMP). */
+#define KERNEL_FEATURE_BEVEL_SMART_CLAMP (1ULL << 40ULL)
+/* BEVEL: Phase 5A end */
+/* BEVEL: Phase 5B begin */
+/* Zero-stall GPU path compaction, warp-shuffle shader sort & feature-gated shadow_isect
+ * (BV-WAVEFRONT-SLIM). */
+#define KERNEL_FEATURE_BEVEL_COMPACT_ASYNC (1ULL << 41ULL)
+/* Octahedral tangents+sign & UNORM16 corner UVs in attributes_normal (BV-GEOM-COMPACT). */
+#define KERNEL_FEATURE_BEVEL_GEOM_COMPACT (1ULL << 42ULL)
+/* BEVEL: Phase 5B end */
+
+/* BEVEL: Phase 4A begin */
+/* OptiX 8+ Hardware-Opaque Fast-Path (BV-OPTIX-OPAQUE, retired no-op; bit reserved). */
+#define KERNEL_FEATURE_BEVEL_OPTIX_OPAQUE (1ULL << 48ULL)
+/* Unoccluded Shadow Ray Direct-Write & Shadow-Queue Bypass (BV-SHADOW-DIRECT). */
+#define KERNEL_FEATURE_BEVEL_SHADOW_DIRECT (1ULL << 49ULL)
+/* Perceptual Tone-Mapped + Denoiser-Guide-Aware Adaptive Sampling (BV-PERCEPTUAL-AS). */
+#define KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS (1ULL << 50ULL)
+/* BEVEL: Phase 4A end */
+/* BEVEL: Phase 2C begin */
+/* Clean Glass Shadows & Emission Through Glass (BV-LT03). */
+#define KERNEL_FEATURE_BEVEL_LT03 (1ULL << 52ULL)
+/* Ray-Free Round Edges & Cached Curvature/Cavity (BV-MAT08). */
+#define KERNEL_FEATURE_BEVEL_MAT08 (1ULL << 53ULL)
+/* Native Per-Light Contribution Multipliers (BV-LT04). */
+#define KERNEL_FEATURE_BEVEL_LT04 (1ULL << 54ULL)
+/* Linear Shadow Opacity (BV-LT04). */
+#define KERNEL_FEATURE_BEVEL_LT04_SHADOW (1ULL << 55ULL)
+/* BEVEL: Phase 2C end */
+/* BEVEL: BV-B10-3 begin */
+/* Fast Cut-Out Shadows (texture-space conservative cut-out grid). Reserved in the high Bevel
+ * feature range to avoid colliding with upstream Cycles feature bits. */
+#define KERNEL_FEATURE_BEVEL_CUTOUT (1ULL << 56ULL)
+/* BEVEL: BV-P1-4 begin */
+/* Bounded VNDF sampling for pure-reflection GGX (Dupuy & Benyoub HPG 2023 + Eto & Tokuyoshi
+ * SIGGRAPH Asia 2023 / JCGT 2024). */
+#define KERNEL_FEATURE_BEVEL_BOUNDED_VNDF (1ULL << 57ULL)
+/* BEVEL: BV-P1-4 end */
+/* BEVEL: Phase 2B begin */
+/* Per-kernel L2b_clean CUDA launch bounds + pinned wavefront queue counters (BV-P2B-1). */
+#define KERNEL_FEATURE_BEVEL_LAUNCH_BOUNDS (1ULL << 58ULL)
+/* Architectural Glass Shadow Shortcut (BV-GLASS-SHADOW). */
+#define KERNEL_FEATURE_BEVEL_GLASS_SHADOW (1ULL << 59ULL)
+/* Unbiased stochastic shadow RR + Bounce-1+ RR & Glass TIR exit RR (BV-TURBO-TRANSPORT). */
+#define KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT (1ULL << 60ULL)
+/* Dual-engine fast volume indirect stepping & transmittance (BV-FAST-VOLUME-INDIRECT). */
+#define KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT (1ULL << 61ULL)
+/* BEVEL: Phase 2B end */
+/* Bevel kernel features that require the Bevel kernel variant on GPU backends with one. */
+#define KERNEL_FEATURE_BEVEL_VARIANT_MASK \
+  (KERNEL_FEATURE_BEVEL_SMART_CLAMP | KERNEL_FEATURE_BEVEL_COMPACT_ASYNC | \
+   KERNEL_FEATURE_BEVEL_GEOM_COMPACT | KERNEL_FEATURE_BEVEL_OPTIX_OPAQUE | \
+   KERNEL_FEATURE_BEVEL_SHADOW_DIRECT | KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS | \
+   KERNEL_FEATURE_BEVEL_LT03 | KERNEL_FEATURE_BEVEL_MAT08 | KERNEL_FEATURE_BEVEL_LT04 | \
+   KERNEL_FEATURE_BEVEL_LT04_SHADOW | KERNEL_FEATURE_BEVEL_CUTOUT | \
+   KERNEL_FEATURE_BEVEL_BOUNDED_VNDF | KERNEL_FEATURE_BEVEL_LAUNCH_BOUNDS | \
+   KERNEL_FEATURE_BEVEL_GLASS_SHADOW | KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT | \
+   KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT)
+/* BEVEL: BV-B10-3 end */
+
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 
 #define KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT \
@@ -138,6 +199,58 @@ CCL_NAMESPACE_BEGIN
 #define __SUBSURFACE__
 #define __TRANSPARENT_SHADOWS__
 #define __VOLUME__
+/* BEVEL: BV-B10-3 begin */
+/* Fast Cut-Out Shadows kernel code and data. On CUDA and OptiX it compiles only into the Bevel
+ * kernel variant (`kernel_bevel_sm_XX`, `kernel_optix*_bevel`), loaded only when
+ * `KERNEL_FEATURE_BEVEL_VARIANT_MASK` is requested, so stock binaries carry zero tax. On CPU it
+ * stays behind the runtime feature bit inside a never-inlined lookup function. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#  define __BEVEL_CUTOUT__
+#endif
+/* BEVEL: BV-B10-3 end */
+/* BEVEL: BV-P1-4 begin */
+/* Bounded VNDF GGX sampling. Same variant isolation as `__BEVEL_CUTOUT__`: on GPU it compiles
+ * only into the Bevel kernel variant (`__KERNEL_BEVEL_VARIANT__`), leaving stock CUDA cubins and
+ * stock OptiX PTXs byte-identical; on CPU it stays behind `KERNEL_FEATURE_BEVEL_BOUNDED_VNDF`
+ * inside never-inlined `bevel_*` helpers. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#  define __BEVEL_BOUNDED_VNDF__
+#endif
+/* BEVEL: BV-P1-4 end */
+/* BEVEL: Phase 2B begin */
+/* Architectural Glass Shadow Shortcut, Turbo Transport, and Fast Volume Indirect. Same variant
+ * isolation as `__BEVEL_CUTOUT__`: compiled only into `__KERNEL_BEVEL_VARIANT__` on GPU so stock
+ * CUDA cubins and stock OptiX PTXs remain 100% byte-identical, and gated behind runtime feature
+ * bits inside never-inlined `bevel_*` helpers on CPU. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#  define __BEVEL_GLASS_SHADOW__
+#  define __BEVEL_TURBO_TRANSPORT__
+#  define __BEVEL_FAST_VOLUME_INDIRECT__
+/* BEVEL: Phase 2C begin */
+#  define __BEVEL_LT03__
+#  define __BEVEL_MAT08__
+#  define __BEVEL_LT04__
+/* BEVEL: Phase 2C end */
+/* BEVEL: Phase 4A begin */
+#  define __BEVEL_PERCEPTUAL_AS__
+/* BEVEL: Phase 4A end */
+/* BEVEL: Phase 5A begin */
+#  define __BEVEL_SMART_CLAMP__
+/* BEVEL: Phase 5A end */
+/* BEVEL: BV-SVM-OPT-P2 begin */
+#  define __BEVEL_PRINCIPLED_SIMPLE__
+/* BEVEL: BV-SVM-OPT-P2 end */
+#endif
+/* BEVEL: Phase 2B end */
+/* BEVEL: Phase 4A begin */
+#if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+#  define __BEVEL_SHADOW_DIRECT__
+/* BEVEL: Phase 5B begin */
+#  define __BEVEL_COMPACT_ASYNC__
+#  define __BEVEL_GEOM_COMPACT__
+/* BEVEL: Phase 5B end */
+#endif
+/* BEVEL: Phase 4A end */
 
 #define __CAUSTICS_TRICKS__
 #define __CLAMP_SAMPLE__
@@ -170,6 +283,49 @@ CCL_NAMESPACE_BEGIN
 /* Scene-based selective features compilation. */
 
 #ifdef __KERNEL_FEATURES__
+/* BEVEL: Phase 3A begin */
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_NODE_RAYTRACE)
+#    undef __SHADER_RAYTRACE__
+#  endif
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_LIGHT_TREE)
+#    undef __LIGHT_TREE__
+#  endif
+/* BEVEL: Phase 3A end */
+/* BEVEL: Phase 5A begin */
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_BEVEL_SMART_CLAMP)
+#    undef __BEVEL_SMART_CLAMP__
+#  endif
+/* BEVEL: Phase 5A end */
+/* BEVEL: Phase 12 BV-SPEC-LMEM-SLIM begin */
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_BEVEL_LT03)
+#    undef __BEVEL_LT03__
+#  endif
+#  if !(__KERNEL_FEATURES__ & (KERNEL_FEATURE_BEVEL_LT04 | KERNEL_FEATURE_BEVEL_LT04_SHADOW))
+#    undef __BEVEL_LT04__
+#  endif
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_BEVEL_MAT08)
+#    undef __BEVEL_MAT08__
+#  endif
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT)
+#    undef __BEVEL_TURBO_TRANSPORT__
+#  endif
+/* BEVEL: Phase 13 begin */
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF)
+#    undef __BEVEL_BOUNDED_VNDF__
+#  endif
+/* BEVEL: Phase 13 end */
+#  ifdef BEVEL_SPEC_NO_DPDU
+#    undef __DPDU__
+#  endif
+#  ifdef BEVEL_SPEC_NO_SPECTRAL
+#    undef __SPECTRAL__
+#  endif
+/* BEVEL: Phase 12 BV-SPEC-LMEM-SLIM end */
+/* BEVEL: Phase 15 P15-B1 begin */
+#  ifdef BEVEL_SPEC_NO_CLAMP
+#    undef __CLAMP_SAMPLE__
+#  endif
+/* BEVEL: Phase 15 P15-B1 end */
 #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_OBJECT_MOTION)
 #    undef __OBJECT_MOTION__
 #  endif
@@ -215,6 +371,14 @@ CCL_NAMESPACE_BEGIN
 #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_GSPLATS)
 #    undef __GSPLATS__
 #  endif
+/* BEVEL: Phase 3A begin */
+#  if defined(__VOLUME__) && !defined(__DENOISING_FEATURES__)
+/* Upstream `shade_volume.h` references `VolumeIntegrateState::albedo` unconditionally in
+ * `volume_integrate_homogeneous`; keep `__DENOISING_FEATURES__` active whenever `__VOLUME__` is
+ * enabled under selective `__KERNEL_FEATURES__` compilation. */
+#    define __DENOISING_FEATURES__
+#  endif
+/* BEVEL: Phase 3A end */
 #endif
 
 #ifdef WITH_CYCLES_DEBUG_NAN

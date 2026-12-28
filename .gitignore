@@ -89,3 +89,25 @@ compile_commands.json
 blendcache_*
 *.blend1
 *.blend2
+
+# BEVEL: F0 begin
+# Local-only machine paths, scene maps, keys, logs, archives, and build outputs.
+tests/python/bevel/golden_paths.local.json
+tests/python/bevel/gate_scenes.local.json
+*.local.json
+*.pem
+*.p12
+*.pfx
+*.key
+credentials.json
+*.log
+*.dmp
+*.pdb
+*.zip
+*.7z
+*.tar.gz
+/build_*/
+!/build_files/
+bevel_out/
+bevel_packages/
+# BEVEL: F0 end

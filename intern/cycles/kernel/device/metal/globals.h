@@ -18,7 +18,13 @@ struct KernelParamsMetal {
 
 #define KERNEL_DATA_ARRAY(type, name) const ccl_global type *name;
 #define KERNEL_DATA_ARRAY_WRITABLE(type, name) ccl_global type *name;
+/* BEVEL: BV-B10-3 begin */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 
   const IntegratorStateGPU integrator_state;
   const KernelData data;

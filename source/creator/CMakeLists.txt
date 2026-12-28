@@ -342,6 +342,11 @@ if(WITH_PYTHON_MODULE)
 
 else()
   add_executable(blender ${EXETYPE} ${SRC})
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING AND NOT APPLE)
+    set_target_properties(blender PROPERTIES OUTPUT_NAME bevel)
+  endif()
+  # BEVEL: F0 end
   if(WITH_CPU_CHECK)
     # blender_cpu_check *NEEDS* to be linked first, there can be no exceptions
     # to this, this is to ensure this will be the first code to run once the
@@ -353,6 +358,11 @@ else()
       blender_launcher_win32.c
       ${CMAKE_SOURCE_DIR}/release/windows/icons/winblender.rc
     )
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set_target_properties(blender-launcher PROPERTIES OUTPUT_NAME bevel-launcher)
+    endif()
+    # BEVEL: F0 end
     if(NOT WITH_WINDOWS_EXTERNAL_MANIFEST)
       target_sources(blender-launcher PRIVATE
         ${CMAKE_BINARY_DIR}/blender.exe.manifest
@@ -440,9 +450,16 @@ elseif(APPLE)
       set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
     endif()
   else()
-    set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
-    set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-    set(TARGETDIR_TEXT "Blender.app/Contents/Resources/text")
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set(_BEVEL_OSX_APP_NAME "Bevel")
+    else()
+      set(_BEVEL_OSX_APP_NAME "Blender")
+    endif()
+    set(TARGETDIR_VER "${_BEVEL_OSX_APP_NAME}.app/Contents/Resources/${BLENDER_VERSION}")
+    set(TARGETDIR_LIB "${_BEVEL_OSX_APP_NAME}.app/Contents/Resources/lib")
+    set(TARGETDIR_TEXT "${_BEVEL_OSX_APP_NAME}.app/Contents/Resources/text")
+    # BEVEL: F0 end
   endif()
   set(TARGETDIR_SITE_PACKAGES "${TARGETDIR_VER}/python/lib/python${PYTHON_VERSION}/site-packages")
   # Skip re-linking on CPACK / install.
@@ -848,7 +865,13 @@ if(UNIX AND NOT APPLE)
 
     # none of the other files are needed currently
   elseif(WITH_INSTALL_PORTABLE)
-    set(BLENDER_BIN "blender")
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set(BLENDER_BIN "bevel")
+    else()
+      set(BLENDER_BIN "blender")
+    endif()
+    # BEVEL: F0 end
     install(
       TARGETS blender
       DESTINATION "."
@@ -861,6 +884,32 @@ if(UNIX AND NOT APPLE)
       )
     endif()
 
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      file(READ "${CMAKE_SOURCE_DIR}/release/freedesktop/blender.desktop" _bevel_desktop_content)
+      string(REPLACE "Name=Blender" "Name=Bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "Exec=blender %f" "Exec=bevel %f" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "Icon=blender" "Icon=bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "StartupWMClass=Blender" "StartupWMClass=Bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      file(WRITE "${CMAKE_BINARY_DIR}/release/freedesktop/bevel.desktop" "${_bevel_desktop_content}")
+      unset(_bevel_desktop_content)
+
+      install(
+        FILES ${CMAKE_BINARY_DIR}/release/freedesktop/bevel.desktop
+        DESTINATION "."
+      )
+      install(
+        FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/scalable/apps/blender.svg
+        DESTINATION "."
+        RENAME bevel.svg
+      )
+      install(
+        FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/symbolic/apps/blender-symbolic.svg
+        DESTINATION "."
+        RENAME bevel-symbolic.svg
+      )
+    else()
+    # BEVEL: F0 end
     install(
       FILES
         ${CMAKE_SOURCE_DIR}/release/freedesktop/blender.desktop
@@ -868,6 +917,9 @@ if(UNIX AND NOT APPLE)
         ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/symbolic/apps/blender-symbolic.svg
       DESTINATION "."
     )
+    # BEVEL: F0 begin
+    endif()
+    # BEVEL: F0 end
 
     if(WITH_BLENDER_THUMBNAILER)
       install(
@@ -880,20 +932,68 @@ if(UNIX AND NOT APPLE)
     if(NOT DEFINED LIBDIR)
       # Pass.
     elseif(EXISTS ${LIBDIR})
+      # BEVEL: F0 begin
+      if(WITH_BEVEL_BRANDING)
+        file(READ "${CMAKE_SOURCE_DIR}/release/bin/blender-launcher" _bevel_launcher_content)
+        string(REPLACE "BF_PROGRAM=\"blender\"" "BF_PROGRAM=\"bevel\"" _bevel_launcher_content "${_bevel_launcher_content}")
+        file(WRITE "${CMAKE_BINARY_DIR}/release/bin/bevel-launcher" "${_bevel_launcher_content}")
+        unset(_bevel_launcher_content)
+        install(
+          PROGRAMS
+          ${CMAKE_BINARY_DIR}/release/bin/bevel-launcher
+          DESTINATION "."
+        )
+      else()
+      # BEVEL: F0 end
       install(
         PROGRAMS
         ${CMAKE_SOURCE_DIR}/release/bin/blender-launcher
         DESTINATION "."
       )
+      # BEVEL: F0 begin
+      endif()
+      # BEVEL: F0 end
     endif()
   else()
     # main blender binary
-    set(BLENDER_BIN "bin/blender")
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set(BLENDER_BIN "bin/bevel")
+    else()
+      set(BLENDER_BIN "bin/blender")
+    endif()
+    # BEVEL: F0 end
     install(
       TARGETS blender
       DESTINATION "./bin"
     )
     # Misc files.
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      file(READ "${CMAKE_SOURCE_DIR}/release/freedesktop/blender.desktop" _bevel_desktop_content)
+      string(REPLACE "Name=Blender" "Name=Bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "Exec=blender %f" "Exec=bevel %f" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "Icon=blender" "Icon=bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      string(REPLACE "StartupWMClass=Blender" "StartupWMClass=Bevel" _bevel_desktop_content "${_bevel_desktop_content}")
+      file(WRITE "${CMAKE_BINARY_DIR}/release/freedesktop/bevel.desktop" "${_bevel_desktop_content}")
+      unset(_bevel_desktop_content)
+
+      install(
+        FILES ${CMAKE_BINARY_DIR}/release/freedesktop/bevel.desktop
+        DESTINATION "./share/applications"
+      )
+      install(
+        FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/scalable/apps/blender.svg
+        DESTINATION "./share/icons/hicolor/scalable/apps"
+        RENAME bevel.svg
+      )
+      install(
+        FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/symbolic/apps/blender-symbolic.svg
+        DESTINATION "./share/icons/hicolor/symbolic/apps"
+        RENAME bevel-symbolic.svg
+      )
+    else()
+    # BEVEL: F0 end
     install(
       FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/blender.desktop
       DESTINATION "./share/applications"
@@ -910,6 +1010,9 @@ if(UNIX AND NOT APPLE)
       FILES ${CMAKE_SOURCE_DIR}/release/freedesktop/icons/symbolic/apps/blender-symbolic.svg
       DESTINATION "./share/icons/hicolor/symbolic/apps"
     )
+    # BEVEL: F0 begin
+    endif()
+    # BEVEL: F0 end
     if(WITH_BLENDER_THUMBNAILER)
       install(
         TARGETS blender-thumbnailer
@@ -1110,6 +1213,20 @@ if(UNIX AND NOT APPLE)
 
 elseif(WIN32)
   if(WITH_WINDOWS_EXTERNAL_MANIFEST)
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      install(
+        FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
+        DESTINATION "."
+        RENAME bevel.exe.manifest
+      )
+      install(
+        FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
+        DESTINATION "."
+        RENAME bevel-launcher.exe.manifest
+      )
+    else()
+    # BEVEL: F0 end
     install(
       FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
       DESTINATION "."
@@ -1119,6 +1236,9 @@ elseif(WIN32)
       DESTINATION "."
       RENAME blender-launcher.exe.manifest
     )
+    # BEVEL: F0 begin
+    endif()
+    # BEVEL: F0 end
   endif()
   windows_install_shared_manifest(
     FILES ${LIBDIR}/epoxy/bin/epoxy-0.dll
@@ -1261,6 +1381,13 @@ elseif(WIN32)
       endif()
     endif()
 
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set(_bevel_pdb_name "bevel.pdb")
+    else()
+      set(_bevel_pdb_name "blender.pdb")
+    endif()
+    # BEVEL: F0 end
     if(WITH_WINDOWS_RELEASE_STRIPPED_PDB)
       # Icky hack for older CMAKE from https://stackoverflow.com/a/21198501
       # `$<CONFIG>` will work in newer CMAKE but the version currently (3.12)
@@ -1268,17 +1395,18 @@ elseif(WIN32)
       install(
         FILES ${CMAKE_CURRENT_BINARY_DIR}/\${CMAKE_INSTALL_CONFIG_NAME}/blender_public.pdb
         DESTINATION "."
-        RENAME blender.pdb
+        RENAME ${_bevel_pdb_name}
         CONFIGURATIONS Release
       )
     else()
       install(
         FILES $<TARGET_PDB_FILE:blender>
         DESTINATION "."
-        RENAME blender.pdb
+        RENAME ${_bevel_pdb_name}
         CONFIGURATIONS Release
       )
     endif()
+    unset(_bevel_pdb_name)
   endif()
 
   windows_install_shared_manifest(
@@ -1783,6 +1911,18 @@ elseif(WIN32)
       OUTPUT ${CMAKE_BINARY_DIR}/release/windows/batch/blender_system_info_$<CONFIG>.cmd
       INPUT ${CMAKE_BINARY_DIR}/release/windows/batch/blender_system_info.with_vars.cmd.in
     )
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      install(
+        FILES
+        ${CMAKE_BINARY_DIR}/release/windows/batch/blender_system_info_$<CONFIG>.cmd
+        DESTINATION ${TARGETDIR_EXE}
+        RENAME bevel_system_info.cmd
+      )
+      # Skip installing upstream blender_debug_*.cmd / blender_factory_startup*.cmd scripts
+      # that hardcode `blender` and `https://projects.blender.org`.
+    else()
+    # BEVEL: F0 end
     install(
       FILES
       ${CMAKE_BINARY_DIR}/release/windows/batch/blender_system_info_$<CONFIG>.cmd
@@ -1810,6 +1950,9 @@ elseif(WIN32)
         ${CMAKE_SOURCE_DIR}/release/windows/batch/oculus.json
       DESTINATION ${TARGETDIR_EXE}
     )
+    # BEVEL: F0 begin
+    endif()
+    # BEVEL: F0 end
   endif()
 
   if(WITH_BLENDER_THUMBNAILER)
@@ -1830,10 +1973,27 @@ elseif(WIN32)
     windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
   endif()
 elseif(APPLE)
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING)
+    set(_BEVEL_OSX_APP_NAME "Bevel")
+    set(_BEVEL_OSX_BUNDLE_ID "org.usebevel.bevel")
+    set(_BEVEL_OSX_COPYRIGHT "Bevel Contributors and Blender Foundation")
+    set(MACOSX_BUNDLE_IS_DEFAULT_FOR_BLEND "false")
+    set(MACOSX_BUNDLE_UTI_DECLARATIONS_KEY "UTImportedTypeDeclarations")
+    set(MACOSX_BUNDLE_ICON_NAME_PLIST_ENTRY "")
+  else()
+    set(_BEVEL_OSX_APP_NAME "Blender")
+    set(_BEVEL_OSX_BUNDLE_ID "org.blenderfoundation.blender")
+    set(_BEVEL_OSX_COPYRIGHT "Blender Foundation")
+    set(MACOSX_BUNDLE_IS_DEFAULT_FOR_BLEND "true")
+    set(MACOSX_BUNDLE_UTI_DECLARATIONS_KEY "UTExportedTypeDeclarations")
+    set(MACOSX_BUNDLE_ICON_NAME_PLIST_ENTRY "<key>CFBundleIconName</key>\n\t<string>blender_liquid_glass</string>")
+  endif()
   if(NOT WITH_PYTHON_MODULE)
     # Uppercase name for app bundle.
-    set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
+    set_target_properties(blender PROPERTIES OUTPUT_NAME ${_BEVEL_OSX_APP_NAME})
   endif()
+  # BEVEL: F0 end
 
   set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
 
@@ -1844,6 +2004,12 @@ elseif(APPLE)
     OUTPUT_STRIP_TRAILING_WHITESPACE
   )
 
+  # BEVEL: F0 begin
+  set(MACOSX_BUNDLE_EXECUTABLE_NAME "${_BEVEL_OSX_APP_NAME}")
+  set(MACOSX_BUNDLE_BUNDLE_NAME "${_BEVEL_OSX_APP_NAME}")
+  set(MACOSX_BUNDLE_GUI_IDENTIFIER "${_BEVEL_OSX_BUNDLE_ID}")
+  set(MACOSX_BUNDLE_COPYRIGHT "${_BEVEL_OSX_COPYRIGHT}")
+  # BEVEL: F0 end
   set_target_properties(blender PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
@@ -1876,14 +2042,19 @@ elseif(APPLE)
   # Give the bundle actual creation/modification date.
   #
   # Note that the directory might not yet exist, which happens when CMAKE is first run.
-  if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
-    file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
+  # BEVEL: F0 begin
+  if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/${_BEVEL_OSX_APP_NAME}.app)
+    file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/${_BEVEL_OSX_APP_NAME}.app)
   endif()
   execute_process(
-    COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
+    COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/${_BEVEL_OSX_APP_NAME}.app
   )
 
-  set(BLENDER_BIN "bin/blender")
+  if(WITH_BEVEL_BRANDING)
+    set(BLENDER_BIN "bin/bevel")
+  else()
+    set(BLENDER_BIN "bin/blender")
+  endif()
   install(
     TARGETS blender
     DESTINATION "."
@@ -1891,20 +2062,39 @@ elseif(APPLE)
 
   install(
     FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
-    DESTINATION "Blender.app/Contents"
+    DESTINATION "${_BEVEL_OSX_APP_NAME}.app/Contents"
   )
 
-  install_dir(
-    ${OSX_APP_SOURCEDIR}/Contents/Resources
-    "Blender.app/Contents"
-  )
+  if(WITH_BEVEL_BRANDING)
+    # Exclude upstream Assets.car and Blender_Legacy_Document_Icon.icns (which embed
+    # Blender Foundation artwork) so macOS uses Bevel's self-authored icon for both
+    # the app bundle and associated document icon slots.
+    install(
+      DIRECTORY ${OSX_APP_SOURCEDIR}/Contents/Resources
+      DESTINATION "${_BEVEL_OSX_APP_NAME}.app/Contents"
+      PATTERN "Assets.car" EXCLUDE
+      PATTERN "Blender_Legacy_Document_Icon.icns" EXCLUDE
+      PATTERN ".DS_Store" EXCLUDE
+    )
+    install(
+      FILES ${OSX_APP_SOURCEDIR}/Contents/Resources/blender_icon_legacy.icns
+      DESTINATION "${_BEVEL_OSX_APP_NAME}.app/Contents/Resources"
+      RENAME "Blender_Legacy_Document_Icon.icns"
+    )
+  else()
+    install_dir(
+      ${OSX_APP_SOURCEDIR}/Contents/Resources
+      "${_BEVEL_OSX_APP_NAME}.app/Contents"
+    )
+  endif()
 
   if(WITH_BLENDER_THUMBNAILER)
     install(
       TARGETS blender-thumbnailer
-      DESTINATION "./Blender.app/Contents/PlugIns"
+      DESTINATION "./${_BEVEL_OSX_APP_NAME}.app/Contents/PlugIns"
     )
   endif()
+  # BEVEL: F0 end
 
   if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
     install(
@@ -1961,7 +2151,9 @@ elseif(APPLE)
     unset(PYTHON_EXECUTABLE_NAME_ONLY)
     install(
       PROGRAMS ${CMAKE_BINARY_DIR}/release/darwin/scripts/blender-system-info.sh
-      DESTINATION "Blender.app/Contents/Resources"
+      # BEVEL: F0 begin
+      DESTINATION "${_BEVEL_OSX_APP_NAME}.app/Contents/Resources"
+      # BEVEL: F0 end
     )
   endif()
 
@@ -2015,11 +2207,22 @@ endif()
 
 if(DEFINED TARGETDIR_TEXT)
 
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING)
+    set(_BEVEL_README_SOURCE "${CMAKE_SOURCE_DIR}/release/text/bevel_readme.html")
+    list(APPEND BLENDER_TEXT_FILES
+      ${CMAKE_SOURCE_DIR}/NOTICE
+    )
+  else()
+    set(_BEVEL_README_SOURCE "${CMAKE_SOURCE_DIR}/release/text/readme.html")
+  endif()
   configure_file(
-    ${CMAKE_SOURCE_DIR}/release/text/readme.html
+    ${_BEVEL_README_SOURCE}
     ${CMAKE_BINARY_DIR}/release/text/readme.html
     @ONLY
   )
+  unset(_BEVEL_README_SOURCE)
+  # BEVEL: F0 end
   list(APPEND BLENDER_TEXT_FILES
     ${CMAKE_BINARY_DIR}/release/text/readme.html
   )
@@ -2226,7 +2429,13 @@ endif()
 # Setup launcher
 
 if(WIN32 AND NOT WITH_PYTHON_MODULE)
-  set(BLENDER_BIN "blender.exe")
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING)
+    set(BLENDER_BIN "bevel.exe")
+  else()
+    set(BLENDER_BIN "blender.exe")
+  endif()
+  # BEVEL: F0 end
   install(
     TARGETS blender blender-launcher
     COMPONENT Blender

@@ -26,4 +26,10 @@ void device_cuda_info(vector<DeviceInfo> &devices);
 
 string device_cuda_capabilities();
 
+/* BEVEL: Phase 5.2 begin */
+/* Return the CUDA Driver API version (`major * 1000 + minor * 10`, e.g. 13020) without creating
+ * a CUDA context or loading NVRTC. Returns 0 if CUDA is unavailable or disabled at build time. */
+int bevel_cuda_driver_version();
+/* BEVEL: Phase 5.2 end */
+
 CCL_NAMESPACE_END

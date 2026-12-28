@@ -8,12 +8,52 @@
 #include "kernel/light/light.h"
 #include "kernel/light/sample.h"
 #include "kernel/light/sun.h"
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+#  include "kernel/light/bevel_lt04.h"
+/* BEVEL: BV-LT04 end */
+#endif
 
 #include "kernel/integrator/shade_surface.h"
 
 CCL_NAMESPACE_BEGIN
 
 #ifdef __SHADOW_LINKING__
+
+#  ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+BEVEL_LT04_COLD void bevel_lt04_scale_dedicated_light_cold(KernelGlobals kg,
+                                                           ConstIntegratorState state,
+                                                           const int light_prim,
+                                                           const PathRayVisibility path_visibility,
+                                                           const uint32_t path_flag,
+                                                           ccl_private Spectrum *ccl_restrict eval)
+{
+  if (light_prim == PRIM_NONE) {
+    return;
+  }
+  const int mult_index = kernel_data_fetch(lights, light_prim).pad;
+  if (mult_index <= 0) {
+    return;
+  }
+  const KernelBevelLightMult mult = bevel_lt04_fetch(kg, mult_index);
+  const int bounce = INTEGRATOR_STATE(state, path, bounce);
+  const bool has_lobe_weights =
+      ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ULL) && (bounce == 1) &&
+      ((path_flag & PATH_RAY_SURFACE_PASS) != 0U) &&
+      ((path_visibility & (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ==
+       0U);
+  Spectrum w_diff = zero_spectrum();
+  Spectrum w_gloss = zero_spectrum();
+  if (has_lobe_weights) {
+    w_diff = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+    w_gloss = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+  }
+  *eval *= bevel_lt04_forward_scale_mult(
+      mult, path_visibility, path_flag, bounce, has_lobe_weights, w_diff, w_gloss);
+}
+/* BEVEL: BV-LT04 end */
+#  endif
 
 ccl_device_inline LightEval
 shadow_linking_light_eval_from_intersection(KernelGlobals kg,
@@ -176,6 +216,21 @@ ccl_device void shadow_linking_shade(KernelGlobals kg, IntegratorState state)
   const bool is_constant_light_shader = light_sample_shader_eval_nee_constant(
       kg, shader_id, isect.prim, isect.type == PRIMITIVE_LAMP, light_eval);
   light_eval *= light_weight;
+
+#  ifdef __BEVEL_LT04__
+  /* BEVEL: BV-LT04 begin */
+  if (isect.type == PRIMITIVE_LAMP &&
+      UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL))
+  {
+    bevel_lt04_scale_dedicated_light_cold(kg,
+                                          state,
+                                          isect.prim,
+                                          INTEGRATOR_STATE(state, path, visibility),
+                                          INTEGRATOR_STATE(state, path, flag),
+                                          &light_eval);
+  }
+  /* BEVEL: BV-LT04 end */
+#  endif
 
   if (is_zero(light_eval)) {
     return;

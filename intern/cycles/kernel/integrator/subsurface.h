@@ -169,6 +169,28 @@ ccl_device void subsurface_shader_data_setup(KernelGlobals kg, ccl_private Shade
   bsdf_diffuse_setup(sd, N, weight);
 }
 
+#  if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-SSS-WALK-FAST begin */
+/* Outline Burley disk SSS on CUDA so `integrator_intersect_subsurface` does not pay
+ * `subsurface_disk`'s stack frame and register pressure during the hot random-walk SSS path. */
+ccl_device_noinline bool bevel_subsurface_disk_noinline(KernelGlobals kg,
+                                                        IntegratorState state,
+                                                        RNGState rng_state,
+                                                        ccl_private Ray *out_ray,
+                                                        ccl_private Intersection *out_hit)
+{
+  Ray disk_ray ccl_optional_struct_init;
+  LocalIntersection disk_isect ccl_optional_struct_init;
+  if (!subsurface_disk(kg, state, rng_state, disk_ray, disk_isect)) {
+    return false;
+  }
+  *out_ray = disk_ray;
+  *out_hit = disk_isect.hits[0];
+  return true;
+}
+/* BEVEL: BV-SSS-WALK-FAST end */
+#  endif
+
 ccl_device_inline bool subsurface_scatter(KernelGlobals kg, IntegratorState state)
 {
   RNGState rng_state;
@@ -183,9 +205,17 @@ ccl_device_inline bool subsurface_scatter(KernelGlobals kg, IntegratorState stat
     }
   }
   else {
+#  if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__)
+    /* BEVEL: BV-SSS-WALK-FAST begin */
+    if (!bevel_subsurface_disk_noinline(kg, state, rng_state, &ray, &ss_isect.hits[0])) {
+      return false;
+    }
+    /* BEVEL: BV-SSS-WALK-FAST end */
+#  else
     if (!subsurface_disk(kg, state, rng_state, ray, ss_isect)) {
       return false;
     }
+#  endif
   }
 
 #  ifdef __VOLUME__

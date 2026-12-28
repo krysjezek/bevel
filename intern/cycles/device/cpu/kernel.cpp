@@ -11,6 +11,11 @@ CCL_NAMESPACE_BEGIN
 #define KERNEL_FUNCTIONS(name) KERNEL_NAME_EVAL(cpu, name), KERNEL_NAME_EVAL(cpu_avx2, name)
 
 #define REGISTER_KERNEL(name) name(KERNEL_FUNCTIONS(name))
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+#define BEVEL_KERNEL_FUNCTIONS(name) \
+  BEVEL_KERNEL_NAME_EVAL(cpu, name), BEVEL_KERNEL_NAME_EVAL(cpu_avx2, name)
+#define BEVEL_REGISTER_KERNEL(name) bevel_##name(BEVEL_KERNEL_FUNCTIONS(name))
+/* BEVEL: BV-PERCEPTUAL-AS end */
 #define REGISTER_KERNEL_FILM_CONVERT(name) \
   film_convert_##name(KERNEL_FUNCTIONS(film_convert_##name)), \
       film_convert_half_rgba_##name(KERNEL_FUNCTIONS(film_convert_half_rgba_##name))
@@ -20,6 +25,10 @@ CPUKernels::CPUKernels()
       REGISTER_KERNEL(integrator_init_from_camera),
       REGISTER_KERNEL(integrator_init_from_bake),
       REGISTER_KERNEL(integrator_megakernel),
+      /* BEVEL: BV-CPU-BEVEL-KERNEL begin */
+      BEVEL_REGISTER_KERNEL(integrator_init_from_camera),
+      BEVEL_REGISTER_KERNEL(integrator_megakernel),
+      /* BEVEL: BV-CPU-BEVEL-KERNEL end */
       /* Shader evaluation. */
       REGISTER_KERNEL(shader_eval_displace),
       REGISTER_KERNEL(shader_eval_background),
@@ -27,6 +36,9 @@ CPUKernels::CPUKernels()
       REGISTER_KERNEL(shader_eval_volume_density),
       /* Adaptive sampling. */
       REGISTER_KERNEL(adaptive_sampling_convergence_check),
+      /* BEVEL: BV-PERCEPTUAL-AS begin */
+      BEVEL_REGISTER_KERNEL(adaptive_sampling_convergence_check),
+      /* BEVEL: BV-PERCEPTUAL-AS end */
       REGISTER_KERNEL(adaptive_sampling_filter_x),
       REGISTER_KERNEL(adaptive_sampling_filter_y),
       /* Volume Scattering Probability Guiding. */
@@ -53,6 +65,10 @@ CPUKernels::CPUKernels()
 }
 
 #undef REGISTER_KERNEL
+/* BEVEL: BV-PERCEPTUAL-AS begin */
+#undef BEVEL_REGISTER_KERNEL
+#undef BEVEL_KERNEL_FUNCTIONS
+/* BEVEL: BV-PERCEPTUAL-AS end */
 #undef REGISTER_KERNEL_FILM_CONVERT
 #undef KERNEL_FUNCTIONS
 

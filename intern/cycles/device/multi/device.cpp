@@ -18,6 +18,9 @@
 
 #include "util/list.h"
 #include "util/map.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+#include "util/progress.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH end */
 #include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
@@ -227,6 +230,27 @@ class MultiDevice : public Device {
     return true;
   }
 
+  /* BEVEL: Phase 5.1 begin */
+  bool is_ready(string &status) const override
+  {
+    bool ready = true;
+    for (const SubDevice &sub : devices) {
+      string sub_status;
+      if (!sub.device->is_ready(sub_status)) {
+        ready = false;
+        if (!sub_status.empty()) {
+          status = sub_status;
+        }
+        break;
+      }
+      if (status.empty() && !sub_status.empty()) {
+        status = sub_status;
+      }
+    }
+    return ready;
+  }
+  /* BEVEL: Phase 5.1 end */
+
   void build_bvh(BVH *bvh, Progress &progress, bool refit) override
   {
     /* Try to build and share a single acceleration structure, if possible */
@@ -318,6 +342,94 @@ class MultiDevice : public Device {
       bvh->geometry[k]->bvh = std::move(geom_bvhs[k]);
     }
   }
+
+  /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+  bool bevel_build_bvh_batch(const vector<BVH *> &bvhs,
+                             const vector<bool> &refits,
+                             Progress &progress) override
+  {
+    if (bvhs.size() <= 1 || bvhs.size() != refits.size()) {
+      return false;
+    }
+
+    const BVHLayout layout = bvhs[0]->params.bvh_layout;
+    if (layout != BVH_LAYOUT_MULTI_OPTIX && layout != BVH_LAYOUT_MULTI_OPTIX_EMBREE) {
+      return false;
+    }
+
+    for (BVH *bvh : bvhs) {
+      if (!bvh || bvh->params.top_level || bvh->params.bvh_layout != layout ||
+          bvh->geometry.size() != 1)
+      {
+        return false;
+      }
+    }
+
+    for (BVH *bvh : bvhs) {
+      BVHMulti *const bvh_multi = static_cast<BVHMulti *>(bvh);
+      bvh_multi->sub_bvhs.resize(devices.size());
+    }
+
+    size_t sub_idx = 0;
+    for (SubDevice &sub : devices) {
+      if (progress.get_cancel()) {
+        break;
+      }
+
+      vector<BVH *> sub_bvhs;
+      vector<bool> sub_refits;
+      sub_bvhs.reserve(bvhs.size());
+      sub_refits.reserve(bvhs.size());
+
+      for (size_t k = 0; k < bvhs.size(); ++k) {
+        BVH *bvh = bvhs[k];
+        BVHMulti *const bvh_multi = static_cast<BVHMulti *>(bvh);
+
+        if (!bvh_multi->sub_bvhs[sub_idx]) {
+          BVHParams params = bvh->params;
+          if (layout == BVH_LAYOUT_MULTI_OPTIX) {
+            params.bvh_layout = BVH_LAYOUT_OPTIX;
+          }
+          else {
+            params.bvh_layout = (sub.device->info.type == DEVICE_OPTIX) ? BVH_LAYOUT_OPTIX :
+                                                                          BVH_LAYOUT_EMBREE;
+          }
+
+          /* Skip building a bottom level acceleration structure for non-instanced geometry on
+           * Embree (since they are put into the top level directly, see bvh_embree.cpp). */
+          if (!params.top_level && params.bvh_layout == BVH_LAYOUT_EMBREE &&
+              !bvh->geometry[0]->is_instanced())
+          {
+            continue;
+          }
+
+          bvh_multi->sub_bvhs[sub_idx] = BVH::create(
+              params, bvh->geometry, bvh->objects, sub.device.get());
+        }
+
+        if (bvh_multi->sub_bvhs[sub_idx]) {
+          sub_bvhs.push_back(bvh_multi->sub_bvhs[sub_idx].get());
+          sub_refits.push_back(refits[k]);
+        }
+      }
+
+      if (!sub_bvhs.empty()) {
+        if (!sub.device->bevel_build_bvh_batch(sub_bvhs, sub_refits, progress)) {
+          for (size_t k = 0; k < sub_bvhs.size(); ++k) {
+            if (progress.get_cancel()) {
+              break;
+            }
+            sub.device->build_bvh(sub_bvhs[k], progress, sub_refits[k]);
+          }
+        }
+      }
+
+      sub_idx++;
+    }
+
+    return true;
+  }
+  /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
   OSLGlobals *get_cpu_osl_memory() override
   {
@@ -497,6 +609,49 @@ class MultiDevice : public Device {
     mem.device_pointer = key;
     stats.mem_alloc(mem.device_size - existing_size);
   }
+
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload begin */
+  bool bevel_image_copy_to_subrect(device_image &mem,
+                                   const size_t x_offset,
+                                   const size_t y_offset,
+                                   const size_t width,
+                                   const size_t height) override
+  {
+    const device_ptr existing_key = mem.device_pointer;
+    if (existing_key == 0) {
+      return false;
+    }
+
+    Device *const orig_device = mem.device;
+    bool all_ok = true;
+    for (const Island island : mem_islands(mem)) {
+      SubDevice *owner_sub = find_suitable_mem_device(existing_key, island);
+      const device_ptr sub_ptr = ptr_map_find(*owner_sub, existing_key);
+      if (sub_ptr == 0) {
+        all_ok = false;
+        break;
+      }
+
+      if (owner_sub->device->has_unified_image_memory_all()) {
+        /* Host write is already visible to unified-memory sub-devices (e.g. CPU in GPU+CPU). */
+        continue;
+      }
+
+      mem.device = owner_sub->device.get();
+      mem.device_pointer = sub_ptr;
+      if (!owner_sub->device->bevel_image_copy_to_subrect(
+              mem, x_offset, y_offset, width, height))
+      {
+        all_ok = false;
+        break;
+      }
+    }
+
+    mem.device = orig_device;
+    mem.device_pointer = existing_key;
+    return all_ok;
+  }
+  /* BEVEL: Phase 3C Dirty-Tile Sub-Rect Upload end */
 
   void mem_move_to_host(device_memory &mem) override
   {
@@ -681,6 +836,69 @@ class MultiDevice : public Device {
     }
     return true;
   }
+
+  /* BEVEL: BV-B9-1 begin */
+  void bevel_flush_delayed_frees() override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->bevel_flush_delayed_frees();
+    }
+  }
+
+  /* Forwarded to every sub-device with the same (tightest-device) budget. A sub-device only
+   * moves allocations it owns alone (`bevel_vram_reclaim_is_eligible`); memory reached through
+   * this multi-device's keys is never moved, so in practice multi-device sessions do not reclaim.
+   */
+  size_t bevel_reclaim_host_memory(const BevelVramReclaimBudget &budget) override
+  {
+    size_t reclaimed = 0;
+    for (SubDevice &sub : devices) {
+      reclaimed += sub.device->bevel_reclaim_host_memory(budget);
+    }
+    return reclaimed;
+  }
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: Phase 3A begin */
+  void set_bevel_shader_specialization(bool enabled) override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->set_bevel_shader_specialization(enabled);
+    }
+  }
+
+  void optimize_for_scene(Scene *scene) override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->optimize_for_scene(scene);
+    }
+  }
+  /* BEVEL: Phase 3A end */
+
+  /* BEVEL: BV-SPEC-PREFETCH begin */
+  void bevel_prefetch_spec_modules(Scene *scene) override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->bevel_prefetch_spec_modules(scene);
+    }
+  }
+
+  void bevel_cancel_spec_prefetch() override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->bevel_cancel_spec_prefetch();
+    }
+  }
+  /* BEVEL: BV-SPEC-PREFETCH end */
+
+  /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+  void set_bevel_async_bvh(bool enabled) override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->set_bevel_async_bvh(enabled);
+    }
+  }
+  /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 };
 
 unique_ptr<Device> device_multi_create(const DeviceInfo &info,

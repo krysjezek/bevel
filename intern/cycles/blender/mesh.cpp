@@ -11,6 +11,13 @@
 #include "blender/util.h"
 
 #include "scene/camera.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+#include "scene/integrator.h"
+/* BEVEL: BV-DISP end */
+/* BEVEL: BV-MAT08 begin */
+#include "scene/bevel_mesh_curvature.h"
+/* BEVEL: BV-MAT08 end */
 #include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
@@ -1016,6 +1023,10 @@ static void create_subd_mesh(Scene *scene,
 
 void BlenderSync::sync_mesh(BObjectInfo &b_ob_info, Mesh *mesh)
 {
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene && scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
+
   /* make a copy of the shaders as the caller in the main thread still need them for syncing the
    * attributes */
   array<Node *> used_shaders = mesh->get_used_shaders();
@@ -1026,6 +1037,14 @@ void BlenderSync::sync_mesh(BObjectInfo &b_ob_info, Mesh *mesh)
   if (view_layer.use_surfaces) {
     object_subdivision_to_mesh(
         *b_ob_info.real_object, new_mesh, preview, use_adaptive_subdivision);
+    /* BEVEL: BV-DISP begin */
+    const bool has_modifier_subd = (new_mesh.get_subdivision_type() != Mesh::SUBDIVISION_NONE);
+    const bool bevel_auto_subd = bevel_enabled && use_adaptive_subdivision && !has_modifier_subd &&
+                                 bevel_disp_mesh_wants_auto_subd(&new_mesh, bevel_enabled);
+    if (bevel_auto_subd) {
+      new_mesh.set_subdivision_type(Mesh::SUBDIVISION_LINEAR);
+    }
+    /* BEVEL: BV-DISP end */
     const blender::Mesh *b_mesh = object_to_mesh(b_ob_info);
 
     if (b_mesh) {
@@ -1037,7 +1056,7 @@ void BlenderSync::sync_mesh(BObjectInfo &b_ob_info, Mesh *mesh)
                                      0.0f;
 
       /* Sync mesh itself. */
-      if (new_mesh.get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
+      if (has_modifier_subd) {
         create_subd_mesh(scene,
                          &new_mesh,
                          b_ob_info,
@@ -1048,6 +1067,22 @@ void BlenderSync::sync_mesh(BObjectInfo &b_ob_info, Mesh *mesh)
                          dicing_rate,
                          max_subdivisions);
       }
+      /* BEVEL: BV-DISP begin */
+      else if (bevel_auto_subd) {
+        create_mesh(scene,
+                    &new_mesh,
+                    *b_mesh,
+                    new_mesh.get_used_shaders(),
+                    need_motion,
+                    motion_scale,
+                    true);
+        new_mesh.set_subd_adaptive_space(Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL);
+        new_mesh.set_subd_dicing_rate(max(0.1f, dicing_rate));
+        new_mesh.set_subd_max_level(max_subdivisions);
+        new_mesh.set_subd_objecttoworld(get_transform(b_ob_info.real_object->object_to_world()));
+        bevel_disp_sync_mesh(&new_mesh, scene);
+      }
+      /* BEVEL: BV-DISP end */
       else {
         create_mesh(scene,
                     &new_mesh,
@@ -1057,6 +1092,20 @@ void BlenderSync::sync_mesh(BObjectInfo &b_ob_info, Mesh *mesh)
                     motion_scale,
                     false);
       }
+
+      /* BEVEL: BV-DISP begin */
+      if (bevel_enabled && has_modifier_subd) {
+        bevel_disp_sync_mesh(&new_mesh, scene);
+      }
+      /* BEVEL: BV-DISP end */
+
+      /* BEVEL: BV-MAT08 begin */
+      const bool bevel_mat08_active = bevel_enabled &&
+                                      scene->integrator->get_bevel_mat08_round_edges();
+      if (bevel_mat08_active && bevel_mesh_curvature_mesh_needs(&new_mesh, bevel_enabled)) {
+        bevel_mesh_curvature_compute(&new_mesh);
+      }
+      /* BEVEL: BV-MAT08 end */
 
       free_object_to_mesh(b_ob_info, const_cast<blender::Mesh &>(*b_mesh));
     }

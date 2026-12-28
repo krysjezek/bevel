@@ -43,7 +43,9 @@ class DenoiserGPU : public Denoiser {
   /* Read input color pass from the render buffer into the memory which corresponds to the noisy
    * input within the given context. Pixels are scaled to the number of samples, but are not
    * preprocessed yet. */
-  void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass);
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  virtual void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass);
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
   /* Run corresponding filter kernels, preparing data for the denoiser or copying data from the
    * denoiser result to the render buffer. */

@@ -646,7 +646,14 @@ void HIPDevice::const_copy_to(const char *name, void *host, const size_t size)
     }
   KERNEL_DATA_ARRAY(KernelData, data)
   KERNEL_DATA_ARRAY(IntegratorStateGPU, integrator_state)
+/* BEVEL: BV-B10-3 begin */
+/* No Bevel variant on this backend (kernel/bevel_data_arrays.h). */
+#  define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #  include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#  undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #  undef KERNEL_DATA_ARRAY
 }
 

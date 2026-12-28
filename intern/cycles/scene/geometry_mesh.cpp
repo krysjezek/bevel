@@ -10,6 +10,9 @@
 #include "scene/camera.h"
 #include "scene/geometry.h"
 #include "scene/hair.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+#include "scene/integrator.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH end */
 #include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -20,6 +23,10 @@
 #include "scene/shader_nodes.h"
 
 #include "util/progress.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+#include "util/tbb.h"
+#include "util/vector.h"
+/* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
 CCL_NAMESPACE_BEGIN
 
@@ -64,25 +71,66 @@ void GeometryManager::device_update_mesh(Device * /*unused*/,
     const bool copy_all_data = dscene->tri_shader.need_realloc() ||
                                dscene->tri_vindex.need_realloc();
 
-    for (Geometry *geom : scene->geometry) {
-      if (geom->is_mesh() || geom->is_volume()) {
-        Mesh *mesh = static_cast<Mesh *>(geom);
-
-        if (mesh->shader_is_modified() || mesh->smooth_is_modified() ||
-            mesh->triangles_is_modified() || copy_all_data)
-        {
-          mesh->pack_shaders(scene, &tri_shader[mesh->prim_offset]);
-        }
-
-        if (mesh->triangles_is_modified() || copy_all_data) {
-          mesh->pack_triangles(&tri_vindex[mesh->prim_offset]);
-        }
-
-        if (progress.get_cancel()) {
-          return;
+    /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+    const bool bevel_parallel_pack = scene->integrator &&
+                                     scene->integrator->get_bevel_enabled() &&
+                                     tri_size >= 65536 && scene->geometry.size() >= 8;
+    if (bevel_parallel_pack) {
+      vector<Mesh *> meshes;
+      meshes.reserve(scene->geometry.size());
+      for (Geometry *geom : scene->geometry) {
+        if (geom->is_mesh() || geom->is_volume()) {
+          Mesh *mesh = static_cast<Mesh *>(geom);
+          if (mesh->num_triangles() > 0 &&
+              (mesh->shader_is_modified() || mesh->smooth_is_modified() ||
+               mesh->triangles_is_modified() || copy_all_data))
+          {
+            meshes.push_back(mesh);
+          }
         }
       }
+
+      if (!meshes.empty()) {
+        /* Mesh::pack_shaders() and Mesh::pack_triangles() read only immutable mesh/shader state
+         * (ShaderManager::get_shader_id() is read-only) and write strictly to disjoint
+         * [mesh->prim_offset .. mesh->prim_offset + mesh->num_triangles()) slices. */
+        parallel_for(size_t(0), meshes.size(), [&](const size_t i) {
+          Mesh *mesh = meshes[i];
+          mesh->pack_shaders(scene, &tri_shader[mesh->prim_offset]);
+          if (mesh->triangles_is_modified() || copy_all_data) {
+            mesh->pack_triangles(&tri_vindex[mesh->prim_offset]);
+          }
+        });
+      }
+
+      if (progress.get_cancel()) {
+        return;
+      }
     }
+    else {
+      /* BEVEL: BV-OPTIX-ASYNC-BVH end */
+      for (Geometry *geom : scene->geometry) {
+        if (geom->is_mesh() || geom->is_volume()) {
+          Mesh *mesh = static_cast<Mesh *>(geom);
+
+          if (mesh->shader_is_modified() || mesh->smooth_is_modified() ||
+              mesh->triangles_is_modified() || copy_all_data)
+          {
+            mesh->pack_shaders(scene, &tri_shader[mesh->prim_offset]);
+          }
+
+          if (mesh->triangles_is_modified() || copy_all_data) {
+            mesh->pack_triangles(&tri_vindex[mesh->prim_offset]);
+          }
+
+          if (progress.get_cancel()) {
+            return;
+          }
+        }
+      }
+      /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+    }
+    /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
     /* vertex coordinates */
     progress.set_status("Updating Mesh", "Copying Mesh to device");

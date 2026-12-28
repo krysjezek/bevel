@@ -8,10 +8,18 @@
 #include "kernel/integrator/surface_shader.h"
 
 #include "kernel/film/data_passes.h"
+/* BEVEL: BV-B2-1 begin */
+#include "kernel/film/bevel_denoising_passes.h"
+/* BEVEL: BV-B2-1 end */
 #include "kernel/film/denoising_passes.h"
 #include "kernel/film/light_passes.h"
 
 #include "kernel/light/sample.h"
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+#  include "kernel/light/bevel_lt04.h"
+/* BEVEL: BV-LT04 end */
+#endif
 
 #include "kernel/geom/motion_triangle.h"
 #include "kernel/geom/triangle.h"
@@ -25,6 +33,16 @@
 #include "util/math_intersect.h"
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: Phase 13 begin */
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && defined(__KERNEL_BEVEL_VARIANT__) && \
+    defined(BEVEL_SPEC_SLOT) && (BEVEL_SPEC_SLOT == 1)
+#  define BEVEL_SPEC_SURF_COLD ccl_device_noinline
+#  define BEVEL_SPEC_SURF_COLD_SPLIT
+#else
+#  define BEVEL_SPEC_SURF_COLD ccl_device_forceinline
+#endif
+/* BEVEL: Phase 13 end */
 
 ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
                                                            ConstIntegratorState state,
@@ -43,6 +61,16 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
 #endif
 }
 
+#ifdef BEVEL_SPEC_SURF_COLD_SPLIT
+/* BEVEL: Phase 13 begin */
+ccl_device_noinline float3 bevel_integrate_surface_ray_offset_slow(
+    KernelGlobals kg,
+    const ccl_private ShaderData *sd,
+    const float3 ray_P,
+    const float3 ray_D)
+{
+/* BEVEL: Phase 13 end */
+#else
 ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
                                                            const ccl_private ShaderData *sd,
                                                            const float3 ray_P,
@@ -53,6 +81,16 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
     return ray_P;
   }
 
+#  ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  if (sd->type == PRIMITIVE_TRIANGLE && isequal(ray_P, sd->P) && sd->u > 1e-3f && sd->v > 1e-3f &&
+      (1.0f - sd->u - sd->v) > 1e-3f && fabsf(dot(sd->Ng, ray_D)) > 0.05f)
+  {
+    return ray_P;
+  }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+#  endif
+#endif
   /* Self intersection tests already account for the case where a ray hits the
    * same primitive. However precision issues can still cause neighboring
    * triangles to be hit. Here we test if the ray-triangle intersection with
@@ -96,17 +134,71 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
   return ray_offset(ray_P, sd->Ng);
 }
 
+#ifdef BEVEL_SPEC_SURF_COLD_SPLIT
+/* BEVEL: Phase 13 begin */
+ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+                                                           const ccl_private ShaderData *sd,
+                                                           const float3 ray_P,
+                                                           const float3 ray_D)
+{
+  /* No ray offset needed for other primitive types. */
+  if (!(sd->type & PRIMITIVE_TRIANGLE)) {
+    return ray_P;
+  }
+
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  if (sd->type == PRIMITIVE_TRIANGLE && isequal(ray_P, sd->P) && sd->u > 1e-3f && sd->v > 1e-3f &&
+      (1.0f - sd->u - sd->v) > 1e-3f && fabsf(dot(sd->Ng, ray_D)) > 0.05f)
+  {
+    return ray_P;
+  }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+
+  return bevel_integrate_surface_ray_offset_slow(kg, sd, ray_P, ray_D);
+}
+
+#ifndef BEVEL_SPEC_NO_HOLDOUT
+ccl_device_noinline bool bevel_integrate_surface_holdout_slow(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    const uint32_t path_flag,
+    ccl_private ShaderData *sd,
+    ccl_global float *ccl_restrict render_buffer)
+{
+  const Spectrum holdout_weight = surface_shader_apply_holdout(sd);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+  const float transparent = average(holdout_weight * throughput);
+  film_write_holdout(kg, state, path_flag, transparent, render_buffer);
+  if (isequal(holdout_weight, one_spectrum())) {
+    return false;
+  }
+  return true;
+}
+#endif
+/* BEVEL: Phase 13 end */
+#endif
+
 ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
                                                       ConstIntegratorState state,
                                                       ccl_private ShaderData *sd,
                                                       ccl_global float *ccl_restrict render_buffer)
 {
+#ifdef BEVEL_SPEC_NO_HOLDOUT
+  (void)kg;
+  (void)state;
+  (void)sd;
+  (void)render_buffer;
+  return true;
+#else
   /* Write holdout transparency to render buffer and stop if fully holdout. */
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
 
   if (((sd->runtime_flag & SR_HOLDOUT) || (sd->object_flag & SD_OBJECT_HOLDOUT_MASK)) &&
       (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND))
   {
+#  ifdef BEVEL_SPEC_SURF_COLD_SPLIT
+    return bevel_integrate_surface_holdout_slow(kg, state, path_flag, sd, render_buffer);
+#  else
     const Spectrum holdout_weight = surface_shader_apply_holdout(sd);
     const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
     const float transparent = average(holdout_weight * throughput);
@@ -114,16 +206,17 @@ ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
     if (isequal(holdout_weight, one_spectrum())) {
       return false;
     }
+#  endif
   }
 
   return true;
+#endif
 }
 
-ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
-                                                       IntegratorState state,
-                                                       const ccl_private ShaderData *sd,
-                                                       ccl_global float *ccl_restrict
-                                                           render_buffer)
+BEVEL_SPEC_SURF_COLD void integrate_surface_emission(KernelGlobals kg,
+                                                     IntegratorState state,
+                                                     const ccl_private ShaderData *sd,
+                                                     ccl_global float *ccl_restrict render_buffer)
 {
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
@@ -159,6 +252,7 @@ ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
       kg, state, L, mis_weight, render_buffer, object_lightgroup(kg, sd->object));
 }
 
+#ifndef BEVEL_SPEC_NO_PORTAL
 ccl_device int integrate_surface_ray_portal(KernelGlobals kg,
                                             IntegratorState state,
                                             ccl_private ShaderData *sd,
@@ -190,9 +284,9 @@ ccl_device int integrate_surface_ray_portal(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, ray, D) = pc->D;
   INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
   INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
-#ifdef __RAY_DIFFERENTIALS__
+#  ifdef __RAY_DIFFERENTIALS__
   INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
-#endif
+#  endif
 
   const float pick_pdf = pc->sample_weight / sum_sample_weight;
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= pc->weight / pick_pdf;
@@ -202,6 +296,7 @@ ccl_device int integrate_surface_ray_portal(KernelGlobals kg,
 
   return label;
 }
+#endif
 
 /* Branch off a shadow path and initialize common part of it.
  * THe common is between the surface shading and configuration of a special shadow ray for the
@@ -262,16 +357,27 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
 
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, transparent_bounce) = INTEGRATOR_STATE(
       state, path, transparent_bounce);
+#ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
+        state, path, volume_bounds_bounce);
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#else
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
       state, path, volume_bounds_bounce);
+#endif
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, glossy_bounce) = INTEGRATOR_STATE(
       state, path, glossy_bounce);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, throughput) = throughput;
 
+#ifndef BEVEL_SPEC_NO_PORTAL
   if ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL)) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, portal_bounce) = INTEGRATOR_STATE(
         state, path, portal_bounce);
   }
+#endif
 
 #ifdef __MNEE__
   if (mnee_vertex_count > 0) {
@@ -317,6 +423,14 @@ template<uint64_t node_feature_mask>
 /* Inlining the function makes gfx1102 crash rendering principled_bsdf_bevel_emission_137420.blend
  * using SDK 7.2.1. */
 ccl_device_noinline
+#elif defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && \
+    defined(__KERNEL_BEVEL_VARIANT__) && defined(BEVEL_SPEC_SLOT) && (BEVEL_SPEC_SLOT == 1) && \
+    defined(BEVEL_SPEC_SURFACE_MAX_REGS) && (BEVEL_SPEC_SURFACE_MAX_REGS <= 128)
+/* BEVEL: Phase 13 begin */
+/* Decouple NEE light-sampling registers from svm_eval_nodes + bsdf_sample strictly in the
+ * <=128-reg 4-blocks/SM specialized SLOT_SURFACE tier for 0-spill occupancy. */
+ccl_device_noinline
+/* BEVEL: Phase 13 end */
 #elif defined(__KERNEL_GPU__)
 ccl_device_forceinline
 #else
@@ -408,6 +522,13 @@ ccl_device
   if (mnee_vertex_count > 0) {
     light_shader_eval *= integrator_state_read_mnee_throughput(state);
     bsdf_eval_mul(&bsdf_eval, light_shader_eval);
+#  ifdef __BEVEL_LT04__
+    /* BEVEL: BV-LT04 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL)) {
+      bevel_lt04_scale_nee_bsdf_cold(kg, &ls, &bsdf_eval);
+    }
+    /* BEVEL: BV-LT04 end */
+#  endif
 
     if (bsdf_eval_is_zero(&bsdf_eval)) {
       return SHADER_EVAL_EMPTY;
@@ -420,8 +541,37 @@ ccl_device
   {
     const float mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, bsdf_pdf);
     bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
+#ifdef __BEVEL_LT04__
+    /* BEVEL: BV-LT04 begin */
+    if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04) != 0ULL)) {
+      bevel_lt04_scale_nee_bsdf_cold(kg, &ls, &bsdf_eval);
+    }
+    /* BEVEL: BV-LT04 end */
+#endif
 
     /* Path termination for constant light shader. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+    /* BEVEL: BV-TURBO-TRANSPORT begin */
+    if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) {
+      if (is_constant_light_shader) {
+        bool bevel_terminate = false;
+        bevel_turbo_shadow_rr_bsdf(kg,
+                                   INTEGRATOR_STATE(state, path, throughput),
+                                   INTEGRATOR_STATE(state, path, bounce),
+                                   rng_state,
+                                   &bsdf_eval,
+                                   &bevel_terminate);
+        if (bevel_terminate) {
+          return SHADER_EVAL_EMPTY;
+        }
+      }
+      else if (bsdf_eval_is_zero(&bsdf_eval)) {
+        return SHADER_EVAL_EMPTY;
+      }
+    }
+    else
+    /* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
     if (is_constant_light_shader && !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
       const float terminate = path_state_rng_light_termination(kg, rng_state);
       if (light_sample_terminate(kg, &bsdf_eval, terminate)) {
@@ -466,6 +616,7 @@ ccl_device
 
   uint32_t shadow_flag = INTEGRATOR_STATE(state, path, flag);
 
+#ifndef BEVEL_SPEC_NO_LIGHT_PASSES
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
     PackedSpectrum pass_diffuse_weight;
     PackedSpectrum pass_glossy_weight;
@@ -485,6 +636,7 @@ ccl_device
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, pass_diffuse_weight) = pass_diffuse_weight;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, pass_glossy_weight) = pass_glossy_weight;
   }
+#endif
 
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, visibility) = INTEGRATOR_STATE(
       state, path, visibility);
@@ -514,9 +666,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     return subsurface_bounce(kg, state, sd, sc);
   }
 #endif
+#ifndef BEVEL_SPEC_NO_PORTAL
   if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
     return integrate_surface_ray_portal(kg, state, sd, sc);
   }
+#endif
 
   /* BSDF closure, sample direction. */
   float bsdf_pdf = 0.0f;
@@ -603,6 +757,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
 
+#ifndef BEVEL_SPEC_NO_LIGHT_PASSES
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
     if (INTEGRATOR_STATE(state, path, bounce) == 0) {
       INTEGRATOR_STATE_WRITE(state, path, pass_diffuse_weight) = bsdf_eval_pass_diffuse_weight(
@@ -611,6 +766,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
           &bsdf_eval);
     }
   }
+#endif
 
   /* Update path state */
   if (!(label & LABEL_TRANSPARENT)) {
@@ -641,8 +797,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 }
 
 #ifdef __VOLUME__
-ccl_device_forceinline int integrate_surface_volume_only_bounce(IntegratorState state,
-                                                                ccl_private ShaderData *sd)
+BEVEL_SPEC_SURF_COLD int integrate_surface_volume_only_bounce(IntegratorState state,
+                                                              ccl_private ShaderData *sd)
 {
   if (!path_state_volume_next(state)) {
     return LABEL_NONE;
@@ -753,8 +909,17 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, bounce) = bounce;
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, transparent_bounce) = transparent_bounce;
+#  ifdef __KERNEL_BEVEL_VARIANT__
+  /* BEVEL: BV-PATH-POOL-SLIM begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0ULL) {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
+        state, path, volume_bounds_bounce);
+  }
+  /* BEVEL: BV-PATH-POOL-SLIM end */
+#  else
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, volume_bounds_bounce) = INTEGRATOR_STATE(
       state, path, volume_bounds_bounce);
+#  endif
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, throughput) = throughput;
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) {
@@ -762,6 +927,49 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   }
 }
 #endif /* defined(__AO__) */
+
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-TURBO-TRANSPORT begin */
+/* Unbiased Russian Roulette for trapped multi-bounce internal glass reflections (TIR).
+ * Triggers only on backfacing surfaces after at least 1 transmission bounce and 2 glossy bounces
+ * when path throughput has decayed below 0.08, preventing deep internal bounce chains for
+ * negligible energy while keeping exact 0% mean bias via `1.0f / p` survival weighting. */
+bevel_turbo_func bool bevel_turbo_glass_tir_terminate(KernelGlobals kg,
+                                                      IntegratorState state,
+                                                      const ccl_private ShaderData *ccl_restrict sd,
+                                                      const ccl_private RNGState *ccl_restrict
+                                                          rng_state,
+                                                      const uint32_t path_flag)
+{
+  if (path_flag & (PATH_RAY_SUBSURFACE | PATH_RAY_TRANSPARENT)) {
+    return false;
+  }
+
+  const bool is_backfacing = (sd->runtime_flag & SR_BACKFACING) != 0;
+  const int transmission_bounce = INTEGRATOR_STATE(state, path, transmission_bounce);
+  const int glossy_bounce = INTEGRATOR_STATE(state, path, glossy_bounce);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+  const float max_tp = reduce_max(fabs(throughput));
+
+  const float p = bevel_turbo_glass_tir_rr_probability(
+      is_backfacing, transmission_bounce, glossy_bounce, max_tp);
+  if (p >= 1.0f) {
+    return false;
+  }
+  if (!(p > 0.0f)) {
+    return true;
+  }
+
+  const float xi = path_state_rng_1D(kg, rng_state, BEVEL_PRNG_GLASS_TIR_TERMINATE);
+  if (xi >= p) {
+    return true;
+  }
+
+  INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput / p;
+  return false;
+}
+/* BEVEL: BV-TURBO-TRANSPORT end */
+#endif
 
 template<uint64_t node_feature_mask>
 ccl_device int integrate_surface(KernelGlobals kg,
@@ -842,12 +1050,18 @@ ccl_device int integrate_surface(KernelGlobals kg,
       }
 
       /* Write render passes. */
-#ifdef __PASSES__
+#if defined(__PASSES__) && !defined(BEVEL_SPEC_NO_DATA_PASSES)
       PROFILING_EVENT(PROFILING_SHADE_SURFACE_PASSES);
       film_write_data_passes(kg, state, path_flag, &sd, render_buffer);
 #endif
 
 #ifdef __DENOISING_FEATURES__
+      /* BEVEL: BV-B2-1 begin */
+      /* Captures the first-hit bumped normal; the stock writer below then skips the normal. */
+      if (kernel_data.film.denoising_pass_options_flag & DENOISING_PASS_BEVEL_BUMP_NORMAL) {
+        bevel_film_write_denoising_normal_surface(kg, state, path_flag, &sd, render_buffer);
+      }
+      /* BEVEL: BV-B2-1 end */
       film_write_denoising_features_surface(kg, state, path_flag, &sd, render_buffer);
 #endif
     }
@@ -855,6 +1069,23 @@ ccl_device int integrate_surface(KernelGlobals kg,
     /* Load random number state. */
     RNGState rng_state;
     path_state_rng_load(state, &rng_state);
+
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#  ifdef __BEVEL_TURBO_TRANSPORT__
+    /* BEVEL: BV-TURBO-TRANSPORT begin */
+    if (kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT) {
+      if (UNLIKELY((sd.runtime_flag & SR_BACKFACING) != 0 &&
+                   INTEGRATOR_STATE(state, path, transmission_bounce) >= 1 &&
+                   INTEGRATOR_STATE(state, path, glossy_bounce) >= 2))
+      {
+        if (bevel_turbo_glass_tir_terminate(kg, state, &sd, &rng_state, path_flag)) {
+          return LABEL_NONE;
+        }
+      }
+    }
+    /* BEVEL: BV-TURBO-TRANSPORT end */
+#  endif
+#endif
 
 #if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
     if (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) {
@@ -971,5 +1202,10 @@ ccl_device_forceinline void integrator_shade_surface_raytrace(
                            DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE>(
       kg, state, render_buffer);
 }
+
+#undef BEVEL_SPEC_SURF_COLD
+#ifdef BEVEL_SPEC_SURF_COLD_SPLIT
+#  undef BEVEL_SPEC_SURF_COLD_SPLIT
+#endif
 
 CCL_NAMESPACE_END

@@ -100,6 +100,22 @@ class DeviceScene {
   device_vector<uint8_t> image_texture_tile_access_state;
   device_vector<KernelImageUDIM> image_texture_udims;
 
+  /* BEVEL: BV-B10-3 begin */
+  /* Fast Cut-Out Shadows tables (`kernel/bevel_data_arrays.h`), allocated only while
+   * `KERNEL_FEATURE_BEVEL_CUTOUT` is set. */
+  device_vector<uint4> bevel_cutout_shader;
+  device_vector<int4> bevel_cutout_object;
+  device_vector<uint4> bevel_cutout_grid;
+  device_vector<uint> bevel_cutout_states;
+  /* BEVEL: BV-B10-3 end */
+
+  /* BEVEL: BV-LT04 begin */
+  /* Per-light contribution multipliers & shadow opacity (`kernel/bevel_data_arrays.h`),
+   * allocated only while `KERNEL_FEATURE_BEVEL_LT04` or `KERNEL_FEATURE_BEVEL_LT04_SHADOW`
+   * is active. */
+  device_vector<KernelBevelLightMult> bevel_light_mults;
+  /* BEVEL: BV-LT04 end */
+
   KernelData data;
 
   DeviceScene(Device *device);

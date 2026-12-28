@@ -21,8 +21,10 @@
 			</array>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
+			<!-- BEVEL: F0 begin -->
 			<key>LSIsAppleDefaultForType</key>
-			<true/>
+			<${MACOSX_BUNDLE_IS_DEFAULT_FOR_BLEND}/>
+			<!-- BEVEL: F0 end -->
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>org.blenderfoundation.blender.file</string>
@@ -32,21 +34,22 @@
 		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
-	<string>Blender</string>
+	<string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
 	<key>CFBundleGetInfoString</key>
-	<string>${MACOSX_BUNDLE_LONG_VERSION_STRING}, Blender Foundation</string>
+	<string>${MACOSX_BUNDLE_LONG_VERSION_STRING}, ${MACOSX_BUNDLE_COPYRIGHT}</string>
 	<!-- Legacy, non-Liquid Glass icon, used on pre-Tahoe / 26 macOS versions. -->
 	<key>CFBundleIconFile</key>
 	<string>blender_icon_legacy.icns</string>
-	<!-- Modern Liquid Glass icon, the app bundle Asset.car file needs to be regenerated in Xcode on modification -->
-	<key>CFBundleIconName</key>
-	<string>blender_liquid_glass</string>
+	<!-- BEVEL: F0 begin -->
+	<!-- Modern Liquid Glass icon; omitted when Assets.car is excluded under WITH_BEVEL_BRANDING. -->
+	${MACOSX_BUNDLE_ICON_NAME_PLIST_ENTRY}
+	<!-- BEVEL: F0 end -->
 	<key>CFBundleIdentifier</key>
-	<string>org.blenderfoundation.blender</string>
+	<string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Blender</string>
+	<string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -59,13 +62,15 @@
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- BEVEL: F0 begin -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>A Blender extension wants to access your microphone.</string>
+	<string>A ${MACOSX_BUNDLE_BUNDLE_NAME} extension wants to access your microphone.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>A Blender extension wants to access your camera.</string>
+	<string>A ${MACOSX_BUNDLE_BUNDLE_NAME} extension wants to access your camera.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>A Blender extension wants to capture your system audio.</string>
-	<key>UTExportedTypeDeclarations</key>
+	<string>A ${MACOSX_BUNDLE_BUNDLE_NAME} extension wants to capture your system audio.</string>
+	<key>${MACOSX_BUNDLE_UTI_DECLARATIONS_KEY}</key>
+	<!-- BEVEL: F0 end -->
 	<array>
 		<dict>
 			<key>UTTypeConformsTo</key>

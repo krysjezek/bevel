@@ -139,7 +139,13 @@ function(blender_add_ctests)
   # Figure out the release dir, as some tests need files from there.
   get_blender_test_install_dir(TEST_INSTALL_DIR)
   if(APPLE)
-    set(_test_release_dir ${TEST_INSTALL_DIR}/Blender.app/Contents/Resources/${BLENDER_VERSION})
+    # BEVEL: F0 begin
+    if(WITH_BEVEL_BRANDING)
+      set(_test_release_dir ${TEST_INSTALL_DIR}/Bevel.app/Contents/Resources/${BLENDER_VERSION})
+    else()
+      set(_test_release_dir ${TEST_INSTALL_DIR}/Blender.app/Contents/Resources/${BLENDER_VERSION})
+    endif()
+    # BEVEL: F0 end
   else()
     if(WITH_INSTALL_PORTABLE)
       set(_test_release_dir ${TEST_INSTALL_DIR}/${BLENDER_VERSION})

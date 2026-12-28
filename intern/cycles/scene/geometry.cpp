@@ -6,7 +6,16 @@
 
 #include "device/device.h"
 
+/* BEVEL: Phase 5B begin */
+#include "kernel/features.h"
+/* BEVEL: Phase 5B end */
+
 #include "scene/attribute.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+#include "scene/bevel_image_dedupe.h" /* BEVEL: BV-SYNC-OVERLAP */
+#include "scene/integrator.h"
+/* BEVEL: BV-DISP end */
 #include "scene/camera.h"
 #include "scene/geometry.h"
 #include "scene/hair.h"
@@ -185,7 +194,13 @@ bool Geometry::has_true_displacement() const
 {
   for (Node *node : used_shaders) {
     Shader *shader = static_cast<Shader *>(node);
-    if (shader->has_displacement && shader->get_displacement_method() != DISPLACE_BUMP) {
+    if ((shader->has_displacement && shader->get_displacement_method() != DISPLACE_BUMP)
+        /* BEVEL: BV-DISP begin */
+        || (shader->has_displacement && bevel_disp_is_shader_active(shader) &&
+            bevel_disp_effective_method(shader, true) != DISPLACE_BUMP)
+        /* BEVEL: BV-DISP end */
+    )
+    {
       return true;
     }
   }
@@ -449,6 +464,18 @@ void GeometryManager::geom_calc_offset(Scene *scene, BVHLayout bvh_layout)
 
 void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Progress &progress)
 {
+  /* BEVEL: Phase 5B begin */
+  const bool geom_compact_active =
+      (scene->dscene.data.kernel_features & KERNEL_FEATURE_BEVEL_GEOM_COMPACT) != 0ULL;
+  const bool geom_compact_toggled = (geom_compact_active != bevel_geom_compact_last_);
+  if (geom_compact_toggled) {
+    /* Force full attribute re-upload when toggling Stock <-> Bevel Geom-Compact under persistent
+     * data or interactive viewport sessions, even when no mesh geometry was otherwise modified. */
+    tag_update(scene, SHADER_ATTRIBUTE_MODIFIED);
+    need_flags_update = true;
+  }
+  /* BEVEL: Phase 5B end */
+
   if (!need_update() && !need_flags_update) {
     return;
   }
@@ -723,6 +750,25 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
     dscene->attributes_spherical_harmonics_rest.tag_modified();
   }
 
+  /* BEVEL: Phase 5B begin */
+  /* Live Stock <-> Bevel Geom-Compact toggling, or any float/float2/float3 attribute realloc or
+   * in-place modification while Geom-Compact is active, must reallocate and re-upload all
+   * interacting attribute tables so packed entries in `attributes_normal` and `attributes_map`
+   * stay strictly synchronized. */
+  if (geom_compact_toggled ||
+      (geom_compact_active &&
+       (device_update_flags &
+        (ATTR_FLOAT_NEEDS_REALLOC | ATTR_FLOAT2_NEEDS_REALLOC | ATTR_FLOAT3_NEEDS_REALLOC |
+         ATTR_FLOAT_MODIFIED | ATTR_FLOAT2_MODIFIED | ATTR_FLOAT3_MODIFIED)) != 0))
+  {
+    dscene->attributes_map.tag_realloc();
+    dscene->attributes_normal.tag_realloc();
+    dscene->attributes_float.tag_realloc();
+    dscene->attributes_float2.tag_realloc();
+    dscene->attributes_float3.tag_realloc();
+  }
+  /* BEVEL: Phase 5B end */
+
   if (device_update_flags & DEVICE_MESH_DATA_MODIFIED) {
     /* if anything else than vertices or shaders are modified, we would need to reallocate, so
      * these are the only arrays that can be updated */
@@ -751,6 +797,9 @@ void GeometryManager::device_update_displacement_images(Device *device,
 #ifdef WITH_OSL
   bool has_osl_node = false;
 #endif
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
   for (Geometry *geom : scene->geometry) {
     if (geom->is_modified()) {
       /* Geometry-level check for hair shadow transparency.
@@ -764,8 +813,11 @@ void GeometryManager::device_update_displacement_images(Device *device,
 
       for (Node *node : geom->get_used_shaders()) {
         Shader *shader = static_cast<Shader *>(node);
-        const bool is_true_displacement = (shader->has_displacement &&
-                                           shader->get_displacement_method() != DISPLACE_BUMP);
+        /* BEVEL: BV-DISP begin */
+        const bool is_true_displacement =
+            shader->has_displacement &&
+            (bevel_disp_effective_method(shader, bevel_enabled) != DISPLACE_BUMP);
+        /* BEVEL: BV-DISP end */
         if (!is_true_displacement && !need_shadow_transparency) {
           continue;
         }
@@ -840,6 +892,9 @@ void GeometryManager::device_update(Device *device,
   bool true_displacement_used = false;
   bool curve_need_update_shadow_transparency = false;
   size_t num_tessellation = 0;
+  /* BEVEL: BV-DISP begin */
+  const bool bevel_enabled = scene->integrator && scene->integrator->get_bevel_enabled();
+  /* BEVEL: BV-DISP end */
 
   {
     const scoped_callback_timer timer([scene](double time) {
@@ -870,9 +925,11 @@ void GeometryManager::device_update(Device *device,
           }
 
           /* Test if we need displacement. */
-          if (mesh->has_true_displacement()) {
+          /* BEVEL: BV-DISP begin */
+          if (bevel_disp_geometry_has_true_displacement(mesh, bevel_enabled)) {
             true_displacement_used = true;
           }
+          /* BEVEL: BV-DISP end */
         }
         else if (geom->is_pointcloud()) {
           /* Precompute gsplat bounding sphere for faster access to its bounds. */
@@ -924,18 +981,20 @@ void GeometryManager::device_update(Device *device,
     dicing_camera->update(scene);
   }
 
+  /* BEVEL: BV-DISP begin */
+  size_t bevel_disp_total_budget_bytes = 0;
+  unordered_map<const Mesh *, BevelDispPreparedMeshSubd> bevel_disp_prepared;
+  if (bevel_enabled && num_tessellation > 0) {
+    const int budget_mb = max(scene->integrator->get_bevel_disp_vram_budget_mb(), 16);
+    bevel_disp_total_budget_bytes = static_cast<size_t>(budget_mb) * 1024ULL * 1024ULL;
+    bevel_disp_prepare_scene_subd_params(
+        scene, dicing_camera, bevel_disp_total_budget_bytes, bevel_disp_prepared);
+  }
+  /* BEVEL: BV-DISP end */
+
   size_t i = 0;
   thread_mutex status_mutex;
-  parallel_for_each(scene->geometry.begin(), scene->geometry.end(), [&](Geometry *geom) {
-    if (progress.get_cancel()) {
-      return;
-    }
-
-    if (!(geom->is_modified() && geom->is_mesh())) {
-      return;
-    }
-
-    Mesh *mesh = static_cast<Mesh *>(geom);
+  auto update_mesh_prep = [&](Mesh *mesh) {
     /* Apply generated attribute if needed or remove if not needed */
     mesh->update_generated(scene);
 
@@ -963,15 +1022,82 @@ void GeometryManager::device_update(Device *device,
         subd_params.camera = dicing_camera;
       }
 
-      mesh->tessellate(subd_params);
+      /* BEVEL: BV-DISP begin */
+      if (bevel_enabled && bevel_disp_mesh_wants_auto_subd(mesh, true)) {
+        const auto prepared_it = bevel_disp_prepared.find(mesh);
+        if (prepared_it != bevel_disp_prepared.end()) {
+          const BevelDispPreparedMeshSubd &prep = prepared_it->second;
+          subd_params.dicing_rate = prep.dicing_rate;
+          subd_params.max_level = prep.max_level;
+          if (!prep.use_camera) {
+            subd_params.camera = nullptr;
+          }
+          bevel_disp_register_mesh_split_config(mesh, prep.split_cfg);
+          mesh->tessellate(subd_params);
+          bevel_disp_unregister_mesh_split_config(mesh);
+        }
+        else {
+          BevelDispSplitConfig split_cfg;
+          bevel_disp_prepare_subd_params(
+              mesh, scene, dicing_camera, bevel_disp_total_budget_bytes, subd_params, split_cfg);
+          bevel_disp_register_mesh_split_config(mesh, split_cfg);
+          mesh->tessellate(subd_params);
+          bevel_disp_unregister_mesh_split_config(mesh);
+        }
+      }
+      else {
+        mesh->tessellate(subd_params);
+      }
+      /* BEVEL: BV-DISP end */
     }
 
     /* Apply tangents for generated and UVs (if any need them) or remove if not needed */
     mesh->update_tangents(scene, true);
-    if (!mesh->has_true_displacement()) {
+    /* BEVEL: BV-DISP begin */
+    if (!bevel_disp_geometry_has_true_displacement(mesh, bevel_enabled)) {
       mesh->update_tangents(scene, false);
     }
-  });
+    /* BEVEL: BV-DISP end */
+  };
+
+  if (bevel_enabled) {
+    /* BEVEL: BV-SYNC-OVERLAP begin */
+    /* LPT largest-mesh-first scheduling: build a local sorted list of dirty meshes descending by
+     * `num_triangles + num_subd_faces * 16` so heavy MikkTSpace/tessellation meshes start at t=0.
+     * NEVER mutate `scene->geometry` so `prim_offset` and Stock bit-identity stay preserved. */
+    std::vector<Mesh *> dirty_meshes;
+    dirty_meshes.reserve(scene->geometry.size());
+    for (Geometry *geom : scene->geometry) {
+      if (geom->is_modified() && geom->is_mesh()) {
+        dirty_meshes.push_back(static_cast<Mesh *>(geom));
+      }
+    }
+    if (dirty_meshes.size() > 1) {
+      dirty_meshes = bevel_lpt_order_descending(dirty_meshes, [](const Mesh *mesh) {
+        return bevel_lpt_mesh_weight(mesh->num_triangles(), mesh->get_num_subd_faces());
+      });
+    }
+    parallel_for_each(dirty_meshes.begin(), dirty_meshes.end(), [&](Mesh *mesh) {
+      if (progress.get_cancel()) {
+        return;
+      }
+      update_mesh_prep(mesh);
+    });
+    /* BEVEL: BV-SYNC-OVERLAP end */
+  }
+  else {
+    parallel_for_each(scene->geometry.begin(), scene->geometry.end(), [&](Geometry *geom) {
+      if (progress.get_cancel()) {
+        return;
+      }
+
+      if (!(geom->is_modified() && geom->is_mesh())) {
+        return;
+      }
+
+      update_mesh_prep(static_cast<Mesh *>(geom));
+    });
+  }
 
   if (progress.get_cancel()) {
     return;
@@ -1038,7 +1164,11 @@ void GeometryManager::device_update(Device *device,
         scene->update_stats->geometry.times.add_entry({"device_update (attributes)", time});
       }
     });
-    device_update_attributes(device, dscene, scene, progress);
+    /* BEVEL: BV-PREP-FAST begin */
+    /* Skip geom-compact scanning & encoding on the temporary pre-displacement upload; the final
+     * post-BVH upload packs eligible UVs and tangents once displacement settles. */
+    device_update_attributes(device, dscene, scene, progress, /*allow_geom_compact=*/false);
+    /* BEVEL: BV-PREP-FAST end */
     if (progress.get_cancel()) {
       return;
     }
@@ -1127,27 +1257,152 @@ void GeometryManager::device_update(Device *device,
       }
     });
 
-    size_t i = 0;
-    size_t num_bvh = 0;
-    for (Geometry *geom : scene->geometry) {
-      if (geom->is_modified() || geom->need_update_bvh_for_offset) {
-        need_update_scene_bvh = true;
-
-        if (geom->need_build_bvh(bvh_layout)) {
-          i++;
-          num_bvh++;
+    /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+    bool bevel_batched_done = false;
+    if (bevel_enabled &&
+        (bvh_layout == BVH_LAYOUT_OPTIX || bvh_layout == BVH_LAYOUT_MULTI_OPTIX ||
+         bvh_layout == BVH_LAYOUT_MULTI_OPTIX_EMBREE))
+    {
+      vector<Geometry *> dirty_geoms;
+      for (Geometry *geom : scene->geometry) {
+        if (geom->is_modified() || geom->need_update_bvh_for_offset) {
+          need_update_scene_bvh = true;
+          dirty_geoms.push_back(geom);
         }
+      }
 
-        /* Note the use of #bvh_task_pool_, see its definition for details. */
-        bvh_task_pool_.push([geom, device, dscene, scene, &progress, i, &num_bvh] {
-          geom->compute_bvh(device, dscene, &scene->params, &progress, i, num_bvh);
-        });
+      if (dirty_geoms.size() > 1) {
+        /* Compute geometry bounds in parallel before batched BVH construction. */
+        parallel_for(blocked_range<size_t>(0, dirty_geoms.size()),
+                     [&](const blocked_range<size_t> &r) {
+                       for (size_t idx = r.begin(); idx != r.end(); ++idx) {
+                         if (progress.get_cancel()) {
+                           return;
+                         }
+                         dirty_geoms[idx]->compute_bounds();
+                       }
+                     });
+
+        if (!progress.get_cancel()) {
+          /* Keep dummy Object instances alive for the duration of the batched build,
+           * matching Geometry::compute_bvh(). */
+          vector<unique_ptr<Object>> dummy_objects;
+          vector<BVH *> batch_bvhs;
+          vector<bool> batch_refits;
+          vector<Geometry *> newly_created_bvhs;
+          dummy_objects.reserve(dirty_geoms.size());
+          batch_bvhs.reserve(dirty_geoms.size());
+          batch_refits.reserve(dirty_geoms.size());
+          newly_created_bvhs.reserve(dirty_geoms.size());
+
+          BVHParams bparams;
+          bparams.use_spatial_split = scene->params.use_bvh_spatial_split;
+          bparams.use_compact_structure = scene->params.use_bvh_compact_structure;
+          bparams.bvh_layout = bvh_layout;
+          bparams.use_unaligned_nodes = dscene->data.bvh.have_curves &&
+                                        scene->params.use_bvh_unaligned_nodes;
+          bparams.num_motion_triangle_steps = scene->params.num_bvh_time_steps;
+          bparams.num_motion_curve_steps = scene->params.num_bvh_time_steps;
+          bparams.num_motion_point_steps = scene->params.num_bvh_time_steps;
+          bparams.bvh_type = scene->params.bvh_type;
+          bparams.curve_subdivisions = scene->params.curve_subdivisions();
+
+          for (Geometry *geom : dirty_geoms) {
+            if (!geom->need_build_bvh(bvh_layout)) {
+              continue;
+            }
+
+            dummy_objects.push_back(make_unique<Object>());
+            Object &object = *dummy_objects.back();
+            object.set_is_shadow_catcher(true);
+            object.set_visibility(PATH_RAY_VISIBILITY_OBJECT_ALL);
+            object.set_geometry(geom);
+
+            vector<Geometry *> geometry;
+            geometry.push_back(geom);
+            vector<Object *> objects;
+            objects.push_back(&object);
+
+            if (geom->bvh && !geom->need_update_rebuild &&
+                scene->params.bvh_type == BVH_TYPE_DYNAMIC)
+            {
+              geom->bvh->replace_geometry(geometry, objects);
+              batch_bvhs.push_back(geom->bvh.get());
+              batch_refits.push_back(true);
+            }
+            else {
+              geom->bvh = BVH::create(bparams, geometry, objects, device);
+              newly_created_bvhs.push_back(geom);
+              batch_bvhs.push_back(geom->bvh.get());
+              batch_refits.push_back(false);
+            }
+          }
+
+          if (batch_bvhs.size() > 1) {
+            progress.set_status("Updating Geometry BVHs",
+                                string_printf("Building %u BVHs", (uint)batch_bvhs.size()));
+            try {
+              bevel_batched_done = device->bevel_build_bvh_batch(
+                  batch_bvhs, batch_refits, progress);
+            }
+            catch (const std::bad_alloc &) {
+              progress.set_error("Out of memory");
+              bevel_batched_done = true;
+            }
+
+            if (bevel_batched_done) {
+              if (!progress.get_cancel()) {
+                for (Geometry *geom : dirty_geoms) {
+                  geom->need_update_rebuild = false;
+                  geom->need_update_bvh_for_offset = false;
+                }
+              }
+              else {
+                /* Do not leave unbuilt BVH shells marked clean if cancelled mid-batch. */
+                for (Geometry *geom : newly_created_bvhs) {
+                  if (geom->bvh) {
+                    geom->need_update_rebuild = true;
+                  }
+                }
+              }
+            }
+          }
+
+          if (!bevel_batched_done) {
+            /* Restore unbuilt BVH shells before falling back to stock per-geometry compute_bvh,
+             * so BVH_TYPE_DYNAMIC does not mistake an unbuilt shell for a refittable BVH. */
+            for (Geometry *geom : newly_created_bvhs) {
+              geom->bvh.reset();
+            }
+          }
+        }
       }
     }
+    /* BEVEL: BV-OPTIX-ASYNC-BVH end */
 
-    TaskPool::Summary summary;
-    bvh_task_pool_.wait_work(&summary);
-    LOG_DEBUG << "Objects BVH build pool statistics:\n" << summary.full_report();
+    if (!bevel_batched_done) {
+      size_t i = 0;
+      size_t num_bvh = 0;
+      for (Geometry *geom : scene->geometry) {
+        if (geom->is_modified() || geom->need_update_bvh_for_offset) {
+          need_update_scene_bvh = true;
+
+          if (geom->need_build_bvh(bvh_layout)) {
+            i++;
+            num_bvh++;
+          }
+
+          /* Note the use of #bvh_task_pool_, see its definition for details. */
+          bvh_task_pool_.push([geom, device, dscene, scene, &progress, i, &num_bvh] {
+            geom->compute_bvh(device, dscene, &scene->params, &progress, i, num_bvh);
+          });
+        }
+      }
+
+      TaskPool::Summary summary;
+      bvh_task_pool_.wait_work(&summary);
+      LOG_DEBUG << "Objects BVH build pool statistics:\n" << summary.full_report();
+    }
   }
 
   for (Shader *shader : scene->shaders) {
@@ -1204,7 +1459,9 @@ void GeometryManager::device_update(Device *device,
         scene->update_stats->geometry.times.add_entry({"device_update (attributes)", time});
       }
     });
-    device_update_attributes(device, dscene, scene, progress);
+    /* BEVEL: BV-PREP-FAST begin */
+    device_update_attributes(device, dscene, scene, progress, /*allow_geom_compact=*/true);
+    /* BEVEL: BV-PREP-FAST end */
     if (progress.get_cancel()) {
       return;
     }
@@ -1291,6 +1548,12 @@ void GeometryManager::device_free(Device *device, DeviceScene *dscene, bool forc
   dscene->attributes_normal.free_if_need_realloc(force_free);
   dscene->attributes_quaternion.free_if_need_realloc(force_free);
   dscene->attributes_spherical_harmonics_rest.free_if_need_realloc(force_free);
+
+  /* BEVEL: Phase 5B begin */
+  if (force_free) {
+    bevel_geom_compact_last_ = false;
+  }
+  /* BEVEL: Phase 5B end */
 
   /* Signal for shaders like displacement not to do ray tracing. */
   dscene->data.bvh.bvh_layout = BVH_LAYOUT_NONE;

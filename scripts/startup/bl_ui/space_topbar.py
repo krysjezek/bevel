@@ -111,10 +111,14 @@ class TOPBAR_MT_editor_menus(Menu):
         layout = self.layout
 
         # Allow calling this menu directly (this might not be a header area).
+        # BEVEL: F0 begin
+        # Note: icon='BLENDER' renders Bevel's self-authored Bevel Prism SVG
+        # (`release/datafiles/icons_svg/blender.svg`).
         if getattr(context.area, "show_menus", False):
             layout.menu("TOPBAR_MT_blender", text="", icon='BLENDER')
         else:
-            layout.menu("TOPBAR_MT_blender", text="Blender")
+            layout.menu("TOPBAR_MT_blender", text="Bevel")
+        # BEVEL: F0 end
 
         layout.menu("TOPBAR_MT_file")
         layout.menu("TOPBAR_MT_edit")
@@ -129,7 +133,9 @@ class TOPBAR_MT_editor_menus(Menu):
 
 
 class TOPBAR_MT_blender(Menu):
-    bl_label = "Blender"
+    # BEVEL: F0 begin
+    bl_label = "Bevel"
+    # BEVEL: F0 end
 
     def draw(self, _context):
         layout = self.layout
@@ -713,10 +719,10 @@ class TOPBAR_MT_help(Menu):
 
         show_developer = context.preferences.view.show_developer_ui
 
-        layout.operator("wm.url_open_preset", text="Manual", icon='URL').type = 'MANUAL'
-        layout.operator("wm.url_open", text="Support").url = "https://www.blender.org/support"
-        layout.operator("wm.url_open", text="User Communities").url = "https://www.blender.org/community/"
-        layout.operator("wm.url_open", text="Get Involved").url = "https://www.blender.org/get-involved/"
+        # BEVEL: F0 begin
+        layout.operator("wm.url_open_preset", text="Documentation", icon='URL').type = 'MANUAL'
+        layout.operator("wm.url_open", text="Support & Issues").url = "https://github.com/usebevel/bevel/issues"
+        layout.operator("wm.url_open", text="Bevel on GitHub").url = "https://github.com/usebevel/bevel"
         layout.operator("wm.url_open_preset", text="Release Notes").type = 'RELEASE_NOTES'
 
         layout.separator()
@@ -724,12 +730,12 @@ class TOPBAR_MT_help(Menu):
         if show_developer:
             layout.operator(
                 "wm.url_open",
-                text="Developer Documentation",
+                text="Bevel Source Repository",
                 icon='URL',
-            ).url = "https://developer.blender.org/docs/"
-            layout.operator("wm.url_open", text="Developer Community").url = "https://devtalk.blender.org"
+            ).url = "https://github.com/usebevel/bevel"
             layout.operator("wm.url_open_preset", text="Python API Reference").type = 'API'
             layout.operator("wm.operator_cheat_sheet", icon='TEXT')
+        # BEVEL: F0 end
 
         layout.separator()
 

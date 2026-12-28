@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "device/cpu/kernel.h"
 
 #include "integrator/pass_accessor.h"
@@ -16,6 +18,22 @@ struct KernelFilmConvert;
 class PassAccessorCPU : public PassAccessor {
  public:
   using PassAccessor::PassAccessor;
+
+  /* BEVEL: BV-PASS-FAST begin */
+  struct BatchedPass {
+    PassAccessInfo pass_access_info;
+    float exposure = 1.0f;
+    int num_samples = 0;
+    Destination destination;
+  };
+
+  /* Extract multiple float passes from the same `render_buffers` in a single L2-cache-tiled
+   * `parallel_for` sweep, calling the exact same `CPUKernels::FilmConvertFunction` as
+   * `get_render_tile_pixels()` for bit-for-bit identical output (`max_abs == 0.0`). */
+  static bool bevel_get_render_tile_passes_batched(const RenderBuffers *render_buffers,
+                                                   const BufferParams &buffer_params,
+                                                   std::span<const BatchedPass> passes);
+  /* BEVEL: BV-PASS-FAST end */
 
  protected:
   inline void run_get_pass_kernel_processor_float(

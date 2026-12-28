@@ -2,12 +2,31 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <algorithm>
+#include <atomic>
+#include <cfloat>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
 #include "integrator/path_trace.h"
 
 #include "device/cpu/device.h"
 #include "device/device.h"
+/* BEVEL: BV-SMART-UPSCALE-GPU begin */
+#include "device/bevel_smart_upscale_gpu.h"
+/* BEVEL: BV-SMART-UPSCALE-GPU end */
 
+/* BEVEL: BV-OPTIX-UPSCALE2X begin */
+#include "integrator/bevel_upscale2x_sharpen.h"
+/* BEVEL: BV-OPTIX-UPSCALE2X end */
+/* BEVEL: BV-DN05 begin */
+#include "integrator/bevel_metalfx_config.h"
+/* BEVEL: BV-DN05 end */
 #include "integrator/pass_accessor.h"
+/* BEVEL: BV-PASS-FAST begin */
+#include "integrator/pass_accessor_cpu.h"
+/* BEVEL: BV-PASS-FAST end */
 #include "integrator/path_trace_display.h"
 #include "integrator/path_trace_tile.h"
 #include "integrator/render_scheduler.h"
@@ -120,12 +139,35 @@ bool PathTrace::ready_to_reset()
 
 void PathTrace::reset(const BufferParams &full_params,
                       const BufferParams &big_tile_params,
-                      const bool reset_rendering)
+                      const bool reset_rendering,
+                      const bool camera_only_reset)
 {
   if (big_tile_params_.modified(big_tile_params)) {
     big_tile_params_ = big_tile_params;
     render_state_.need_reset_params = true;
+    /* BEVEL: BV-MG01 begin */
+    bevel_row_activity_state_.reset();
+    /* BEVEL: BV-MG01 end */
+    /* BEVEL: BV-DN05 begin */
+    ++bevel_metalfx_reset_gen_;
+    /* BEVEL: BV-DN05 end */
   }
+
+  /* BEVEL: BV-MG01 begin */
+  if (reset_rendering) {
+    bevel_row_activity_state_.reset();
+    for (WorkBalanceInfo &info : work_balance_infos_) {
+      info.active_pixels = 0;
+      info.prev_active_pixels = 0;
+      info.has_active_pixels = false;
+    }
+    /* BEVEL: BV-DN05 begin */
+    if (!camera_only_reset) {
+      ++bevel_metalfx_reset_gen_;
+    }
+    /* BEVEL: BV-DN05 end */
+  }
+  /* BEVEL: BV-MG01 end */
 
   full_params_ = full_params;
 
@@ -152,7 +194,21 @@ void PathTrace::device_free()
     path_trace_work->get_render_buffers()->reset(empty_params);
   }
   render_state_.need_reset_params = true;
+  /* BEVEL: BV-MG01 begin */
+  bevel_row_activity_state_.reset();
+  /* BEVEL: BV-MG01 end */
+  /* BEVEL: BV-DN05 begin */
+  ++bevel_metalfx_reset_gen_;
+  /* BEVEL: BV-DN05 end */
 }
+
+/* BEVEL: BV-MG01 begin */
+void PathTrace::set_bevel_multi_work_steal(const bool enabled)
+{
+  bevel_multi_work_steal_ = enabled;
+  render_scheduler_.set_bevel_multi_work_steal(enabled);
+}
+/* BEVEL: BV-MG01 end */
 
 void PathTrace::set_progress(Progress *progress)
 {
@@ -413,7 +469,22 @@ void PathTrace::update_effective_work_buffer_params(const RenderWork &render_wor
 
     path_trace_works_[i]->set_effective_buffer_params(
         scaled_big_tile_params, slice_params, denoised_big_tile_params, denoised_slice_params);
+
+    /* BEVEL: BV-MG01 begin */
+    if (i < int(work_balance_infos_.size())) {
+      work_balance_infos_[i].total_pixels = uint64_t(max(0, slice_params.window_width)) *
+                                            uint64_t(max(0, slice_params.window_height));
+    }
+    /* BEVEL: BV-MG01 end */
   }
+
+  /* BEVEL: BV-MG01 begin */
+  if (render_state_.effective_big_tile_params.window_height !=
+      scaled_big_tile_params.window_height)
+  {
+    bevel_row_activity_state_.reset();
+  }
+  /* BEVEL: BV-MG01 end */
 
   render_state_.effective_big_tile_params = scaled_big_tile_params;
   render_state_.effective_denoised_big_tile_params = denoised_big_tile_params;
@@ -426,12 +497,19 @@ void PathTrace::update_work_buffer_params_if_needed(const RenderWork &render_wor
   }
 
   if (render_state_.need_reset_params ||
-      render_state_.resolution_divider != render_work.resolution_divider)
+      render_state_.resolution_divider != render_work.resolution_divider
+      /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+      || render_state_.denoised_resolution_divider != render_work.denoised_resolution_divider
+      /* BEVEL: BV-OPTIX-UPSCALE2X end */
+  )
   {
     update_effective_work_buffer_params(render_work);
   }
 
   render_state_.resolution_divider = render_work.resolution_divider;
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  render_state_.denoised_resolution_divider = render_work.denoised_resolution_divider;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
   render_state_.need_reset_params = false;
 }
 
@@ -441,6 +519,15 @@ void PathTrace::init_render_buffers(const RenderWork &render_work)
 
   /* Handle initialization scheduled by the render scheduler. */
   if (render_work.init_render_buffers) {
+    /* BEVEL: BV-MG01 begin */
+    bevel_row_activity_state_.reset();
+    for (WorkBalanceInfo &info : work_balance_infos_) {
+      info.active_pixels = 0;
+      info.prev_active_pixels = 0;
+      info.has_active_pixels = false;
+    }
+    /* BEVEL: BV-MG01 end */
+
     parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
       path_trace_work->zero_render_buffers();
     });
@@ -508,6 +595,10 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
   }
 
   bool did_reschedule_on_idle = false;
+  /* BEVEL: BV-MG01 begin */
+  const int num_works = int(path_trace_works_.size());
+  uint last_num_active_pixels = 0;
+  /* BEVEL: BV-MG01 end */
 
   while (true) {
     LOG_DEBUG << "Will filter adaptive stopping buffer, threshold "
@@ -519,14 +610,29 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
     const double start_time = time_dt();
 
     uint num_active_pixels = 0;
-    parallel_for_each(path_trace_works_, [&](unique_ptr<PathTraceWork> &path_trace_work) {
+    parallel_for(0, num_works, [&](const int i) {
       const uint num_active_pixels_in_work =
-          path_trace_work->adaptive_sampling_converge_filter_count_active(
+          path_trace_works_[i]->adaptive_sampling_converge_filter_count_active(
               render_work.adaptive_sampling.threshold, render_work.adaptive_sampling.reset);
       if (num_active_pixels_in_work) {
         atomic_add_and_fetch_u(&num_active_pixels, num_active_pixels_in_work);
       }
+      /* BEVEL: BV-MG01 begin */
+      if (i < int(work_balance_infos_.size())) {
+        WorkBalanceInfo &info = work_balance_infos_[i];
+        if (!did_reschedule_on_idle && !render_work.adaptive_sampling.reset) {
+          info.prev_active_pixels = info.has_active_pixels ? info.active_pixels :
+                                                             info.total_pixels;
+        }
+        info.active_pixels = uint64_t(num_active_pixels_in_work);
+        info.has_active_pixels = true;
+      }
+      /* BEVEL: BV-MG01 end */
     });
+
+    /* BEVEL: BV-MG01 begin */
+    last_num_active_pixels = num_active_pixels;
+    /* BEVEL: BV-MG01 end */
 
     render_scheduler_.report_adaptive_filter_time(
         render_work, time_dt() - start_time, is_cancel_requested());
@@ -558,12 +664,24 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
       break;
     }
   }
+
+  /* BEVEL: BV-MG01 begin */
+  if (bevel_multi_work_steal_ && num_works > 1 && last_num_active_pixels > 0) {
+    const BevelWorkStealConfig cfg;
+    if (bevel_work_steal_should_rebalance(work_balance_infos_, cfg)) {
+      render_scheduler_.request_immediate_rebalance();
+    }
+  }
+  /* BEVEL: BV-MG01 end */
 }
 
 void PathTrace::set_denoiser_params(const DenoiseParams &params)
 {
   if (!params.use) {
     denoiser_.reset();
+    /* BEVEL: BV-PASS-FAST begin */
+    Denoiser::bevel_clear_oidn_gpu_persistent_cache(false);
+    /* BEVEL: BV-PASS-FAST end */
     render_scheduler_.set_denoiser_params(params);
     return;
   }
@@ -585,7 +703,11 @@ void PathTrace::set_denoiser_params(const DenoiseParams &params)
     const bool is_cpu_denoising = old_denoiser_params.type == DENOISER_OPENIMAGEDENOISE &&
                                   old_denoiser_params.use_gpu == false;
     const bool always_gpu_denoising = effective_denoise_params.type == DENOISER_DLSS ||
-                                      effective_denoise_params.type == DENOISER_OPTIX;
+                                      effective_denoise_params.type == DENOISER_OPTIX
+                                      /* BEVEL: BV-DN05 begin */
+                                      || effective_denoise_params.type == DENOISER_METALFX
+                                      /* BEVEL: BV-DN05 end */
+                                      ;
     const bool requested_gpu_denoising = always_gpu_denoising ||
                                          (effective_denoise_params.type ==
                                               DENOISER_OPENIMAGEDENOISE &&
@@ -626,6 +748,13 @@ void PathTrace::set_denoiser_params(const DenoiseParams &params)
        * navigation as quickly as possible, but allow to run denoiser after user hit Escape key
        * while doing offline rendering. */
       denoiser_->is_cancelled_cb = [this]() { return render_cancel_.is_requested; };
+      /* BEVEL: BV-B9-1 begin */
+      /* Diagnostics only: stock creates one denoiser per session and denoiser type. */
+      bevel_denoiser_create_count_++;
+      LOG_INFO << "Bevel: denoiser created (#" << bevel_denoiser_create_count_ << ")";
+      /* A new denoiser (or type): its scratch is measured again at its first denoise. */
+      bevel_denoiser_scratch_state_.on_denoiser_created();
+      /* BEVEL: BV-B9-1 end */
     }
   }
 
@@ -698,18 +827,571 @@ void PathTrace::denoise(const RenderWork &render_work)
     buffer_to_denoise = path_trace_works_.front()->get_render_buffers();
   }
 
+  /* BEVEL: BV-B9-1 begin */
+  const BevelDenoiserScratchProbe bevel_scratch_probe(*this);
+  /* BEVEL: BV-B9-1 end */
+
+  /* BEVEL: BV-SMART-UPSCALE begin */
+  const bool has_shadow_catcher_pass =
+      (render_state_.effective_denoised_big_tile_params.get_pass_offset(
+           PASS_SHADOW_CATCHER_MATTE) != PASS_UNUSED) ||
+      (render_state_.effective_denoised_big_tile_params.get_pass_offset(PASS_SHADOW_CATCHER) !=
+       PASS_UNUSED) ||
+      (device_scene_ != nullptr && device_scene_->data.integrator.has_shadow_catcher);
+  const bool is_oidn_host_upscale =
+      !has_shadow_catcher_pass &&
+      (denoiser_->get_params().type == DENOISER_OPENIMAGEDENOISE) &&
+      (render_state_.effective_big_tile_params.width !=
+           render_state_.effective_denoised_big_tile_params.width ||
+       render_state_.effective_big_tile_params.height !=
+           render_state_.effective_denoised_big_tile_params.height);
+
+  /* OIDN (both CPU and GPU) denoises at low_params 1:1; host TBB Stage 1 then upscales RGB +
+   * transparency cleanly to full-res `effective_denoised_big_tile_params`. */
+  const BufferParams &denoiser_out_params =
+      is_oidn_host_upscale ? render_state_.effective_big_tile_params :
+                             render_state_.effective_denoised_big_tile_params;
+  /* BEVEL: BV-SMART-UPSCALE end */
+
+  /* BEVEL: BV-DN05 begin */
+  if (denoiser_->get_params().type == DENOISER_METALFX && device_scene_ != nullptr) {
+    const KernelCamera &kcam = device_scene_->data.cam;
+    BevelMetalFXCameraState cam_state;
+    cam_state.worldtocam = kcam.worldtocamera;
+    cam_state.camtondc = kcam.worldtondc * kcam.cameratoworld;
+    cam_state.type = static_cast<CameraType>(kcam.type);
+    cam_state.nearclip = kcam.nearclip;
+    cam_state.farclip = (kcam.cliplength == FLT_MAX) ? FLT_MAX :
+                                                       (kcam.nearclip + kcam.cliplength);
+    cam_state.full_width = render_state_.effective_big_tile_params.full_width;
+    cam_state.full_height = render_state_.effective_big_tile_params.full_height;
+    cam_state.reset_generation = bevel_metalfx_reset_gen_;
+    denoiser_->bevel_set_temporal_camera(cam_state);
+  }
+  /* BEVEL: BV-DN05 end */
+
   if (denoiser_->denoise_buffer(render_state_.effective_big_tile_params,
-                                render_state_.effective_denoised_big_tile_params,
+                                denoiser_out_params,
                                 buffer_to_denoise,
                                 get_num_samples_in_buffer(),
                                 allow_inplace_modification,
                                 device_scene_->data.integrator.pixel_jitter))
   {
     render_state_.has_denoised_result = true;
+
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-SMART-UPSCALE-GPU begin */
+    if (!has_shadow_catcher_pass && bevel_has_upscaled_result()) {
+      const bool run_sharpen = render_scheduler_.is_background() && bevel_upscale2x_sharpen_ &&
+                               !bevel_upscale2x_sharpen_disabled_by_env() &&
+                               (!progress_ || !progress_->get_cancel()) &&
+                               !render_cancel_.is_requested;
+      if (is_oidn_host_upscale || run_sharpen) {
+        bevel_apply_upscale2x_sharpen(buffer_to_denoise,
+                                      render_state_.effective_big_tile_params,
+                                      render_state_.effective_denoised_big_tile_params,
+                                      get_num_samples_in_buffer(),
+                                      is_oidn_host_upscale,
+                                      run_sharpen,
+                                      render_scheduler_.get_effective_upscale_factor());
+      }
+    }
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-SMART-UPSCALE-GPU end */
   }
 
   render_scheduler_.report_denoise_time(render_work, time_dt() - start_time);
 }
+
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+void PathTrace::bevel_apply_upscale2x_sharpen(RenderBuffers *buffer_to_denoise,
+                                              const BufferParams &low_params,
+                                              const BufferParams &denoised_params,
+                                              const int num_samples,
+                                              const bool is_oidn_host_upscale,
+                                              const bool run_sharpen,
+                                              const float upscale_factor)
+{
+  if (buffer_to_denoise == nullptr) {
+    return;
+  }
+
+  /* Shadow catcher compositing passes cannot be upscaled/sharpened in place. */
+  if (denoised_params.get_pass_offset(PASS_SHADOW_CATCHER_MATTE) != PASS_UNUSED ||
+      denoised_params.get_pass_offset(PASS_SHADOW_CATCHER) != PASS_UNUSED ||
+      (device_scene_ != nullptr && device_scene_->data.integrator.has_shadow_catcher))
+  {
+    return;
+  }
+
+  const int width = denoised_params.width;
+  const int height = denoised_params.height;
+  const int low_w = low_params.width;
+  const int low_h = low_params.height;
+  if (is_oidn_host_upscale) {
+    if (low_w < 4 || low_h < 4 || width <= low_w || height <= low_h) {
+      return;
+    }
+  }
+  else {
+    if (width < 4 || height < 4 || low_w * 2 != width || low_h * 2 != height) {
+      return;
+    }
+  }
+
+  const int pass_combined_denoised = denoised_params.get_pass_offset(PASS_COMBINED,
+                                                                     PassMode::DENOISED);
+  if (pass_combined_denoised == PASS_UNUSED ||
+      pass_combined_denoised + 3 >= denoised_params.pass_stride)
+  {
+    return;
+  }
+
+  const int64_t base_index = int64_t(denoised_params.offset) + denoised_params.full_x +
+                             int64_t(denoised_params.full_y) * denoised_params.stride;
+  const int64_t last_pixel_end = (base_index + int64_t(height - 1) * denoised_params.stride +
+                                  width) *
+                                 denoised_params.pass_stride;
+  if (base_index < 0 || last_pixel_end > int64_t(buffer_to_denoise->buffer.size())) {
+    return;
+  }
+
+  const int64_t low_base_index = int64_t(low_params.offset) + low_params.full_x +
+                                 int64_t(low_params.full_y) * low_params.stride;
+  const int64_t low_last_pixel_end = (low_base_index + int64_t(low_h - 1) * low_params.stride +
+                                      low_w) *
+                                     low_params.pass_stride;
+  if (is_oidn_host_upscale &&
+      (low_base_index < 0 || low_last_pixel_end > int64_t(buffer_to_denoise->buffer.size()) ||
+       low_params.pass_stride != denoised_params.pass_stride))
+  {
+    return;
+  }
+
+  /* BEVEL: BV-SMART-UPSCALE-GPU begin */
+  /* Fast GPU-resident path (single CUDA/OptiX device): runs Anti-Ringed Lanczos-3 and (for F12)
+   * pure AMD FidelityFX FSR 1.0 RCAS sharpening entirely in VRAM with zero DtoH/HtoD roundtrips.
+   * Falls back transparently to host TBB on CPU/Metal/HIP/multi-GPU, OOM, or when
+   * `BEVEL_DISABLE_SMART_UPSCALE_GPU=1` is set. */
+  if (bevel_apply_upscale2x_sharpen_gpu(buffer_to_denoise,
+                                        low_params,
+                                        denoised_params,
+                                        num_samples,
+                                        is_oidn_host_upscale,
+                                        run_sharpen,
+                                        upscale_factor))
+  {
+    return;
+  }
+  /* BEVEL: BV-SMART-UPSCALE-GPU end */
+
+  PathTraceWork *denoised_owner_work = big_tile_denoise_work_ ?
+                                           big_tile_denoise_work_.get() :
+                                           (!path_trace_works_.empty() ?
+                                                path_trace_works_.front().get() :
+                                                nullptr);
+  if (denoised_owner_work == nullptr || !denoised_owner_work->copy_render_buffers_from_device()) {
+    return;
+  }
+
+  float *denoised_buf_data = buffer_to_denoise->buffer.data();
+  if (denoised_buf_data == nullptr) {
+    return;
+  }
+
+  const double sharpen_start_time = time_dt();
+
+  /* Output scaling expected by `PassAccessor` for upscaled `PASS_COMBINED` (Mode::DENOISED):
+   * - When `PASS_SAMPLE_COUNT` is absent, denoised combined stores `radiance * num_samples`.
+   * - When `PASS_SAMPLE_COUNT` is present (adaptive sampling), `use_sample_count` is disabled on
+   *   read so upscaled denoised combined must be stored unscaled (scale = 1.0f). */
+  const int pass_sample_count = denoised_params.get_pass_offset(PASS_SAMPLE_COUNT);
+  const float out_combined_scale = (pass_sample_count == PASS_UNUSED && num_samples > 0) ?
+                                       float(num_samples) :
+                                       1.0f;
+  const float inv_out_combined_scale = 1.0f / out_combined_scale;
+
+  const int64_t num_pixels = int64_t(width) * int64_t(height);
+  vector<float> dst_rgba;
+  vector<float> u2x_rgb(size_t(num_pixels) * 3, 0.0f);
+  double upscale_time = 0.0;
+
+  if (is_oidn_host_upscale) {
+    /* Stage 1 (Mandatory for OIDN host upscale): extract denoised RGBA (RGB + transparency) from
+     * `low_params` before writing full-res output in-place, and run HDR-safe Anti-Ringed
+     * Lanczos-3 upscaling to exact full resolution.
+     * Note: OIDN ran 1:1 on `low_params`, so when `PASS_SAMPLE_COUNT` is present each low-res
+     * pixel was multiplied by its own per-pixel sample count; divide it out here so Stage 1/2
+     * operate in true linear radiance and unit transparency. */
+    const double upscale_start = time_dt();
+    const int low_pass_sample_count = low_params.get_pass_offset(PASS_SAMPLE_COUNT);
+    const bool low_has_sample_count = (low_pass_sample_count != PASS_UNUSED &&
+                                       low_pass_sample_count < low_params.pass_stride);
+    const float fixed_inv_scale = (num_samples > 0) ? (1.0f / float(num_samples)) : 1.0f;
+
+    vector<float> src_rgba(size_t(low_w) * size_t(low_h) * 4, 0.0f);
+    parallel_for(0, low_h, [&](const int y) {
+      const float *row = denoised_buf_data +
+                         (low_base_index + int64_t(y) * low_params.stride) *
+                             low_params.pass_stride;
+      float *dst_row = src_rgba.data() + int64_t(y) * low_w * 4;
+      for (int x = 0; x < low_w; ++x) {
+        const float *px_base = row + int64_t(x) * low_params.pass_stride;
+        float inv_px_scale = fixed_inv_scale;
+        if (low_has_sample_count) {
+          uint32_t sc = 0;
+          std::memcpy(&sc, px_base + low_pass_sample_count, sizeof(sc));
+          inv_px_scale = (sc > 0U) ? (1.0f / float(sc)) : 0.0f;
+        }
+        const float *px = px_base + pass_combined_denoised;
+        dst_row[4 * x + 0] = px[0] * inv_px_scale;
+        dst_row[4 * x + 1] = px[1] * inv_px_scale;
+        dst_row[4 * x + 2] = px[2] * inv_px_scale;
+        const float transp = px[3] * inv_px_scale;
+        dst_row[4 * x + 3] = clamp(std::isfinite(transp) ? transp : 0.0f, 0.0f, 1.0f);
+      }
+    });
+
+    dst_rgba.resize(size_t(num_pixels) * 4, 0.0f);
+    bevel_upscale_lanczos3_rgba_hdr(src_rgba.data(),
+                                    low_w,
+                                    low_h,
+                                    dst_rgba.data(),
+                                    width,
+                                    height,
+                                    /*anti_ring=*/true,
+                                    low_params.full_x,
+                                    low_params.full_y,
+                                    low_params.full_width,
+                                    low_params.full_height,
+                                    denoised_params.full_x,
+                                    denoised_params.full_y,
+                                    denoised_params.full_width,
+                                    denoised_params.full_height,
+                                    denoised_params.use_transparent_background);
+
+    parallel_for(0, height, [&](const int y) {
+      const float *src_row = dst_rgba.data() + int64_t(y) * width * 4;
+      float *dst_row = u2x_rgb.data() + int64_t(y) * width * 3;
+      for (int x = 0; x < width; ++x) {
+        dst_row[3 * x + 0] = src_row[4 * x + 0];
+        dst_row[3 * x + 1] = src_row[4 * x + 1];
+        dst_row[3 * x + 2] = src_row[4 * x + 2];
+      }
+    });
+    upscale_time = time_dt() - upscale_start;
+  }
+  else {
+    parallel_for(0, height, [&](const int y) {
+      const float *row = denoised_buf_data +
+                         (base_index + int64_t(y) * denoised_params.stride) *
+                             denoised_params.pass_stride;
+      float *dst_row = u2x_rgb.data() + int64_t(y) * width * 3;
+      for (int x = 0; x < width; ++x) {
+        const float *px = row + int64_t(x) * denoised_params.pass_stride + pass_combined_denoised;
+        dst_row[3 * x + 0] = px[0] * inv_out_combined_scale;
+        dst_row[3 * x + 1] = px[1] * inv_out_combined_scale;
+        dst_row[3 * x + 2] = px[2] * inv_out_combined_scale;
+      }
+    });
+  }
+
+  const bool cancelled = render_cancel_.is_requested || (progress_ && progress_->get_cancel());
+  double filter_time = 0.0;
+  if (run_sharpen && !cancelled) {
+    const double filter_start = time_dt();
+    BevelUpscale2xSharpenParams sharpen_params = bevel_smart_upscale_default_params(
+        is_oidn_host_upscale, upscale_factor);
+    sharpen_params.exposure = (std::isfinite(denoised_params.exposure) &&
+                               denoised_params.exposure > 1e-6f) ?
+                                  denoised_params.exposure :
+                                  1.0f;
+
+    vector<float> alpha_buf;
+    if (denoised_params.use_transparent_background) {
+      alpha_buf.resize(size_t(num_pixels), 1.0f);
+      if (is_oidn_host_upscale) {
+        parallel_for(int64_t(0), num_pixels, [&](const int64_t i) {
+          const float transp = dst_rgba[4 * i + 3];
+          alpha_buf[size_t(i)] = 1.0f - clamp(std::isfinite(transp) ? transp : 0.0f, 0.0f, 1.0f);
+        });
+      }
+      else {
+        parallel_for(0, height, [&](const int y) {
+          const float *row = denoised_buf_data +
+                             (base_index + int64_t(y) * denoised_params.stride) *
+                                 denoised_params.pass_stride;
+          for (int x = 0; x < width; ++x) {
+            const float *px = row + int64_t(x) * denoised_params.pass_stride +
+                              pass_combined_denoised;
+            const float transp = px[3] * inv_out_combined_scale;
+            alpha_buf[size_t(int64_t(y) * width + x)] =
+                1.0f - clamp(std::isfinite(transp) ? transp : 0.0f, 0.0f, 1.0f);
+          }
+        });
+      }
+    }
+
+    bevel_upscale2x_sharpen_rgb(
+        u2x_rgb.data(), width, height, sharpen_params, alpha_buf.empty() ? nullptr : alpha_buf.data());
+    filter_time = time_dt() - filter_start;
+  }
+
+  /* Write final linear RGB (and upscaled transparency for OIDN host upscale) back into
+   * `PASS_COMBINED` (Mode::DENOISED), preserving all other passes verbatim. */
+  parallel_for(0, height, [&](const int y) {
+    float *row = denoised_buf_data +
+                 (base_index + int64_t(y) * denoised_params.stride) * denoised_params.pass_stride;
+    const float *src_row = u2x_rgb.data() + int64_t(y) * width * 3;
+    const float *rgba_row = is_oidn_host_upscale ? (dst_rgba.data() + int64_t(y) * width * 4) :
+                                                   nullptr;
+    for (int x = 0; x < width; ++x) {
+      float *px = row + int64_t(x) * denoised_params.pass_stride + pass_combined_denoised;
+      px[0] = src_row[3 * x + 0] * out_combined_scale;
+      px[1] = src_row[3 * x + 1] * out_combined_scale;
+      px[2] = src_row[3 * x + 2] * out_combined_scale;
+      if (rgba_row != nullptr) {
+        const float transp = rgba_row[4 * x + 3];
+        px[3] = clamp(std::isfinite(transp) ? transp : 0.0f, 0.0f, 1.0f) * out_combined_scale;
+      }
+    }
+  });
+
+  denoised_owner_work->copy_render_buffers_to_device();
+
+  if (is_oidn_host_upscale) {
+    LOG_INFO << "Bevel Smart Upscale (OIDN " << upscale_factor << "x, "
+             << (run_sharpen && !cancelled ? "lanczos3+rcas" : "lanczos3_only") << ", " << width
+             << "x" << height << "): upscale=" << (upscale_time * 1000.0)
+             << " ms, rcas=" << (filter_time * 1000.0)
+             << " ms, total=" << ((time_dt() - sharpen_start_time) * 1000.0) << " ms";
+  }
+  else {
+    LOG_INFO << "Bevel OptiX UPSCALE2X sharpen (rcas, " << width << "x" << height
+             << "): rcas=" << (filter_time * 1000.0)
+             << " ms, total=" << ((time_dt() - sharpen_start_time) * 1000.0) << " ms";
+  }
+}
+
+/* BEVEL: BV-SMART-UPSCALE-GPU begin */
+bool PathTrace::bevel_apply_upscale2x_sharpen_gpu(RenderBuffers *buffer_to_denoise,
+                                                  const BufferParams &low_params,
+                                                  const BufferParams &denoised_params,
+                                                  const int num_samples,
+                                                  const bool is_oidn_host_upscale,
+                                                  const bool run_sharpen,
+                                                  const float upscale_factor)
+{
+  if (buffer_to_denoise == nullptr || path_trace_works_.size() != 1) {
+    return false;
+  }
+
+  /* Shadow catcher compositing passes cannot be upscaled/sharpened in place. */
+  if (denoised_params.get_pass_offset(PASS_SHADOW_CATCHER_MATTE) != PASS_UNUSED ||
+      denoised_params.get_pass_offset(PASS_SHADOW_CATCHER) != PASS_UNUSED ||
+      (device_scene_ != nullptr && device_scene_->data.integrator.has_shadow_catcher))
+  {
+    return false;
+  }
+
+  PathTraceWork *work = path_trace_works_.front().get();
+  PathTraceWork *denoised_owner_work = big_tile_denoise_work_ ? big_tile_denoise_work_.get() :
+                                                                work;
+  if (work == nullptr || denoised_owner_work == nullptr) {
+    return false;
+  }
+
+  Device *gpu_dev = work->get_device();
+  if (gpu_dev == nullptr || denoised_owner_work->get_device() != gpu_dev ||
+      !gpu_dev->bevel_smart_upscale_gpu_supported())
+  {
+    return false;
+  }
+
+  const device_ptr rb_ptr = buffer_to_denoise->buffer.device_pointer;
+  const size_t rb_bytes = buffer_to_denoise->buffer.memory_size();
+  if (rb_ptr == 0 || rb_bytes == 0) {
+    return false;
+  }
+
+  const int width = denoised_params.width;
+  const int height = denoised_params.height;
+  const int low_w = low_params.width;
+  const int low_h = low_params.height;
+
+  const int pass_combined_denoised = denoised_params.get_pass_offset(PASS_COMBINED,
+                                                                     PassMode::DENOISED);
+  const int64_t base_index = int64_t(denoised_params.offset) + denoised_params.full_x +
+                             int64_t(denoised_params.full_y) * denoised_params.stride;
+  const int64_t low_base_index = int64_t(low_params.offset) + low_params.full_x +
+                                 int64_t(low_params.full_y) * low_params.stride;
+
+  const int pass_sample_count = denoised_params.get_pass_offset(PASS_SAMPLE_COUNT);
+  const float out_combined_scale = (pass_sample_count == PASS_UNUSED && num_samples > 0) ?
+                                       float(num_samples) :
+                                       1.0f;
+  const float inv_out_combined_scale = 1.0f / out_combined_scale;
+
+  const int low_pass_sample_count = low_params.get_pass_offset(PASS_SAMPLE_COUNT);
+  const bool low_has_sample_count = (low_pass_sample_count != PASS_UNUSED &&
+                                     low_pass_sample_count < low_params.pass_stride);
+  const float low_fixed_inv_scale = (num_samples > 0) ? (1.0f / float(num_samples)) : 1.0f;
+
+  auto fill_oidn_lanczos_params = [&](const device_ptr src_rb,
+                                      const device_ptr dst_rgba,
+                                      const device_ptr out_rb,
+                                      const bool write_rb) {
+    BevelSmartUpscaleLanczosParams lp;
+    lp.low_render_buffer = src_rb;
+    lp.dst_rgba = dst_rgba;
+    lp.out_render_buffer = out_rb;
+    lp.low_w = low_w;
+    lp.low_h = low_h;
+    lp.low_stride = low_params.stride;
+    lp.low_pass_stride = low_params.pass_stride;
+    lp.low_base_index = low_base_index;
+    lp.low_window_x = low_params.window_x;
+    lp.low_window_y = low_params.window_y;
+    lp.low_window_width = low_params.window_width;
+    lp.low_window_height = low_params.window_height;
+    lp.low_full_x = low_params.full_x;
+    lp.low_full_y = low_params.full_y;
+    lp.low_full_width = low_params.full_width;
+    lp.low_full_height = low_params.full_height;
+    lp.low_pass_combined = pass_combined_denoised;
+    lp.low_pass_sample_count = low_has_sample_count ? low_pass_sample_count : -1;
+    lp.fallback_num_samples = num_samples;
+    lp.low_fallback_inv_scale = low_fixed_inv_scale;
+    lp.out_w = width;
+    lp.out_h = height;
+    lp.out_stride = denoised_params.stride;
+    lp.out_pass_stride = denoised_params.pass_stride;
+    lp.out_base_index = base_index;
+    lp.out_window_x = denoised_params.window_x;
+    lp.out_window_y = denoised_params.window_y;
+    lp.out_window_width = denoised_params.window_width;
+    lp.out_window_height = denoised_params.window_height;
+    lp.out_full_x = denoised_params.full_x;
+    lp.out_full_y = denoised_params.full_y;
+    lp.out_full_width = denoised_params.full_width;
+    lp.out_full_height = denoised_params.full_height;
+    lp.out_pass_combined = pass_combined_denoised;
+    lp.out_sample_scale = out_combined_scale;
+    lp.write_to_render_buffer = write_rb;
+    lp.anti_ring = true;
+    lp.premul_transparency = denoised_params.use_transparent_background;
+    lp.extract_only = false;
+    return lp;
+  };
+
+  const double gpu_start_time = time_dt();
+
+  BevelUpscale2xSharpenParams sharpen_params = bevel_smart_upscale_default_params(
+      is_oidn_host_upscale, upscale_factor);
+  sharpen_params.exposure = (std::isfinite(denoised_params.exposure) &&
+                             denoised_params.exposure > 1e-6f) ?
+                                denoised_params.exposure :
+                                1.0f;
+
+  /* Fast Stage-1-only path: interactive viewport OIDN Smart Upscale (`!run_sharpen`), sharpen
+   * disabled, or zero RCAS sharpness. Runs Lanczos-3 directly into `render_buffer` (< 1 ms on GPU,
+   * zero DtoH/HtoD). */
+  if (!run_sharpen || sharpen_params.rcas_sharpness <= 0.0f) {
+    if (!is_oidn_host_upscale) {
+      return true;
+    }
+    const BevelSmartUpscaleLanczosParams lp = fill_oidn_lanczos_params(
+        rb_ptr, /*dst_rgba=*/0, rb_ptr, /*write_rb=*/true);
+    if (!gpu_dev->bevel_smart_upscale_gpu_lanczos(lp)) {
+      return false;
+    }
+    const double elapsed = time_dt() - gpu_start_time;
+    LOG_INFO << "Bevel Smart Upscale (GPU): OIDN " << upscale_factor << "x lanczos3_only, "
+             << width << "x" << height << ", upscale=" << (elapsed * 1000.0)
+             << " ms, total=" << (elapsed * 1000.0) << " ms";
+    return true;
+  }
+
+  /* Allocate temporary full-res RGBA staging buffer via `cuMemAlloc` (never `generic_alloc`, so
+   * OOM falls back cleanly to host TBB with zero sticky device error). */
+  device_ptr u2x_rgba_gpu = gpu_dev->bevel_device_scratch_alloc(size_t(width) * size_t(height) *
+                                                                4 * sizeof(float));
+  const auto free_gpu_scratch = make_scoped_defer([&]() {
+    if (u2x_rgba_gpu != 0) {
+      gpu_dev->bevel_device_scratch_free(u2x_rgba_gpu);
+    }
+  });
+  if (u2x_rgba_gpu == 0) {
+    return false;
+  }
+
+  /* Stage 1: GPU Anti-Ringed Lanczos-3 (OIDN) or normalized RGBA extract (OptiX 2x) into
+   * `u2x_rgba_gpu`, leaving `rb_ptr` untouched so any failure falls back cleanly to host TBB. */
+  double upscale_time = 0.0;
+  {
+    const double upscale_start = time_dt();
+    if (is_oidn_host_upscale) {
+      const BevelSmartUpscaleLanczosParams lp = fill_oidn_lanczos_params(
+          rb_ptr, u2x_rgba_gpu, /*out_rb=*/0, /*write_rb=*/false);
+      if (!gpu_dev->bevel_smart_upscale_gpu_lanczos(lp)) {
+        return false;
+      }
+    }
+    else {
+      BevelSmartUpscaleLanczosParams lp;
+      lp.low_render_buffer = rb_ptr;
+      lp.dst_rgba = u2x_rgba_gpu;
+      lp.low_w = width;
+      lp.low_h = height;
+      lp.low_stride = denoised_params.stride;
+      lp.low_pass_stride = denoised_params.pass_stride;
+      lp.low_base_index = base_index;
+      lp.low_pass_combined = pass_combined_denoised;
+      lp.low_pass_sample_count = -1;
+      lp.fallback_num_samples = num_samples;
+      lp.low_fallback_inv_scale = inv_out_combined_scale;
+      lp.extract_only = true;
+      if (!gpu_dev->bevel_smart_upscale_gpu_lanczos(lp)) {
+        return false;
+      }
+    }
+    upscale_time = time_dt() - upscale_start;
+  }
+
+  /* Stage 2: Pure GPU AMD FidelityFX FSR 1.0 RCAS sharpening directly into `rb_ptr`. */
+  const double rcas_start = time_dt();
+  BevelSmartUpscaleRcasParams rp;
+  rp.u2x_rgba = u2x_rgba_gpu;
+  rp.out_render_buffer = rb_ptr;
+  rp.width = width;
+  rp.height = height;
+  rp.out_stride = denoised_params.stride;
+  rp.out_pass_stride = denoised_params.pass_stride;
+  rp.out_base_index = base_index;
+  rp.out_pass_combined = pass_combined_denoised;
+  rp.out_sample_scale = out_combined_scale;
+  rp.write_alpha = is_oidn_host_upscale;
+  rp.exposure = sharpen_params.exposure;
+  rp.rcas_sharpness = sharpen_params.rcas_sharpness;
+  rp.rcas_denoise = sharpen_params.rcas_denoise;
+  if (!gpu_dev->bevel_smart_upscale_gpu_rcas(rp)) {
+    return false;
+  }
+  const double rcas_time = time_dt() - rcas_start;
+
+  if (is_oidn_host_upscale) {
+    LOG_INFO << "Bevel Smart Upscale (GPU): OIDN " << upscale_factor << "x lanczos3+rcas, "
+             << width << "x" << height << ", upscale=" << (upscale_time * 1000.0)
+             << " ms, rcas=" << (rcas_time * 1000.0)
+             << " ms, total=" << ((time_dt() - gpu_start_time) * 1000.0) << " ms";
+  }
+  else {
+    LOG_INFO << "Bevel Smart Upscale (GPU): OptiX 2x rcas, " << width << "x" << height
+             << ", extract=" << (upscale_time * 1000.0) << " ms, rcas=" << (rcas_time * 1000.0)
+             << " ms, total=" << ((time_dt() - gpu_start_time) * 1000.0) << " ms";
+  }
+  return true;
+}
+/* BEVEL: BV-SMART-UPSCALE-GPU end */
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
 
 void PathTrace::denoise_volume_guiding_buffers(const RenderWork &render_work,
                                                const bool has_volume)
@@ -873,6 +1555,97 @@ void PathTrace::rebalance(const RenderWork &render_work)
                 << work_balance_infos_[i].time_spent;
     }
   }
+
+  /* BEVEL: BV-MG01 begin */
+  if (bevel_multi_work_steal_) {
+    const BevelWorkStealConfig cfg;
+    const BufferParams &effective_params = render_state_.effective_big_tile_params;
+    const bool has_adaptive_aux =
+        (effective_params.get_pass_offset(PASS_ADAPTIVE_AUX_BUFFER) != PASS_UNUSED);
+
+    RenderBuffers big_tile_cpu_buffers(cpu_device_.get());
+    bool have_cpu_copy = false;
+    vector<uint32_t> row_active;
+    const vector<uint32_t> *row_active_ptr = nullptr;
+
+    if (has_adaptive_aux && effective_params.window_height > 0 &&
+        effective_params.window_width > 0)
+    {
+      big_tile_cpu_buffers.reset(effective_params);
+      copy_to_render_buffers(&big_tile_cpu_buffers);
+      have_cpu_copy = true;
+
+      if (bevel_scan_active_rows(
+              big_tile_cpu_buffers.buffer.data(), big_tile_cpu_buffers.params, row_active))
+      {
+        row_active_ptr = &row_active;
+      }
+    }
+
+    const int scan_height = (row_active_ptr != nullptr) ?
+                                big_tile_cpu_buffers.params.window_height :
+                                big_tile_params_.window_height;
+
+    const bool did_rebalance = bevel_work_steal_compute_weights(
+        work_balance_infos_, row_active_ptr, scan_height, bevel_row_activity_state_, cfg);
+
+    if (LOG_IS_ON(LOG_LEVEL_DEBUG)) {
+      LOG_DEBUG << "Bevel work-steal calculated per-device weights for works:";
+      for (int i = 0; i < num_works; ++i) {
+        LOG_DEBUG << path_trace_works_[i]->get_device()->info.description << ": "
+                  << work_balance_infos_[i].weight;
+      }
+    }
+
+    if (!did_rebalance) {
+      LOG_DEBUG << "Bevel work-steal: balance did not change.";
+      render_scheduler_.report_rebalance_time(render_work, time_dt() - start_time, false);
+      return;
+    }
+
+    if (!have_cpu_copy) {
+      big_tile_cpu_buffers.reset(effective_params);
+      copy_to_render_buffers(&big_tile_cpu_buffers);
+    }
+
+    render_state_.need_reset_params = true;
+    update_work_buffer_params_if_needed(render_work);
+
+    if (row_active_ptr != nullptr) {
+      const int effective_h = big_tile_cpu_buffers.params.window_height;
+      const int full_h = big_tile_params_.window_height;
+      const int overscan = tile_manager_.get_tile_overscan();
+      const float denoised_div = render_work.denoised_resolution_divider;
+      const float res_div = (denoised_div > 0.0f) ?
+                                (render_work.resolution_divider / denoised_div) :
+                                1.0f;
+      const int scaled_overscan = int(overscan / res_div);
+      for (int i = 0; i < num_works; ++i) {
+        const BufferParams slice_p = slice_buffer_params(effective_params,
+                                                         render_work.resolution_divider,
+                                                         full_h,
+                                                         work_balance_infos_,
+                                                         i,
+                                                         scaled_overscan);
+        const int slice_y0 = (slice_p.full_y + slice_p.window_y) -
+                             (effective_params.full_y + effective_params.window_y);
+        const int slice_y1 = min(effective_h, slice_y0 + slice_p.window_height);
+        uint64_t band_act = 0;
+        for (int y = max(0, slice_y0); y < slice_y1; ++y) {
+          band_act += (*row_active_ptr)[size_t(y)];
+        }
+        work_balance_infos_[i].active_pixels = band_act;
+        work_balance_infos_[i].prev_active_pixels = band_act;
+        work_balance_infos_[i].has_active_pixels = true;
+      }
+    }
+
+    copy_from_render_buffers(&big_tile_cpu_buffers);
+
+    render_scheduler_.report_rebalance_time(render_work, time_dt() - start_time, true);
+    return;
+  }
+  /* BEVEL: BV-MG01 end */
 
   const bool did_rebalance = work_balance_do_rebalance(work_balance_infos_);
 
@@ -1105,6 +1878,83 @@ void PathTrace::copy_from_render_buffers(RenderBuffers *render_buffers)
                     });
 }
 
+/* BEVEL: BV-B3-5 begin */
+bool PathTrace::bevel_copy_final_buffers(RenderBuffers *dst)
+{
+  if (full_frame_state_.render_buffers) {
+    const RenderBuffers &src = *full_frame_state_.render_buffers;
+    dst->reset(src.params);
+    std::copy_n(src.buffer.data(), src.buffer.size(), dst->buffer.data());
+    return true;
+  }
+
+  if (path_trace_works_.empty()) {
+    return false;
+  }
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  if (bevel_has_upscaled_result()) {
+    const BufferParams &denoised_params = render_state_.effective_denoised_big_tile_params;
+    PathTraceWork *src_work = big_tile_denoise_work_ ? big_tile_denoise_work_.get() :
+                                                       path_trace_works_.front().get();
+    if (!src_work->copy_render_buffers_from_device()) {
+      return false;
+    }
+    const RenderBuffers *src = src_work->get_render_buffers();
+    if (src->params.width != denoised_params.width ||
+        src->params.height != denoised_params.height ||
+        src->params.pass_stride != denoised_params.pass_stride)
+    {
+      return false;
+    }
+    dst->reset(denoised_params);
+    std::copy_n(
+        src->buffer.data(), min(src->buffer.size(), dst->buffer.size()), dst->buffer.data());
+    dst->params.samples = render_scheduler_.get_num_rendered_samples();
+    return true;
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+
+  const BufferParams &params = render_state_.effective_big_tile_params;
+  dst->reset(params);
+  copy_to_render_buffers(dst);
+
+  if (big_tile_denoise_work_ && render_state_.has_denoised_result) {
+    if (!big_tile_denoise_work_->copy_render_buffers_from_device()) {
+      return false;
+    }
+    const RenderBuffers *denoised = big_tile_denoise_work_->get_render_buffers();
+    if (denoised->params.width != params.width || denoised->params.height != params.height ||
+        denoised->params.pass_stride != params.pass_stride)
+    {
+      return false;
+    }
+    render_buffers_host_copy_denoised(dst, dst->params, denoised, denoised->params);
+  }
+
+  dst->params.samples = render_scheduler_.get_num_rendered_samples();
+  return true;
+}
+/* BEVEL: BV-B3-5 end */
+
+/* BEVEL: BV-B3-9 begin */
+bool PathTrace::bevel_ensure_denoiser(const DenoiseParams &params, string *error)
+{
+  set_denoiser_params(params);
+  if (!denoiser_) {
+    *error = "no denoiser is available for these denoise settings";
+    return false;
+  }
+  if (!denoiser_->load_kernels(progress_)) {
+    Device *device = denoiser_->get_denoiser_device();
+    *error = (device && !device->error_message().empty()) ? device->error_message() :
+                                                             "cannot load the denoising kernels";
+    return false;
+  }
+  return true;
+}
+/* BEVEL: BV-B3-9 end */
+
 bool PathTrace::copy_render_tile_from_device()
 {
   if (full_frame_state_.render_buffers) {
@@ -1152,6 +2002,12 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
 {
   LOG_DEBUG << "Processing full frame buffer file " << filename;
 
+  /* BEVEL: BV-B1-4 begin */
+  /* Path tracing of this frame is done: give the enlarged path-state pool's memory to the
+   * full-frame denoise (no-op for a stock-size pool). */
+  bevel_release_path_pool();
+  /* BEVEL: BV-B1-4 end */
+
   progress_set_status("Reading full buffer from disk");
 
   RenderBuffers full_frame_buffers(cpu_device_.get());
@@ -1178,6 +2034,14 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
 
     /* If GPU should be used is not based on file metadata. */
     denoise_params.use_gpu = render_scheduler_.is_denoiser_gpu_used();
+    /* BEVEL: BV-PASS-FAST begin */
+    denoise_params.bevel_oidn_persistent_cache =
+        denoiser_->get_params().bevel_oidn_persistent_cache;
+    /* BEVEL: BV-PASS-FAST end */
+    /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+    /* Full-frame disk replay is already at final resolution; never upscale 2x on 1:1 replay. */
+    denoise_params.upscale_factor = 1.0f;
+    /* BEVEL: BV-OPTIX-UPSCALE2X end */
 
     /* Re-use the denoiser as much as possible, avoiding possible device re-initialization.
      *
@@ -1202,6 +2066,49 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
 
   full_frame_state_.render_buffers = nullptr;
 }
+
+/* BEVEL: BV-B3-5 begin */
+void PathTrace::bevel_process_full_buffer(RenderBuffers &full_frame_buffers,
+                                          DenoiseParams denoise_params)
+{
+  /* As `process_full_buffer_from_disk` after its read. */
+  const string layer_view_name = get_layer_view_name(full_frame_buffers);
+
+  /* BEVEL: BV-B3-10: the denoise is `bevel_denoise_full_buffer`, shared with BOTH's replay. */
+  render_state_.has_denoised_result = bevel_denoise_full_buffer(full_frame_buffers,
+                                                                denoise_params);
+
+  full_frame_state_.render_buffers = &full_frame_buffers;
+  progress_set_status(layer_view_name, "Finishing");
+  tile_buffer_write();
+  full_frame_state_.render_buffers = nullptr;
+}
+/* BEVEL: BV-B3-5 end */
+
+/* BEVEL: BV-B3-10 begin */
+bool PathTrace::bevel_denoise_full_buffer(RenderBuffers &full_frame_buffers,
+                                          DenoiseParams denoise_params)
+{
+  if (!denoise_params.use || !denoiser_ || progress_->get_cancel()) {
+    return false;
+  }
+  /* BEVEL: BV-B1-4: path tracing is done; the full-frame buffer copy on the denoise device is not
+   * in the pool's reserve, so the enlarged path-state pool makes room first (as in
+   * `process_full_buffer_from_disk`; replayed frames and Block 3's BOTH replay come here). Only
+   * when a denoise actually runs: without one the pool stays for the next frame. */
+  bevel_release_path_pool();
+  progress_set_status(get_layer_view_name(full_frame_buffers), "Denoising");
+  denoise_params.use_gpu = render_scheduler_.is_denoiser_gpu_used();
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  /* Full-frame buffer replay is already at final resolution; never upscale 2x on 1:1 replay. */
+  denoise_params.upscale_factor = 1.0f;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
+  set_denoiser_params(denoise_params);
+  /* Number of samples doesn't matter too much, since the samples count pass will be used. */
+  return denoiser_->denoise_buffer(
+      full_frame_buffers.params, full_frame_buffers.params, &full_frame_buffers, 0, false);
+}
+/* BEVEL: BV-B3-10 end */
 
 int PathTrace::get_num_render_tile_samples() const
 {
@@ -1241,6 +2148,151 @@ bool PathTrace::get_render_tile_pixels(const PassAccessor &pass_accessor,
 
   return success;
 }
+
+/* BEVEL: BV-PASS-FAST begin */
+void PathTrace::bevel_get_render_tile_passes(std::span<const BevelPassBatchItem> items,
+                                             std::span<uint8_t> ok_out)
+{
+  const size_t count = std::min(items.size(), ok_out.size());
+  for (size_t i = 0; i < count; ++i) {
+    ok_out[i] = 0;
+  }
+  if (count == 0) {
+    return;
+  }
+
+  auto run_sequential = [&](const vector<size_t> &indices) {
+    for (const size_t idx : indices) {
+      const BevelPassBatchItem &item = items[idx];
+      const PassAccessorCPU pass_accessor(item.pass_access_info, item.exposure, item.num_samples);
+      ok_out[idx] = get_render_tile_pixels(pass_accessor, item.destination) ? 1 : 0;
+    }
+  };
+
+  auto run_batched_on_buffer = [&](const RenderBuffers *rb,
+                                   const vector<size_t> &indices,
+                                   const int slice_offset_pixels) -> bool {
+    vector<PassAccessorCPU::BatchedPass> batched;
+    batched.reserve(indices.size());
+    for (const size_t idx : indices) {
+      const BevelPassBatchItem &item = items[idx];
+      PassAccessorCPU::BatchedPass bp;
+      bp.pass_access_info = item.pass_access_info;
+      bp.exposure = item.exposure;
+      bp.num_samples = item.num_samples;
+      bp.destination = item.destination;
+      bp.destination.offset += slice_offset_pixels;
+      batched.push_back(bp);
+    }
+    return PassAccessorCPU::bevel_get_render_tile_passes_batched(
+        rb, rb->params, std::span<const PassAccessorCPU::BatchedPass>(batched.data(), batched.size()));
+  };
+
+  if (full_frame_state_.render_buffers) {
+    vector<size_t> all_indices(count);
+    for (size_t i = 0; i < count; ++i) {
+      all_indices[i] = i;
+    }
+    const bool ok = run_batched_on_buffer(full_frame_state_.render_buffers, all_indices, 0);
+    for (size_t i = 0; i < count; ++i) {
+      ok_out[i] = ok ? 1 : 0;
+    }
+    return;
+  }
+
+  vector<size_t> denoised_indices;
+  vector<size_t> regular_indices;
+  denoised_indices.reserve(count);
+  regular_indices.reserve(count);
+
+  const bool use_denoise_work = (big_tile_denoise_work_ && render_state_.has_denoised_result);
+  for (size_t i = 0; i < count; ++i) {
+    if (use_denoise_work && items[i].pass_access_info.mode == PassMode::DENOISED) {
+      denoised_indices.push_back(i);
+    }
+    else {
+      regular_indices.push_back(i);
+    }
+  }
+
+  if (!denoised_indices.empty()) {
+    if (denoised_indices.size() >= 2 && !big_tile_denoise_work_->has_multiple_works()) {
+      const bool ok = run_batched_on_buffer(
+          big_tile_denoise_work_->get_render_buffers(), denoised_indices, 0);
+      for (const size_t idx : denoised_indices) {
+        ok_out[idx] = ok ? 1 : 0;
+      }
+    }
+    else {
+      for (const size_t idx : denoised_indices) {
+        const BevelPassBatchItem &item = items[idx];
+        const PassAccessorCPU pass_accessor(
+            item.pass_access_info, item.exposure, item.num_samples);
+        ok_out[idx] =
+            big_tile_denoise_work_->get_render_tile_pixels(pass_accessor, item.destination) ? 1 :
+                                                                                              0;
+      }
+    }
+  }
+
+  if (!regular_indices.empty()) {
+    if (path_trace_works_.empty()) {
+      for (const size_t idx : regular_indices) {
+        ok_out[idx] = 1;
+      }
+    }
+    else if (path_trace_works_.size() == 1 && !path_trace_works_[0]->has_multiple_works() &&
+             regular_indices.size() >= 2)
+    {
+      const bool ok = run_batched_on_buffer(
+          path_trace_works_[0]->get_render_buffers(), regular_indices, 0);
+      for (const size_t idx : regular_indices) {
+        ok_out[idx] = ok ? 1 : 0;
+      }
+    }
+    else if (path_trace_works_.size() > 1 && regular_indices.size() >= 2 &&
+             render_state_.resolution_divider == 1.0f &&
+             render_state_.effective_big_tile_params.width == big_tile_params_.width &&
+             render_state_.effective_big_tile_params.height == big_tile_params_.height)
+    {
+      bool can_batch_multi = true;
+      for (const unique_ptr<PathTraceWork> &work : path_trace_works_) {
+        const RenderBuffers *rb = work->get_render_buffers();
+        if (rb == nullptr || rb->buffer.data() == nullptr ||
+            rb->params.window_width != rb->params.width ||
+            rb->params.window_height != rb->params.height)
+        {
+          can_batch_multi = false;
+          break;
+        }
+      }
+
+      if (can_batch_multi) {
+        bool ok = true;
+        for (const unique_ptr<PathTraceWork> &work : path_trace_works_) {
+          const RenderBuffers *rb = work->get_render_buffers();
+          const int offset_y = (rb->params.full_y + rb->params.window_y) -
+                               (big_tile_params_.full_y + big_tile_params_.window_y);
+          const int slice_offset = offset_y * rb->params.width;
+          if (!run_batched_on_buffer(rb, regular_indices, slice_offset)) {
+            ok = false;
+            break;
+          }
+        }
+        for (const size_t idx : regular_indices) {
+          ok_out[idx] = ok ? 1 : 0;
+        }
+      }
+      else {
+        run_sequential(regular_indices);
+      }
+    }
+    else {
+      run_sequential(regular_indices);
+    }
+  }
+}
+/* BEVEL: BV-PASS-FAST end */
 
 bool PathTrace::set_render_tile_pixels(PassAccessor &pass_accessor,
                                        const PassAccessor::Source &source)
@@ -1298,6 +2350,51 @@ bool PathTrace::has_denoised_result() const
 {
   return render_state_.has_denoised_result;
 }
+
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+bool PathTrace::bevel_has_upscaled_result() const
+{
+  if (full_frame_state_.render_buffers || !render_state_.has_denoised_result) {
+    return false;
+  }
+  return render_state_.effective_big_tile_params.width !=
+             render_state_.effective_denoised_big_tile_params.width ||
+         render_state_.effective_big_tile_params.height !=
+             render_state_.effective_denoised_big_tile_params.height;
+}
+
+const BufferParams &PathTrace::get_effective_big_tile_params() const
+{
+  if (full_frame_state_.render_buffers) {
+    return full_frame_state_.render_buffers->params;
+  }
+  return render_state_.effective_big_tile_params;
+}
+
+bool PathTrace::bevel_get_effective_render_tile_pixels(
+    const PassAccessor &pass_accessor, const PassAccessor::Destination &destination)
+{
+  if (full_frame_state_.render_buffers) {
+    return pass_accessor.get_render_tile_pixels(full_frame_state_.render_buffers, destination);
+  }
+
+  if (path_trace_works_.empty()) {
+    return false;
+  }
+
+  if (path_trace_works_.size() == 1) {
+    return pass_accessor.get_render_tile_pixels(path_trace_works_.front()->get_render_buffers(),
+                                                render_state_.effective_big_tile_params,
+                                                destination);
+  }
+
+  RenderBuffers low_cpu_buffers(cpu_device_.get());
+  low_cpu_buffers.reset(render_state_.effective_big_tile_params);
+  copy_to_render_buffers(&low_cpu_buffers);
+  return pass_accessor.get_render_tile_pixels(
+      &low_cpu_buffers, low_cpu_buffers.params, destination);
+}
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
 
 void PathTrace::destroy_gpu_resources()
 {
@@ -1462,6 +2559,259 @@ string PathTrace::full_report() const
 
   return result;
 }
+
+/* BEVEL: BV-B1-4 begin */
+void PathTrace::bevel_set_path_pool(const int factor,
+                                    const bool reset,
+                                    const bool new_frame,
+                                    const bool tiled,
+                                    const BufferParams &full_frame_params)
+{
+  const Device *denoiser_device = (factor > 1 && denoiser_) ? denoiser_->get_denoiser_device() :
+                                                              nullptr;
+  size_t work_index = 0;
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->bevel_set_path_pool_factor(factor);
+    if (factor <= 1) {
+      continue;
+    }
+    const Device *device = path_trace_work->get_device();
+    BevelPathPoolMemory frame;
+    frame.tiled = tiled;
+    /* BEVEL: BV-VP-1 begin */
+    frame.viewport = !render_scheduler_.is_background();
+    /* BEVEL: BV-VP-1 end */
+    frame.gpu_denoiser = denoiser_device && denoiser_device->info.type != DEVICE_CPU &&
+                         (denoiser_device == device ||
+                          bevel_path_pool_same_gpu(denoiser_device->info.id, device->info.id));
+    frame.denoiser_resident = frame.gpu_denoiser && denoiser_->bevel_has_denoised();
+    /* A denoiser on another device object, or several path-trace devices (big-tile denoise
+     * work), copies the render buffer to its own device memory. */
+    frame.denoiser_copies_buffer = frame.gpu_denoiser &&
+                                   (denoiser_device != device || path_trace_works_.size() > 1);
+    frame.denoise_pixels = int64_t(full_frame_params.width) * full_frame_params.height;
+    const size_t pass_stride = size_t(std::max(full_frame_params.pass_stride, 0));
+    frame.full_frame_buffer_bytes = size_t(frame.denoise_pixels) * pass_stride * sizeof(float);
+    /* The work's render buffer for the coming tile is re-allocated in `render_pipeline()`, after
+     * the pool: its growth is pending (same slice as `update_allocated_work_buffer_params`). */
+    if (work_index < work_balance_infos_.size()) {
+      const BufferParams slice_params = slice_buffer_params(big_tile_params_,
+                                                            1.0f,
+                                                            big_tile_params_.window_height,
+                                                            work_balance_infos_,
+                                                            int(work_index),
+                                                            tile_manager_.get_tile_overscan());
+      const size_t next_bytes = size_t(std::max(slice_params.width, 0)) *
+                                size_t(std::max(slice_params.height, 0)) *
+                                size_t(std::max(slice_params.pass_stride, 0)) * sizeof(float);
+      /* Reserve the growth to the frame's largest tile, so smaller tiles neither grow the pool
+       * nor make the next frame's first tile shrink it again (re-allocation jitter). */
+      const size_t max_tile_bytes = bevel_path_pool_max_tile_buffer_bytes(
+          next_bytes,
+          int64_t(std::max(big_tile_params_.width, 0)) * std::max(big_tile_params_.height, 0),
+          tile_manager_.bevel_max_tile_pixels());
+      RenderBuffers *buffers = path_trace_work->get_render_buffers();
+      frame.pending_buffer_bytes = bevel_path_pool_pending_buffer_bytes(
+          max_tile_bytes, buffers->buffer.memory_size(), buffers->buffer.device_pointer != 0);
+    }
+    work_index++;
+    path_trace_work->bevel_set_path_pool_frame(frame, reset, new_frame);
+  }
+}
+
+void PathTrace::bevel_release_path_pool()
+{
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->bevel_release_path_pool();
+  }
+}
+/* BEVEL: BV-B1-4 end */
+
+/* BEVEL: BV-B9-1 begin */
+BevelPipeFreedBytes PathTrace::bevel_free_transient_device_memory()
+{
+  /* The allowlist (`bevel_pipe_hygiene.h`). Excluded on purpose, and never touched here:
+   * - `denoiser_` and everything inside it (OIDN/OptiX device, filters, scratch): re-creating it
+   *   every frame was the Phase 0 denoiser tax
+   * - `big_tile_denoise_work_` itself (only its buffers are freed below)
+   * - `cpu_device_`
+   * - Block 3's `bevel_host_device_` / `bevel_full_buffers_` (owned by `BlenderSession`)
+   * - any later block's cross-frame memory */
+  BevelPipeFreedBytes freed;
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->bevel_free_transient_device_memory(freed);
+  }
+  if (big_tile_denoise_work_) {
+    big_tile_denoise_work_->bevel_free_transient_device_memory(freed);
+  }
+  /* The next frame's reset re-allocates the render buffers (as after `device_free()`). */
+  render_state_.need_reset_params = true;
+  render_state_.has_denoised_result = false;
+  return freed;
+}
+
+void PathTrace::bevel_set_pipe_budget(const bool hygiene_active, const size_t pending_realloc)
+{
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->bevel_set_pipe_budget(hygiene_active, pending_realloc);
+  }
+}
+
+bool PathTrace::bevel_vram_state(BevelVramState &state)
+{
+  bool found = false;
+  const Device *tightest_device = nullptr;
+  for (auto &&path_trace_work : path_trace_works_) {
+    size_t total = 0, free = 0, map_host_used = 0, pool_bytes = 0;
+    if (!path_trace_work->bevel_vram_info(total, free, map_host_used, pool_bytes, true)) {
+      continue;
+    }
+    /* The tightest device decides. */
+    if (found && free >= state.free) {
+      continue;
+    }
+    found = true;
+    state.total = total;
+    state.free = free;
+    state.map_host_used = map_host_used;
+    state.pool_bytes = pool_bytes;
+    /* `pool_bytes` is the pool allocated right now: the next frame keeps it. */
+    state.resident_pool_bytes = pool_bytes;
+    /* BEVEL: BV-B5-1 begin */
+    state.pool_stock_bytes = path_trace_work->bevel_path_pool_stock_bytes();
+    /* BEVEL: BV-B5-1 end */
+    /* BEVEL: BV-B9-1: the per-process view too, for other processes' use. */
+    {
+      size_t process_total = 0, process_free = 0, unused_map = 0, unused_pool = 0;
+      state.process_free = path_trace_work->bevel_vram_info(
+                               process_total, process_free, unused_map, unused_pool, false) ?
+                               process_free :
+                               0;
+    }
+    const RenderBuffers *buffers = path_trace_work->get_render_buffers();
+    state.next_buffers_bytes = (buffers && buffers->buffer.device_pointer) ?
+                                   0 :
+                                   size_t(std::max(big_tile_params_.width, 0)) *
+                                       size_t(std::max(big_tile_params_.height, 0)) *
+                                       size_t(std::max(big_tile_params_.pass_stride, 0)) *
+                                       sizeof(float);
+    tightest_device = path_trace_work->get_device();
+  }
+  state.denoiser_scratch = bevel_denoiser_scratch_state_.bytes;
+  /* The scratch of the live denoiser stays allocated between frames (as stock). */
+  /* BEVEL: BV-B5-1: once it has denoised, the unmeasured fallback the reserve holds is resident
+   * too (crediting 0 counted it twice). */
+  state.resident_denoiser_scratch = bevel_pipe_resident_denoiser_scratch(
+      bool(denoiser_),
+      denoiser_ && denoiser_->bevel_has_denoised(),
+      bevel_denoiser_scratch_state_.bytes);
+  /* BEVEL: BV-B5-1 / Phase 5B #2A begin */
+  /* BEVEL: BV-B9-1: the denoiser's scratch lives on its own GPU only. When denoising is inactive
+   * (`denoiser_ == nullptr` or `!denoiser_->get_params().use`), or when the denoiser lives on CPU
+   * or a different physical GPU than the tightest work's (the one that decides), reserve and
+   * credit cancel (cancelling the phantom 768 MiB fallback on non-denoised renders); a separate
+   * Device object on the same GPU keeps the reserve. An unknown denoiser device
+   * (kernels not loaded yet) while active keeps the conservative reserve. Shared with the BV-B5-1
+   * untiled accounting, so it applies with hygiene off too. */
+  const bool denoiser_active = denoiser_ && denoiser_->get_params().use;
+  const Device *denoiser_device = denoiser_active ? denoiser_->get_denoiser_device() : nullptr;
+  if (found &&
+      (!denoiser_active ||
+       (denoiser_device && tightest_device &&
+        !bevel_pipe_scratch_on_tightest_gpu(
+            denoiser_device->info.type == DEVICE_CPU,
+            denoiser_device == tightest_device,
+            bevel_path_pool_same_gpu(denoiser_device->info.id, tightest_device->info.id)))))
+  {
+    state.resident_denoiser_scratch = bevel_pipe_resident_scratch_for_device(
+        false, state.resident_denoiser_scratch, bevel_denoiser_scratch_state_.bytes);
+  }
+  /* BEVEL: BV-B5-1 / Phase 5B #2A end */
+  return found;
+}
+
+/* BEVEL: BV-B5-1 begin */
+size_t PathTrace::bevel_device_buffer_bytes() const
+{
+  size_t bytes = 0;
+  for (auto &&path_trace_work : path_trace_works_) {
+    if (path_trace_work->get_device()->info.type == DEVICE_CPU) {
+      continue;
+    }
+    RenderBuffers *buffers = path_trace_work->get_render_buffers();
+    if (buffers && buffers->buffer.device_pointer) {
+      bytes = std::max(bytes, buffers->buffer.memory_size());
+    }
+  }
+  return bytes;
+}
+
+bool PathTrace::bevel_gpu_denoiser_resident() const
+{
+  if (!denoiser_ || !denoiser_->bevel_has_denoised()) {
+    return false;
+  }
+  const Device *denoiser_device = denoiser_->get_denoiser_device();
+  return denoiser_device && denoiser_device->info.type != DEVICE_CPU;
+}
+/* BEVEL: BV-B5-1 end */
+
+PathTrace::BevelDenoiserScratchProbe::BevelDenoiserScratchProbe(PathTrace &path_trace)
+    : path_trace(path_trace)
+{
+  if (!path_trace.denoiser_) {
+    return;
+  }
+  const Device *denoiser_device = path_trace.denoiser_->get_denoiser_device();
+  BevelDenoiserScratchState &state = path_trace.bevel_denoiser_scratch_state_;
+  if (!state.should_measure(path_trace.bevel_measure_denoiser_scratch_,
+                            denoiser_device && denoiser_device->info.type != DEVICE_CPU))
+  {
+    return;
+  }
+  /* The work on the denoiser's GPU; a denoiser on a GPU without a path-trace work keeps the
+   * fallback scratch. */
+  for (auto &&path_trace_work : path_trace.path_trace_works_) {
+    const Device *device = path_trace_work->get_device();
+    if (device != denoiser_device &&
+        !bevel_path_pool_same_gpu(denoiser_device->info.id, device->info.id))
+    {
+      continue;
+    }
+    size_t total = 0, map_host_used = 0, pool_bytes = 0;
+    /* Per-process figure for both readings (`free_after` too): the drop measures this process's
+     * denoiser, and the device-wide clamp could switch source between the two readings when
+     * another process's use changes during the denoise. */
+    if (path_trace_work->bevel_vram_info(
+            total, free_before, map_host_used, pool_bytes, /*device_wide=*/false))
+    {
+      work = path_trace_work.get();
+    }
+    break;
+  }
+  if (!work) {
+    /* No path-trace work on the denoiser's GPU: keep the fallback for this denoiser. */
+    state.record(0, 0);
+  }
+}
+
+PathTrace::BevelDenoiserScratchProbe::~BevelDenoiserScratchProbe()
+{
+  if (!work) {
+    return;
+  }
+  size_t total = 0, free_after = 0, map_host_used = 0, pool_bytes = 0;
+  if (!work->bevel_vram_info(total, free_after, map_host_used, pool_bytes, /*device_wide=*/false))
+  {
+    free_after = free_before;
+  }
+  /* 0 (no drop seen) keeps the fallback (`BEVEL_DENOISER_SCRATCH_FALLBACK`). */
+  BevelDenoiserScratchState &state = path_trace.bevel_denoiser_scratch_state_;
+  state.record(free_before, free_after);
+  LOG_INFO << "Bevel VRAM hygiene: denoiser scratch " << (state.bytes >> 20)
+           << " MiB (free-VRAM drop across the first denoise)";
+}
+/* BEVEL: BV-B9-1 end */
 
 void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bool reset)
 {

@@ -22,6 +22,11 @@
 #include "kernel/light/spot.h"
 #include "kernel/light/sun.h"
 #include "kernel/light/triangle.h"
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-LIGHT-FAST begin */
+#  include "kernel/light/bevel_light_fast.h"
+/* BEVEL: BV-LIGHT-FAST end */
+#endif
 
 #include "util/math_fast.h"
 
@@ -300,6 +305,201 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
   return true;
 }
 
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: BV-LIGHT-FAST begin */
+/* Trig-free cluster importance evaluation using precomputed 16-bit quantized
+ * `(cos(theta_o), sin(theta_o), cos(theta_o + theta_e), cos(theta_e - theta_o))`
+ * unpacked from `KernelLightTreeNode::pad`. */
+template<bool in_volume_segment>
+ccl_device_inline void bevel_light_tree_importance_precomp(const float3 N_or_D,
+                                                           const bool has_transmission,
+                                                           const float3 point_to_centroid,
+                                                           const float cos_theta_u,
+                                                           const float3 bcone_axis,
+                                                           const float cos_theta_o,
+                                                           const float sin_theta_o,
+                                                           const float cos_sum,
+                                                           const float cos_diff,
+                                                           const bool sum_gt_pi,
+                                                           const bool diff_neg,
+                                                           const float max_distance,
+                                                           const float min_distance,
+                                                           const float energy,
+                                                           const float theta_d,
+                                                           ccl_private float &max_importance,
+                                                           ccl_private float &min_importance)
+{
+  max_importance = 0.0f;
+  min_importance = 0.0f;
+
+  const float sin_theta_u = sin_from_cos(cos_theta_u);
+
+  /* cos(theta_i') in the paper, omitted for volume. */
+  float cos_min_incidence_angle = 1.0f;
+  float cos_max_incidence_angle = 1.0f;
+
+  if (!in_volume_segment) {
+    const float3 N = N_or_D;
+    const float cos_theta_i = has_transmission ? fabsf(dot(point_to_centroid, N)) :
+                                                 dot(point_to_centroid, N);
+    const float sin_theta_i = sin_from_cos(cos_theta_i);
+
+    /* cos_min_incidence_angle = cos(max{theta_i - theta_u, 0}) = cos(theta_i') in the paper */
+    cos_min_incidence_angle = cos_theta_i >= cos_theta_u ?
+                                  1.0f :
+                                  cos_theta_i * cos_theta_u + sin_theta_i * sin_theta_u;
+
+    if (!has_transmission && cos_min_incidence_angle < 0) {
+      return;
+    }
+
+    /* cos_max_incidence_angle = cos(min{theta_i + theta_u, pi}) */
+    cos_max_incidence_angle = fmaxf(cos_theta_i * cos_theta_u - sin_theta_i * sin_theta_u, 0.0f);
+  }
+
+  float cos_theta;
+  float sin_theta;
+  if (isequal(bcone_axis, -point_to_centroid)) {
+    cos_theta = 1.0f;
+    sin_theta = 0.0f;
+  }
+  else {
+    cos_theta = dot(bcone_axis, -point_to_centroid);
+    sin_theta = sin_from_cos(cos_theta);
+  }
+
+  /* cos(theta - theta_u) */
+  const float cos_theta_minus_theta_u = cos_theta * cos_theta_u + sin_theta * sin_theta_u;
+
+  /* Minimum angle an emitter's axis would form with the direction to the shading point,
+   * cos(theta') in the paper. */
+  float cos_min_outgoing_angle;
+  if ((cos_theta >= cos_theta_u) || (cos_theta_minus_theta_u >= cos_theta_o)) {
+    cos_min_outgoing_angle = 1.0f;
+  }
+  else if (sum_gt_pi || (cos_theta_minus_theta_u > cos_sum)) {
+    const float sin_theta_minus_theta_u = sin_from_cos(cos_theta_minus_theta_u);
+    cos_min_outgoing_angle = cos_theta_minus_theta_u * cos_theta_o +
+                             sin_theta_minus_theta_u * sin_theta_o;
+  }
+  else {
+    /* Cluster is invisible. */
+    return;
+  }
+
+  const float f_a = 1.0f;
+  max_importance = fabsf(f_a * cos_min_incidence_angle * energy * cos_min_outgoing_angle *
+                         (in_volume_segment ? theta_d / min_distance : 1.0f / sqr(min_distance)));
+
+  if (in_volume_segment) {
+    min_importance = 0.0f;
+    return;
+  }
+
+  /* cos(theta + theta_o + theta_u) if theta + theta_o + theta_u < theta_e, 0 otherwise */
+  const float cos_theta_plus_theta_u = cos_theta * cos_theta_u - sin_theta * sin_theta_u;
+  if (diff_neg || cos_theta < 0 || cos_theta_u < 0 || cos_theta_plus_theta_u < cos_diff) {
+    min_importance = 0.0f;
+  }
+  else {
+    const float sin_theta_plus_theta_u = sin_from_cos(cos_theta_plus_theta_u);
+    const float cos_max_outgoing_angle = cos_theta_plus_theta_u * cos_theta_o -
+                                         sin_theta_plus_theta_u * sin_theta_o;
+    min_importance = fabsf(f_a * cos_max_incidence_angle * energy * cos_max_outgoing_angle /
+                           sqr(max_distance));
+  }
+}
+
+template<bool in_volume_segment>
+bevel_light_fast_template_func void bevel_light_tree_node_importance_precomp(
+    const float3 P,
+    const float3 N_or_D,
+    const float t,
+    const bool has_transmission,
+    const ccl_global KernelLightTreeNode *knode,
+    ccl_private float &max_importance,
+    ccl_private float &min_importance)
+{
+  const float3 bcone_axis = knode->bcone.axis;
+  const KernelBoundingBox bbox = knode->bbox;
+
+  float cos_theta_o;
+  float sin_theta_o;
+  float cos_sum;
+  float cos_diff;
+  bool sum_gt_pi;
+  bool diff_neg;
+
+  float3 point_to_centroid;
+  float cos_theta_u;
+  float distance;
+  float theta_d;
+  if (knode->type == LIGHT_TREE_DISTANT) {
+    bevel_light_tree_unpack_bcone_trig(
+        knode, cos_theta_o, sin_theta_o, cos_sum, cos_diff, sum_gt_pi, diff_neg);
+    point_to_centroid = -bcone_axis;
+    cos_theta_u = cos_sum;
+    distance = 1.0f;
+    theta_d = (t == FLT_MAX) ? 1.0f : t;
+  }
+  else {
+    const float3 centroid = 0.5f * (bbox.min + bbox.max);
+
+    if (in_volume_segment) {
+      const float3 D = N_or_D;
+      const float closest_t = dot(centroid - P, D);
+      const float3 closest_point = P + D * clamp(closest_t, 0.0f, t);
+      distance = len(centroid - P - D * closest_t);
+
+      if (t == FLT_MAX) {
+        theta_d = fast_atan2f(closest_t, distance) + M_PI_2_F;
+      }
+      else {
+        theta_d = atan2f(t, distance - closest_t * safe_divide(t - closest_t, distance));
+      }
+
+      point_to_centroid = -compute_v(centroid, P, D, bcone_axis, t);
+      cos_theta_u = light_tree_cos_bound_subtended_angle(bbox, centroid, closest_point);
+    }
+    else {
+      const float3 N = N_or_D;
+      const float3 bbox_extent = bbox.max - centroid;
+      const bool bbox_is_visible = has_transmission |
+                                   (dot(N, centroid - P) + dot(fabs(N), fabs(bbox_extent)) > 0);
+      if (!bbox_is_visible) {
+        return;
+      }
+
+      point_to_centroid = normalize_len(centroid - P, &distance);
+      cos_theta_u = light_tree_cos_bound_subtended_angle(bbox, centroid, P);
+      theta_d = 1.0f;
+    }
+    distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
+    bevel_light_tree_unpack_bcone_trig(
+        knode, cos_theta_o, sin_theta_o, cos_sum, cos_diff, sum_gt_pi, diff_neg);
+  }
+
+  bevel_light_tree_importance_precomp<in_volume_segment>(N_or_D,
+                                                         has_transmission,
+                                                         point_to_centroid,
+                                                         cos_theta_u,
+                                                         bcone_axis,
+                                                         cos_theta_o,
+                                                         sin_theta_o,
+                                                         cos_sum,
+                                                         cos_diff,
+                                                         sum_gt_pi,
+                                                         diff_neg,
+                                                         distance,
+                                                         distance,
+                                                         knode->energy,
+                                                         theta_d,
+                                                         max_importance,
+                                                         min_importance);
+}
+/* BEVEL: BV-LIGHT-FAST end */
+#endif
+
 template<bool in_volume_segment>
 ccl_device void light_tree_node_importance(const float3 P,
                                            const float3 N_or_D,
@@ -309,6 +509,15 @@ ccl_device void light_tree_node_importance(const float3 P,
                                            ccl_private float &max_importance,
                                            ccl_private float &min_importance)
 {
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-LIGHT-FAST begin */
+  if ((knode->pad[0] & BEVEL_BCONE_TRIG_VALID) != 0) {
+    bevel_light_tree_node_importance_precomp<in_volume_segment>(
+        P, N_or_D, t, has_transmission, knode, max_importance, min_importance);
+    return;
+  }
+  /* BEVEL: BV-LIGHT-FAST end */
+#endif
   const KernelBoundingCone bcone = knode->bcone;
   const KernelBoundingBox bbox = knode->bbox;
 
@@ -504,6 +713,27 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
     }
   }
 
+#if defined(__KERNEL_BEVEL_VARIANT__) || defined(__KERNEL_BEVEL_CPU_VARIANT__)
+  /* BEVEL: BV-UNBIASED-EQMSE begin */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_VARIANT_MASK) != 0ULL &&
+      bcone.theta_o == 0.0f)
+  {
+    bevel_light_tree_emitter_importance_zero_theta_o<in_volume_segment>(N_or_D,
+                                                                        has_transmission,
+                                                                        point_to_centroid,
+                                                                        cos_theta_u,
+                                                                        bcone.axis,
+                                                                        bcone.theta_e,
+                                                                        distance.x,
+                                                                        distance.y,
+                                                                        energy,
+                                                                        theta_d,
+                                                                        max_importance,
+                                                                        min_importance);
+    return;
+  }
+  /* BEVEL: BV-UNBIASED-EQMSE end */
+#endif
   light_tree_importance<in_volume_segment>(N_or_D,
                                            has_transmission,
                                            point_to_centroid,

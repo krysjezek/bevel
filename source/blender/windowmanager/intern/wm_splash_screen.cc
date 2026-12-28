@@ -136,9 +136,13 @@ static void wm_block_splash_image_roundcorners_add(ImBuf *ibuf)
   }
 }
 
-/* Composite the Blender logo over a project splash image. */
+/* Composite the logo over a project splash image. */
 static void wm_project_splash_logo_add(ImBuf *ibuf)
 {
+  /* BEVEL: F0 begin */
+  /* ICON_BLENDER_LOGO_LARGE renders Bevel's self-authored Bevel Prism + wordmark SVG
+   * (`release/datafiles/icons_svg/blender_logo_large.svg`), not the Blender Foundation logo. */
+  /* BEVEL: F0 end */
   /* Magic numbers match logo positioning and size in default splash image. */
   ImBuf *logo = ui::svg_icon_bitmap(ICON_BLENDER_LOGO_LARGE, ibuf->x * 0.127f, false);
   if (logo == nullptr) {
@@ -416,10 +420,21 @@ static ui::Block *wm_block_splash_create(bContext *C, ARegion *region, void * /*
 
     button_func_set(but, [block](bContext &C) { wm_block_splash_close(&C, block); });
 
+    /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+    const std::string bevel_splash_label = std::string("Bevel 0.1 (Blender ") +
+                                           BKE_blender_version_string_compact() + ")";
+    wm_block_splash_add_label(block,
+                              bevel_splash_label.c_str(),
+                              splash_width - 8.0 * UI_SCALE_FAC,
+                              splash_height - 13.0 * UI_SCALE_FAC);
+#else
     wm_block_splash_add_label(block,
                               BKE_blender_version_string(),
                               splash_width - 8.0 * UI_SCALE_FAC,
                               splash_height - 13.0 * UI_SCALE_FAC);
+#endif
+    /* BEVEL: F0 end */
   }
 
   /* Banner image passed through the environment, to overlay on the splash and
@@ -583,8 +598,12 @@ static ui::Block *wm_block_about_create(bContext *C, ARegion *region, void * /*a
                                         0,
                                         style);
 
-/* Blender logo. */
+/* Application logo. */
 #ifndef WITH_HEADLESS
+  /* BEVEL: F0 begin */
+  /* ICON_BLENDER_LOGO_LARGE renders Bevel's self-authored Bevel Prism + wordmark SVG
+   * (`release/datafiles/icons_svg/blender_logo_large.svg`), not the Blender Foundation logo. */
+  /* BEVEL: F0 end */
   constexpr bool show_color = false;
   const float size = 0.2f * dialog_width;
 
@@ -608,7 +627,17 @@ static ui::Block *wm_block_about_create(bContext *C, ARegion *region, void * /*a
 
   ui::Layout &col = layout.column(true);
 
+  /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+  uiItemL_ex(&col, IFACE_("Bevel 0.1"), ICON_NONE, true, false);
+  col.label(
+      IFACE_("Bevel 0.1 — based on Blender 5.3. Independent open-source fork, not affiliated "
+             "with the Blender Foundation."),
+      ICON_NONE);
+#else
   uiItemL_ex(&col, IFACE_("Blender"), ICON_NONE, true, false);
+#endif
+  /* BEVEL: F0 end */
 
   MenuType *mt = WM_menutype_find("WM_MT_splash_about", true);
   if (mt) {
@@ -631,9 +660,17 @@ static wmOperatorStatus wm_splash_about_invoke(bContext *C,
 
 void WM_OT_splash_about(wmOperatorType *ot)
 {
+  /* BEVEL: F0 begin */
+#ifdef WITH_BEVEL_BRANDING
+  ot->name = "About Bevel";
+  ot->idname = "WM_OT_splash_about";
+  ot->description = "Open a window with information about Bevel";
+#else
   ot->name = "About Blender";
   ot->idname = "WM_OT_splash_about";
   ot->description = "Open a window with information about Blender";
+#endif
+  /* BEVEL: F0 end */
 
   ot->invoke = wm_splash_about_invoke;
   ot->poll = WM_operator_winactive;

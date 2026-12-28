@@ -165,7 +165,11 @@ ccl_device_noinline void svm_node_vector_displacement(
         tangent = primitive_surface_attribute<float3>(kg, sd, attr);
       }
       else {
+#ifdef __DPDU__
         tangent = normalize(sd->dPdu);
+#else
+        tangent = zero_float3();
+#endif
       }
 
       float3 bitangent = safe_normalize(cross(normal, tangent));

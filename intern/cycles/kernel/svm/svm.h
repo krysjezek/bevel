@@ -87,9 +87,25 @@
 #  include "kernel/svm/raycast.h"
 #endif
 
+/* BEVEL: BV-MAT08 begin */
+#ifdef __BEVEL_MAT08__
+#  include "kernel/svm/bevel_round_edges.h"
+#endif
+/* BEVEL: BV-MAT08 end */
+
 CCL_NAMESPACE_BEGIN
 
-#ifdef __KERNEL_USE_DATA_CONSTANTS__
+/* BEVEL: Phase 3A begin */
+#if defined(__BEVEL_SVM_MASK_LO__) && defined(__BEVEL_SVM_MASK_HI__)
+#  define __BEVEL_SVM_NODE_USED(node) \
+    (((int)(node) < 64) ? ((((__BEVEL_SVM_MASK_LO__) >> (int)(node)) & 1ULL) != 0ULL) : \
+                          ((((__BEVEL_SVM_MASK_HI__) >> ((int)(node) - 64)) & 1ULL) != 0ULL))
+#  define SVM_CASE(node) \
+    case node: \
+      if constexpr (!__BEVEL_SVM_NODE_USED(node)) \
+        break;
+#elif defined(__KERNEL_USE_DATA_CONSTANTS__)
+/* BEVEL: Phase 3A end */
 #  define SVM_CASE(node) \
     case node: \
       if (!kernel_data_svm_usage_##node) \
@@ -97,6 +113,33 @@ CCL_NAMESPACE_BEGIN
 #else
 #  define SVM_CASE(node) case node:
 #endif
+
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS begin */
+#if !defined(__KERNEL_GPU__) && !defined(__KERNEL_BEVEL_CPU_VARIANT__)
+ccl_attr_maybe_unused static ccl_never_inline int bevel_svm_indirect_detail_skip_cpu(
+    const ShaderData *sd,
+    float *stack,
+    const int jump_offset,
+    const uint8_t normal_in_offset,
+    const uint8_t out_offset,
+    const uint32_t path_flag,
+    const uint32_t path_visibility,
+    const int diffuse_bounce)
+{
+  if (UNLIKELY((path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) != 0U &&
+               !(path_flag & (PATH_RAY_EMISSION | PATH_RAY_SUBSURFACE)) &&
+               diffuse_bounce >= 2))
+  {
+    if (stack_valid(out_offset)) {
+      const float3 fallback_n = stack_load_float3_default(stack, normal_in_offset, sd->N);
+      stack_store_float3(stack, out_offset, fallback_n);
+    }
+    return jump_offset;
+  }
+  return 0;
+}
+#endif
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS end */
 
 /* Main Interpreter Loop */
 template<uint64_t node_feature_mask, ShaderType type, typename ConstIntegratorGenericState>
@@ -147,6 +190,40 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       {
         const ccl_global SVMNodeClosureBsdf &bsdf_node = svm_node_get<SVMNodeClosureBsdf>(kg,
                                                                                           &offset);
+#if defined(__BEVEL_PRINCIPLED_SIMPLE__) && !defined(__KERNEL_GPU__)
+        /* BEVEL: BV-SVM-OPT-P2 begin */
+        if constexpr (type == SHADER_TYPE_SURFACE) {
+          if (UNLIKELY(bsdf_node.closure_type == CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID)) {
+#  ifdef __KERNEL_BEVEL_CPU_VARIANT__
+            IF_KERNEL_NODES_FEATURE (BSDF) {
+              const float mix_weight = stack_load_float_default(
+                  stack, bsdf_node.mix_weight_offset, 1.0f);
+              if (mix_weight == 0.0f) {
+                offset += int(sizeof(SVMNodePrincipledSimpleBsdfData) / sizeof(uint));
+              }
+              else {
+                offset = bevel_svm_node_closure_principled_simple(
+                    kg, sd, stack, path_visibility, mix_weight, offset);
+              }
+            }
+            else {
+              offset += int(sizeof(SVMNodePrincipledSimpleBsdfData) / sizeof(uint));
+            }
+#  else
+            offset = bevel_svm_node_closure_principled_simple_cpu(
+                kg,
+                sd,
+                stack,
+                bsdf_node.mix_weight_offset,
+                path_visibility,
+                (node_feature_mask & KERNEL_FEATURE_NODE_BSDF) != 0U,
+                offset);
+#  endif
+            break;
+          }
+        }
+        /* BEVEL: BV-SVM-OPT-P2 end */
+#endif
         offset = svm_node_closure_bsdf<node_feature_mask, type>(
             kg, sd, stack, closure_weight, bsdf_node, path_visibility, path_flag, offset);
       }
@@ -669,6 +746,51 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       SVM_CASE(NODE_SCENE_TIME)
       svm_node_scene_time(kg, stack, svm_node_get<SVMNodeSceneTime>(kg, &offset));
       break;
+/* BEVEL: BV-MAT08 begin */
+#ifdef __BEVEL_MAT08__
+      SVM_CASE(NODE_BEVEL_ROUND_EDGES)
+      bevel_svm_node_round_edges(
+          kg, sd, stack, svm_node_get<SVMNodeBevelRoundEdges>(kg, &offset));
+      break;
+#endif
+/* BEVEL: BV-MAT08 end */
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+      SVM_CASE(NODE_NONE)
+      {
+        const ccl_global auto &node = svm_node_get<SVMNodeBevelIndirectDetailSkip>(kg, &offset);
+        (void)node;
+        if constexpr (type == SHADER_TYPE_SURFACE &&
+                      (node_feature_mask & KERNEL_FEATURE_NODE_LIGHT_PATH) != 0ULL)
+        {
+#  if defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_CPU_VARIANT__)
+          if (UNLIKELY((path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) != 0U &&
+                       !(path_flag & (PATH_RAY_EMISSION | PATH_RAY_SUBSURFACE)) &&
+                       integrator_state_diffuse_bounce(state, path_flag) >= 2))
+          {
+            if (stack_valid(node.out_offset)) {
+              const float3 fallback_n = stack_load_float3_default(
+                  stack, node.normal_in_offset, sd->N);
+              stack_store_float3(stack, node.out_offset, fallback_n);
+            }
+            offset += node.jump_offset;
+          }
+#  else
+          offset += bevel_svm_indirect_detail_skip_cpu(
+              sd,
+              stack,
+              node.jump_offset,
+              node.normal_in_offset,
+              node.out_offset,
+              path_flag,
+              uint32_t(path_visibility),
+              integrator_state_diffuse_bounce(state, path_flag));
+#  endif
+        }
+      }
+      break;
+#endif
+/* BEVEL: BV-INDIRECT-DETAIL-BYPASS end */
       default:
         kernel_assert(!"Unknown node type was passed to the SVM machine");
         return;

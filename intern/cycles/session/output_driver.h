@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "util/math.h"
 #include "util/string.h"
 #include "util/types.h"
@@ -43,6 +45,21 @@ class OutputDriver {
     virtual bool get_pass_pixels(const string_view pass_name,
                                  const int num_channels,
                                  float *pixels) const = 0;
+    /* BEVEL: BV-PASS-FAST begin */
+    struct PassRequest {
+      string_view pass_name;
+      int num_channels = 0;
+      float *pixels = nullptr;
+      bool ok = false;
+    };
+
+    virtual void get_passes_pixels(std::span<PassRequest> requests) const
+    {
+      for (PassRequest &req : requests) {
+        req.ok = get_pass_pixels(req.pass_name, req.num_channels, req.pixels);
+      }
+    }
+    /* BEVEL: BV-PASS-FAST end */
     virtual bool set_pass_pixels(const string_view pass_name,
                                  const int num_channels,
                                  const float *pixels) const = 0;

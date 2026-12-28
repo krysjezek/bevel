@@ -1,0 +1,272 @@
+{
+  "devices": {
+    "CPU@AMD Ryzen 9 5900X 12-Core Processor": {
+      "build": "f4a75a82541d",
+      "date": "2026-12-01",
+      "floor_db": null,
+      "floor_margin_db": 10.0,
+      "repeats": 3,
+      "scenes": {
+        "bake/bake_roughness": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "bsdf/glossy_furnace": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "bsdf/metallic_multiggx_physical": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "denoise/denoise_specular": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "displacement/bump_glossy": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "displacement/true_displacement": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "integrator/clamp_both": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "integrator/transparent_shadow": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "light/light_spread": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "light/multiple_area_lights": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "light_linking/light_link_simple": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f1": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f2": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f3": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "osl/osl_burley_diffuse": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_coat": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_thin_glass": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_transmission": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "shader/glossy_normal_map": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "volume/volume_scatter": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        }
+      },
+      "threshold_db": 74.0
+    },
+    "CUDA@NVIDIA GeForce RTX 4070 Ti SUPER": {
+      "build": "f4a75a82541d",
+      "date": "2026-12-01",
+      "floor_db": 132.6212740204199,
+      "floor_margin_db": 10.0,
+      "repeats": 3,
+      "scenes": {
+        "bake/bake_roughness": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "bsdf/glossy_furnace": {
+          "min_psnr_db": 144.23668382474654,
+          "threshold_db": 74.0
+        },
+        "bsdf/metallic_multiggx_physical": {
+          "min_psnr_db": 148.55987754344002,
+          "threshold_db": 74.0
+        },
+        "denoise/denoise_specular": {
+          "min_psnr_db": 132.6212740204199,
+          "threshold_db": 74.0
+        },
+        "displacement/bump_glossy": {
+          "min_psnr_db": 164.22494299459115,
+          "threshold_db": 74.0
+        },
+        "displacement/true_displacement": {
+          "min_psnr_db": 163.8566700319114,
+          "threshold_db": 74.0
+        },
+        "integrator/clamp_both": {
+          "min_psnr_db": 165.47279454510857,
+          "threshold_db": 74.0
+        },
+        "integrator/transparent_shadow": {
+          "min_psnr_db": 173.61864785378611,
+          "threshold_db": 74.0
+        },
+        "light/light_spread": {
+          "min_psnr_db": 155.08305808257515,
+          "threshold_db": 74.0
+        },
+        "light/multiple_area_lights": {
+          "min_psnr_db": 151.7861046947918,
+          "threshold_db": 74.0
+        },
+        "light_linking/light_link_simple": {
+          "min_psnr_db": 151.15648088902583,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f1": {
+          "min_psnr_db": 165.22074440779176,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f2": {
+          "min_psnr_db": 170.2617071572642,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f3": {
+          "min_psnr_db": 170.21817649514756,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_coat": {
+          "min_psnr_db": 162.1542721695141,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_thin_glass": {
+          "min_psnr_db": 142.25437672503125,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_transmission": {
+          "min_psnr_db": 167.24268275195666,
+          "threshold_db": 74.0
+        },
+        "shader/glossy_normal_map": {
+          "min_psnr_db": 161.77271478985352,
+          "threshold_db": 74.0
+        },
+        "volume/volume_scatter": {
+          "min_psnr_db": 173.56093742908928,
+          "threshold_db": 74.0
+        }
+      },
+      "threshold_db": 74.0
+    },
+    "OPTIX@NVIDIA GeForce RTX 4070 Ti SUPER": {
+      "build": "f4a75a82541d",
+      "date": "2026-12-01",
+      "floor_db": 132.63931006984018,
+      "floor_margin_db": 10.0,
+      "repeats": 3,
+      "scenes": {
+        "bake/bake_roughness": {
+          "min_psnr_db": null,
+          "threshold_db": 74.0
+        },
+        "bsdf/glossy_furnace": {
+          "min_psnr_db": 144.28541749241307,
+          "threshold_db": 74.0
+        },
+        "bsdf/metallic_multiggx_physical": {
+          "min_psnr_db": 149.13868834893944,
+          "threshold_db": 74.0
+        },
+        "denoise/denoise_specular": {
+          "min_psnr_db": 132.63931006984018,
+          "threshold_db": 74.0
+        },
+        "displacement/bump_glossy": {
+          "min_psnr_db": 164.13992264545428,
+          "threshold_db": 74.0
+        },
+        "displacement/true_displacement": {
+          "min_psnr_db": 163.29121472664693,
+          "threshold_db": 74.0
+        },
+        "integrator/clamp_both": {
+          "min_psnr_db": 165.4205522650601,
+          "threshold_db": 74.0
+        },
+        "integrator/transparent_shadow": {
+          "min_psnr_db": 173.43946153794963,
+          "threshold_db": 74.0
+        },
+        "light/light_spread": {
+          "min_psnr_db": 154.75129327611847,
+          "threshold_db": 74.0
+        },
+        "light/multiple_area_lights": {
+          "min_psnr_db": 151.75718488108976,
+          "threshold_db": 74.0
+        },
+        "light_linking/light_link_simple": {
+          "min_psnr_db": 151.06895477349656,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f1": {
+          "min_psnr_db": 165.21729405337427,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f2": {
+          "min_psnr_db": 169.62995787368078,
+          "threshold_db": 74.0
+        },
+        "motion_blur/shutter_moving_object_center#f3": {
+          "min_psnr_db": 169.93431815921042,
+          "threshold_db": 74.0
+        },
+        "osl/osl_burley_diffuse": {
+          "min_psnr_db": 144.84422637491383,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_coat": {
+          "min_psnr_db": 161.73843923272142,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_thin_glass": {
+          "min_psnr_db": 149.14628282580455,
+          "threshold_db": 74.0
+        },
+        "principled_bsdf/principled_bsdf_transmission": {
+          "min_psnr_db": 167.20237689318907,
+          "threshold_db": 74.0
+        },
+        "shader/glossy_normal_map": {
+          "min_psnr_db": 161.5500814483357,
+          "threshold_db": 74.0
+        },
+        "volume/volume_scatter": {
+          "min_psnr_db": 173.51930160560389,
+          "threshold_db": 74.0
+        }
+      },
+      "threshold_db": 74.0
+    }
+  },
+  "metric": "psnr_db, linear EXR RGB, peak 1.0",
+  "schema_version": 1
+}

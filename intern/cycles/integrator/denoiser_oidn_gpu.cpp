@@ -6,6 +6,11 @@
 
 #  include "integrator/denoiser_oidn_gpu.h"
 
+/* BEVEL: BV-PASS-FAST begin */
+#  include <cstdlib>
+#  include <mutex>
+/* BEVEL: BV-PASS-FAST end */
+
 #  include "device/device.h"
 #  include "device/oneapi/device_impl.h"
 #  include "device/queue.h"
@@ -160,6 +165,188 @@ OIDNDenoiserGPU::OIDNDenoiserGPU(Device *denoiser_device, const DenoiseParams &p
   DCHECK_EQ(params.type, DENOISER_OPENIMAGEDENOISE);
 }
 
+/* BEVEL: BV-PASS-FAST begin */
+namespace {
+
+struct BevelOIDNPersistentSlot {
+  bool occupied = false;
+  OIDNDenoiserGPU::BevelCacheKey key;
+  OIDNDevice oidn_device = nullptr;
+  OIDNFilter oidn_filter = nullptr;
+  OIDNFilter albedo_filter = nullptr;
+  OIDNFilter normal_filter = nullptr;
+  vector<uint8_t> custom_weights;
+
+  void release()
+  {
+    if (albedo_filter != nullptr) {
+      oidnReleaseFilter(albedo_filter);
+      albedo_filter = nullptr;
+    }
+    if (normal_filter != nullptr) {
+      oidnReleaseFilter(normal_filter);
+      normal_filter = nullptr;
+    }
+    if (oidn_filter != nullptr) {
+      oidnReleaseFilter(oidn_filter);
+      oidn_filter = nullptr;
+    }
+    if (oidn_device != nullptr) {
+      oidnReleaseDevice(oidn_device);
+      oidn_device = nullptr;
+    }
+    custom_weights.clear();
+    key = OIDNDenoiserGPU::BevelCacheKey{};
+    occupied = false;
+  }
+};
+
+static BevelOIDNPersistentSlot bevel_take_oidn_slot(BevelOIDNPersistentSlot &src)
+{
+  BevelOIDNPersistentSlot out;
+  out.occupied = src.occupied;
+  out.key = std::move(src.key);
+  out.oidn_device = src.oidn_device;
+  out.oidn_filter = src.oidn_filter;
+  out.albedo_filter = src.albedo_filter;
+  out.normal_filter = src.normal_filter;
+  out.custom_weights = std::move(src.custom_weights);
+
+  src.occupied = false;
+  src.key = OIDNDenoiserGPU::BevelCacheKey{};
+  src.oidn_device = nullptr;
+  src.oidn_filter = nullptr;
+  src.albedo_filter = nullptr;
+  src.normal_filter = nullptr;
+  src.custom_weights.clear();
+  return out;
+}
+
+struct BevelOIDNPersistentCache {
+  std::mutex mutex;
+  bool shutting_down = false;
+  BevelOIDNPersistentSlot slot;
+
+  ~BevelOIDNPersistentCache()
+  {
+    if (slot.occupied) {
+      slot.release();
+    }
+  }
+};
+
+static BevelOIDNPersistentCache &bevel_oidn_cache()
+{
+  static BevelOIDNPersistentCache cache;
+  return cache;
+}
+
+static string bevel_current_custom_weights_id()
+{
+  const char *custom_weight_path = getenv("CYCLES_OIDN_CUSTOM_WEIGHTS");
+  return custom_weight_path ? string(custom_weight_path) : string();
+}
+
+static OIDNDenoiserGPU::BevelCacheKey bevel_make_oidn_cache_key(const DeviceInfo &device_info,
+                                                                const DenoiserQuality quality,
+                                                                const bool use_albedo,
+                                                                const bool use_normal,
+                                                                const int max_mem)
+{
+  OIDNDenoiserGPU::BevelCacheKey key;
+  key.device_type = device_info.type;
+  key.device_num = device_info.num;
+  key.device_id = device_info.id;
+  key.quality = quality;
+  key.use_albedo = use_albedo;
+  key.use_normal = use_normal;
+  key.max_mem = max_mem;
+  key.custom_weights_id = bevel_current_custom_weights_id();
+  return key;
+}
+
+}  // namespace
+
+bool OIDNDenoiserGPU::bevel_is_cacheable_device_type(const DeviceType type)
+{
+  return type == DEVICE_CUDA || type == DEVICE_OPTIX || type == DEVICE_HIP;
+}
+
+void OIDNDenoiserGPU::bevel_clear_persistent_cache(const bool shutting_down)
+{
+  BevelOIDNPersistentCache &cache = bevel_oidn_cache();
+  BevelOIDNPersistentSlot evicted;
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (shutting_down) {
+      cache.shutting_down = true;
+    }
+    if (cache.slot.occupied) {
+      evicted = bevel_take_oidn_slot(cache.slot);
+    }
+  }
+  if (evicted.occupied) {
+    evicted.release();
+  }
+}
+
+bool OIDNDenoiserGPU::bevel_has_persistent_cache_entry()
+{
+  BevelOIDNPersistentCache &cache = bevel_oidn_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  return cache.slot.occupied;
+}
+
+OIDNDenoiserGPU::~OIDNDenoiserGPU()
+{
+  if (params_.bevel_oidn_persistent_cache && denoiser_device_ != nullptr &&
+      !denoiser_device_->have_error() && !bevel_had_oidn_error_ &&
+      bevel_is_cacheable_device_type(denoiser_device_->info.type) &&
+      base_.oidn_device_ != nullptr && base_.oidn_filter_ != nullptr)
+  {
+    BevelOIDNPersistentSlot incoming;
+    incoming.occupied = true;
+    incoming.key = bevel_cached_key_;
+    incoming.key.max_mem = max_mem_;
+    incoming.oidn_device = base_.oidn_device_;
+    incoming.oidn_filter = base_.oidn_filter_;
+    incoming.albedo_filter = base_.albedo_filter_;
+    incoming.normal_filter = base_.normal_filter_;
+    incoming.custom_weights = std::move(base_.custom_weights_);
+
+    BevelOIDNPersistentSlot evicted;
+    bool stored = false;
+    {
+      BevelOIDNPersistentCache &cache = bevel_oidn_cache();
+      std::lock_guard<std::mutex> lock(cache.mutex);
+      if (!cache.shutting_down) {
+        if (cache.slot.occupied) {
+          evicted = bevel_take_oidn_slot(cache.slot);
+        }
+        cache.slot = bevel_take_oidn_slot(incoming);
+        stored = true;
+      }
+    }
+
+    if (stored) {
+      base_.bevel_reset_detached_state();
+    }
+    else {
+      base_.custom_weights_ = std::move(incoming.custom_weights);
+      incoming.occupied = false;
+      incoming.oidn_device = nullptr;
+      incoming.oidn_filter = nullptr;
+      incoming.albedo_filter = nullptr;
+      incoming.normal_filter = nullptr;
+    }
+
+    if (evicted.occupied) {
+      evicted.release();
+    }
+  }
+}
+/* BEVEL: BV-PASS-FAST end */
+
 bool OIDNDenoiserGPU::commit_and_execute_filter(OIDNFilter filter, ExecMode mode)
 {
   const char *error_message = nullptr;
@@ -176,6 +363,12 @@ bool OIDNDenoiserGPU::commit_and_execute_filter(OIDNFilter filter, ExecMode mode
 
     /* If OIDN runs out of memory, reduce mem limit and retry */
     err = oidnGetDeviceError(base_.oidn_device_, &error_message);
+    /* BEVEL: BV-PASS-FAST begin */
+    if (err == OIDN_ERROR_OUT_OF_MEMORY) {
+      bevel_had_oidn_error_ = true;
+      bevel_clear_persistent_cache(false);
+    }
+    /* BEVEL: BV-PASS-FAST end */
     if (err != OIDN_ERROR_OUT_OF_MEMORY || max_mem_ < 200) {
       break;
     }
@@ -184,6 +377,9 @@ bool OIDNDenoiserGPU::commit_and_execute_filter(OIDNFilter filter, ExecMode mode
   }
 
   if (err != OIDN_ERROR_NONE) {
+    /* BEVEL: BV-PASS-FAST begin */
+    bevel_had_oidn_error_ = true;
+    /* BEVEL: BV-PASS-FAST end */
     if (error_message == nullptr) {
       error_message = "Unspecified OIDN error";
     }
@@ -210,6 +406,62 @@ bool OIDNDenoiserGPU::denoise_create_if_needed(DenoiseContext &context)
 
   /* Destroy existing handles before creating new ones. */
   base_.release_all_resources();
+
+  /* BEVEL: BV-PASS-FAST begin */
+  bevel_had_oidn_error_ = false;
+  const BevelCacheKey cache_key = bevel_make_oidn_cache_key(
+      denoiser_device_->info, params_.quality, use_pass_albedo, use_pass_normal, max_mem_);
+
+  if (params_.bevel_oidn_persistent_cache &&
+      bevel_is_cacheable_device_type(denoiser_device_->info.type))
+  {
+    BevelOIDNPersistentSlot hit;
+    BevelOIDNPersistentSlot evicted;
+    {
+      BevelOIDNPersistentCache &cache = bevel_oidn_cache();
+      std::lock_guard<std::mutex> lock(cache.mutex);
+      if (cache.slot.occupied) {
+        if (cache.slot.key == cache_key) {
+          hit = bevel_take_oidn_slot(cache.slot);
+        }
+        else {
+          /* Evict mismatched slot before allocating a new OIDN device so VRAM never peaks at 2. */
+          evicted = bevel_take_oidn_slot(cache.slot);
+        }
+      }
+    }
+
+    if (evicted.occupied) {
+      evicted.release();
+    }
+
+    if (hit.occupied) {
+      base_.oidn_device_ = hit.oidn_device;
+      base_.oidn_filter_ = hit.oidn_filter;
+      base_.albedo_filter_ = hit.albedo_filter;
+      base_.normal_filter_ = hit.normal_filter;
+      base_.custom_weights_ = std::move(hit.custom_weights);
+      base_.quality_ = params_.quality;
+      base_.use_pass_albedo_ = use_pass_albedo;
+      base_.use_pass_normal_ = use_pass_normal;
+      base_.is_configured_ = false;
+      base_.configured_size_ = make_int2(0, 0);
+      max_mem_ = hit.key.max_mem;
+      bevel_cached_key_ = cache_key;
+
+      if (denoiser_queue_) {
+        denoiser_queue_->init_execution();
+      }
+
+      LOG_INFO << "Bevel Pass-Fast: reused persistent OIDN GPU device/filter cache";
+      return true;
+    }
+  }
+  else if (!params_.bevel_oidn_persistent_cache) {
+    /* Release any stale cached slot from a prior Bevel render so Stock mode has full VRAM. */
+    bevel_clear_persistent_cache(false);
+  }
+  /* BEVEL: BV-PASS-FAST end */
 
   switch (denoiser_device_->info.type) {
 #  if defined(OIDN_DEVICE_SYCL) && defined(WITH_ONEAPI)
@@ -257,7 +509,16 @@ bool OIDNDenoiserGPU::denoise_create_if_needed(DenoiseContext &context)
 
   oidnCommitDevice(base_.oidn_device_);
   base_.load_custom_weights();
-  return base_.create_filters(params_.quality, use_pass_albedo, use_pass_normal);
+  /* BEVEL: BV-PASS-FAST begin */
+  const bool filters_ok = base_.create_filters(params_.quality, use_pass_albedo, use_pass_normal);
+  if (filters_ok) {
+    bevel_cached_key_ = cache_key;
+  }
+  else {
+    bevel_had_oidn_error_ = true;
+  }
+  return filters_ok;
+  /* BEVEL: BV-PASS-FAST end */
 }
 
 bool OIDNDenoiserGPU::denoise_configure_if_needed(DenoiseContext &context)
@@ -297,6 +558,15 @@ bool OIDNDenoiserGPU::denoise_run(const DenoiseContext &context, const DenoisePa
   const int64_t pixel_stride_in_bytes = context.guiding_params.pass_stride * sizeof(float);
   const int64_t row_stride_in_bytes = context.guiding_params.stride * pixel_stride_in_bytes;
 
+  /* BEVEL: BV-LT02 begin */
+  /* Light Mixer per-group passes reuse the already-prefiltered guiding buffer produced by
+   * PASS_COMBINED so accurate prefiltering does not re-filter in-place N times. */
+  const bool skip_guiding_prefilter =
+      params_.bevel_light_mixer_denoise && pass.type == PASS_COMBINED &&
+      pass.num_components == 3 && !context.albedo_replaced_with_fake &&
+      (context.buffer_params.get_pass_offset(PASS_COMBINED, PassMode::NOISY) != PASS_UNUSED);
+  /* BEVEL: BV-LT02 end */
+
   if (base_.use_pass_albedo_) {
     set_filter_pass(base_.oidn_filter_,
                     "albedo",
@@ -308,7 +578,7 @@ bool OIDNDenoiserGPU::denoise_run(const DenoiseContext &context, const DenoisePa
                     pixel_stride_in_bytes,
                     row_stride_in_bytes);
 
-    if (params_.prefilter == DENOISER_PREFILTER_ACCURATE) {
+    if (params_.prefilter == DENOISER_PREFILTER_ACCURATE && !skip_guiding_prefilter) {
       set_filter_pass(base_.albedo_filter_,
                       "albedo",
                       d_guiding_buffer,
@@ -346,7 +616,7 @@ bool OIDNDenoiserGPU::denoise_run(const DenoiseContext &context, const DenoisePa
                     pixel_stride_in_bytes,
                     row_stride_in_bytes);
 
-    if (params_.prefilter == DENOISER_PREFILTER_ACCURATE) {
+    if (params_.prefilter == DENOISER_PREFILTER_ACCURATE && !skip_guiding_prefilter) {
       set_filter_pass(base_.normal_filter_,
                       "normal",
                       d_guiding_buffer,

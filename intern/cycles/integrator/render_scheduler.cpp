@@ -4,6 +4,15 @@
 
 #include "integrator/render_scheduler.h"
 
+/* BEVEL: P15-A begin */
+#include <cstdlib>
+#include <cstring>
+/* BEVEL: P15-A end */
+
+/* BEVEL: BV-DN05 begin */
+#include "integrator/bevel_metalfx_config.h"
+/* BEVEL: BV-DN05 end */
+
 #include "scene/integrator.h"
 
 #include "session/session.h"
@@ -38,6 +47,47 @@ void RenderScheduler::set_need_schedule_rebalance(bool need_schedule_rebalance)
   need_schedule_rebalance_works_ = need_schedule_rebalance;
 }
 
+/* BEVEL: BV-P1-3 begin */
+void RenderScheduler::set_bevel_sample0_batch(bool enabled)
+{
+  bevel_sample0_batch_ = enabled;
+}
+/* BEVEL: BV-P1-3 end */
+
+/* BEVEL: BV-VP-1 begin */
+void RenderScheduler::set_bevel_mode(bool enabled)
+{
+  bevel_mode_ = enabled;
+}
+
+bool RenderScheduler::is_bevel_mode() const
+{
+  return bevel_mode_;
+}
+/* BEVEL: BV-VP-1 end */
+
+/* BEVEL: BV-MG01 begin */
+void RenderScheduler::set_bevel_multi_work_steal(bool enabled)
+{
+  bevel_multi_work_steal_ = enabled;
+  if (!enabled) {
+    state_.bevel_immediate_rebalance_requested = false;
+  }
+}
+
+bool RenderScheduler::is_bevel_multi_work_steal() const
+{
+  return bevel_multi_work_steal_;
+}
+
+void RenderScheduler::request_immediate_rebalance()
+{
+  if (bevel_multi_work_steal_ && need_schedule_rebalance_works_) {
+    state_.bevel_immediate_rebalance_requested = true;
+  }
+}
+/* BEVEL: BV-MG01 end */
+
 bool RenderScheduler::is_background() const
 {
   return background_;
@@ -56,6 +106,116 @@ bool RenderScheduler::is_denoiser_gpu_used() const
 {
   return denoiser_params_.use_gpu;
 }
+
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+bool bevel_optix_upscale2x_dims_valid(const BufferParams &buffer_params)
+{
+  if (buffer_params.width < 4 || buffer_params.height < 4 || (buffer_params.width % 2) != 0 ||
+      (buffer_params.height % 2) != 0)
+  {
+    return false;
+  }
+  if ((buffer_params.full_x % 2) != 0 || (buffer_params.full_y % 2) != 0 ||
+      (buffer_params.window_x % 2) != 0 || (buffer_params.window_y % 2) != 0)
+  {
+    return false;
+  }
+  if (buffer_params.full_width != 0 &&
+      (buffer_params.full_width < 4 || (buffer_params.full_width % 2) != 0))
+  {
+    return false;
+  }
+  if (buffer_params.full_height != 0 &&
+      (buffer_params.full_height < 4 || (buffer_params.full_height % 2) != 0))
+  {
+    return false;
+  }
+  return true;
+}
+
+bool bevel_smart_upscale_dims_valid(const BufferParams &buffer_params, const float factor)
+{
+  if (!(factor > 1.0f && factor <= 2.0f)) {
+    return false;
+  }
+  if (buffer_params.width < 8 || buffer_params.height < 8) {
+    return false;
+  }
+  const int low_w = int(buffer_params.width / factor);
+  const int low_h = int(buffer_params.height / factor);
+  if (low_w < 4 || low_w >= buffer_params.width || low_h < 4 || low_h >= buffer_params.height) {
+    return false;
+  }
+  if (buffer_params.full_width != 0) {
+    if (buffer_params.full_width < 8) {
+      return false;
+    }
+    const int low_fw = int(buffer_params.full_width / factor);
+    if (low_fw < 4 || low_fw >= buffer_params.full_width) {
+      return false;
+    }
+  }
+  if (buffer_params.full_height != 0) {
+    if (buffer_params.full_height < 8) {
+      return false;
+    }
+    const int low_fh = int(buffer_params.full_height / factor);
+    if (low_fh < 4 || low_fh >= buffer_params.full_height) {
+      return false;
+    }
+  }
+  return true;
+}
+
+float RenderScheduler::get_effective_upscale_factor() const
+{
+  if (!denoiser_params_.use || denoiser_params_.upscale_factor <= 1.0f) {
+    return 1.0f;
+  }
+
+  if (denoiser_params_.type == DENOISER_NONE) {
+    return 1.0f;
+  }
+
+  if (denoiser_params_.type == DENOISER_OPENIMAGEDENOISE) {
+    if (!background_ || tile_manager_.has_multiple_tiles() ||
+        !bevel_smart_upscale_dims_valid(buffer_params_, denoiser_params_.upscale_factor))
+    {
+      return 1.0f;
+    }
+    return denoiser_params_.upscale_factor;
+  }
+
+  if (denoiser_params_.type == DENOISER_OPTIX) {
+    if (denoiser_params_.upscale_factor != 2.0f) {
+      return 1.0f;
+    }
+    if (tile_manager_.has_multiple_tiles() || !bevel_optix_upscale2x_dims_valid(buffer_params_)) {
+      return 1.0f;
+    }
+    return 2.0f;
+  }
+
+  /* BEVEL: BV-DN05 begin */
+  if (denoiser_params_.type == DENOISER_METALFX) {
+    if (background_ || tile_manager_.has_multiple_tiles()) {
+      return 1.0f;
+    }
+    const float factor = denoiser_params_.upscale_factor;
+    const int out_w = buffer_params_.width;
+    const int out_h = buffer_params_.height;
+    const int in_w = (factor > 0.0f) ? int(out_w / factor) : 0;
+    const int in_h = (factor > 0.0f) ? int(out_h / factor) : 0;
+    if (!bevel_metalfx_validate_dimensions(in_w, in_h, out_w, out_h, factor)) {
+      return 1.0f;
+    }
+    return factor;
+  }
+  /* BEVEL: BV-DN05 end */
+
+  return denoiser_params_.upscale_factor;
+}
+/* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
 
 void RenderScheduler::set_limit_samples_per_update(const int limit_samples)
 {
@@ -76,6 +236,23 @@ bool RenderScheduler::is_adaptive_sampling_used() const
 {
   return adaptive_sampling_.use;
 }
+
+/* BEVEL: P15-A begin */
+static bool bevel_upscale_as_thresh_scale_disabled()
+{
+  const char *val = std::getenv("BEVEL_DISABLE_UPSCALE_AS_THRESH_SCALE");
+  return val != nullptr && val[0] != '\0' && std::strcmp(val, "0") != 0;
+}
+
+float RenderScheduler::get_effective_adaptive_threshold() const
+{
+  if (!bevel_mode_ || !adaptive_sampling_.use || bevel_upscale_as_thresh_scale_disabled()) {
+    return adaptive_sampling_.threshold;
+  }
+  return bevel_upscale_adaptive_threshold(adaptive_sampling_.threshold,
+                                          get_effective_upscale_factor());
+}
+/* BEVEL: P15-A end */
 
 void RenderScheduler::set_sample_params(const int num_samples,
                                         const bool use_sample_subset,
@@ -149,12 +326,18 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
   state_.total_rendered_samples = 0;
   state_.last_display_update_time = 0.0;
   state_.last_display_update_sample = -1;
+  /* BEVEL: BV-VP-1 begin */
+  state_.last_denoise_time = 0.0;
+  /* BEVEL: BV-VP-1 end */
 
   state_.last_rebalance_time = 0.0;
   state_.num_rebalance_requested = 0;
   state_.num_rebalance_changes = 0;
   state_.last_rebalance_changed = false;
   state_.need_rebalance_at_next_work = false;
+  /* BEVEL: BV-MG01 begin */
+  state_.bevel_immediate_rebalance_requested = false;
+  /* BEVEL: BV-MG01 end */
 
   /* TODO(sergey): Choose better initial value. */
   /* NOTE: The adaptive sampling settings might not be available here yet. */
@@ -170,6 +353,9 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
 
   state_.start_render_time = 0.0;
   state_.end_render_time = 0.0;
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  state_.logged_upscale_clamp = false;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
   state_.time_limit_reached = false;
 
   state_.occupancy_num_samples = 0;
@@ -229,9 +415,12 @@ bool RenderScheduler::render_work_reschedule_on_idle(RenderWork &render_work)
   }
 
   if (adaptive_sampling_.use) {
-    if (state_.adaptive_sampling_threshold > adaptive_sampling_.threshold) {
+    /* BEVEL: P15-A begin */
+    const float target_threshold = get_effective_adaptive_threshold();
+    if (state_.adaptive_sampling_threshold > target_threshold) {
       state_.adaptive_sampling_threshold = max(state_.adaptive_sampling_threshold / 2,
-                                               adaptive_sampling_.threshold);
+                                               target_threshold);
+      /* BEVEL: P15-A end */
 
       render_work.adaptive_sampling.threshold = state_.adaptive_sampling_threshold;
       render_work.adaptive_sampling.reset = true;
@@ -308,12 +497,37 @@ RenderWork RenderScheduler::get_render_work()
 
   const double time_now = time_dt();
 
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+  const float effective_upscale_factor = get_effective_upscale_factor();
+  if (denoiser_params_.use && denoiser_params_.upscale_factor > 1.0f &&
+      effective_upscale_factor == 1.0f && !state_.logged_upscale_clamp)
+  {
+    if (denoiser_params_.type == DENOISER_OPTIX) {
+      state_.logged_upscale_clamp = true;
+      LOG_INFO << "Bevel OptiX UPSCALE2X: clamping upscale_factor to 1.0 (requires even dimensions "
+                  ">= 4x4 and single tile; buffer is "
+               << buffer_params_.width << "x" << buffer_params_.height
+               << ", multi-tile=" << string_from_bool(tile_manager_.has_multiple_tiles()) << ")";
+    }
+    else if (denoiser_params_.type == DENOISER_OPENIMAGEDENOISE) {
+      state_.logged_upscale_clamp = true;
+      LOG_INFO << "Bevel Smart Upscale (OIDN): clamping upscale_factor "
+               << denoiser_params_.upscale_factor
+               << " to 1.0 (requires background F12, single tile, factor in (1.0, 2.0], and "
+                  "dimensions >= 8x8; buffer is "
+               << buffer_params_.width << "x" << buffer_params_.height
+               << ", background=" << string_from_bool(background_)
+               << ", multi-tile=" << string_from_bool(tile_manager_.has_multiple_tiles()) << ")";
+    }
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
+
   if (done()) {
     RenderWork render_work;
     render_work.resolution_divider = state_.resolution_divider;
     render_work.denoised_resolution_divider = state_.resolution_divider;
     if (denoiser_params_.use) {
-      render_work.resolution_divider *= denoiser_params_.upscale_factor;
+      render_work.resolution_divider *= effective_upscale_factor;
     }
 
     if (!set_postprocess_render_work(&render_work)) {
@@ -350,12 +564,15 @@ RenderWork RenderScheduler::get_render_work()
     state_.num_rendered_samples = 0;
     state_.total_rendered_samples = 0;
     state_.last_display_update_sample = -1;
+    /* BEVEL: BV-VP-1 begin */
+    state_.last_denoise_time = 0.0;
+    /* BEVEL: BV-VP-1 end */
   }
 
   render_work.resolution_divider = state_.resolution_divider;
   render_work.denoised_resolution_divider = state_.resolution_divider;
   if (denoiser_params_.use) {
-    render_work.resolution_divider *= denoiser_params_.upscale_factor;
+    render_work.resolution_divider *= effective_upscale_factor;
   }
   if (is_denoiser_interactive()) {
     state_.num_rendered_samples = 0;
@@ -417,6 +634,11 @@ void RenderScheduler::update_state_for_render_work(const RenderWork &render_work
   }
 
   state_.last_work_tile_was_denoised = render_work.tile.denoise;
+  /* BEVEL: BV-VP-1 begin */
+  if (render_work.tile.denoise) {
+    state_.last_denoise_time = time_now;
+  }
+  /* BEVEL: BV-VP-1 end */
   state_.tile_result_was_written |= render_work.tile.write;
   state_.full_frame_was_written |= render_work.full.write;
 }
@@ -481,13 +703,15 @@ void RenderScheduler::set_full_frame_render_work(RenderWork *render_work)
  * long it would have taken to complete it at a final resolution. */
 static double approximate_final_time(const RenderWork &render_work, const double time)
 {
-  if (render_work.resolution_divider == 1) {
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  if (render_work.denoised_resolution_divider == 1) {
     return time;
   }
 
-  const double resolution_divider_sq = render_work.resolution_divider *
-                                       render_work.resolution_divider;
+  const double resolution_divider_sq = render_work.denoised_resolution_divider *
+                                       render_work.denoised_resolution_divider;
   return time * resolution_divider_sq;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 }
 
 void RenderScheduler::report_work_begin(const RenderWork &render_work)
@@ -497,8 +721,10 @@ void RenderScheduler::report_work_begin(const RenderWork &render_work)
    * NOTE: The work might have the path trace part be all zero: this happens when a post-processing
    * work is scheduled after the path tracing. Check for whether path tracing is actually happening
    * as it is expected to happen in the first work. */
-  if (render_work.resolution_divider == pixel_size_ && render_work.path_trace.num_samples != 0 &&
-      state_.start_render_time == 0.0)
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  if (render_work.denoised_resolution_divider == pixel_size_ &&
+      render_work.path_trace.num_samples != 0 && state_.start_render_time == 0.0)
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
   {
     state_.start_render_time = time_dt();
   }
@@ -526,6 +752,12 @@ void RenderScheduler::report_path_trace_time(const RenderWork &render_work,
   }
 
   path_trace_time_.add_average(final_time_approx, render_work.path_trace.num_samples);
+
+  /* BEVEL: BV-VP-1 begin */
+  if (render_work.path_trace.num_samples > 0) {
+    last_viewport_sample_time_ = final_time_approx / render_work.path_trace.num_samples;
+  }
+  /* BEVEL: BV-VP-1 end */
 
   LOG_DEBUG << "Average path tracing time: " << path_trace_time_.get_average() << " seconds.";
 }
@@ -575,6 +807,10 @@ void RenderScheduler::report_denoise_time(const RenderWork &render_work, const d
   }
 
   denoise_time_.add_average(final_time_approx);
+
+  /* BEVEL: BV-VP-1 begin */
+  state_.last_denoise_time = time_dt();
+  /* BEVEL: BV-VP-1 end */
 
   LOG_DEBUG << "Average denoising time: " << denoise_time_.get_average() << " seconds.";
 }
@@ -671,7 +907,9 @@ string RenderScheduler::full_report() const
   if (adaptive_sampling_.use) {
     result += "  Step: " + to_string(adaptive_sampling_.adaptive_step) + "\n";
     result += "  Min Samples: " + to_string(adaptive_sampling_.min_samples) + "\n";
-    result += "  Threshold: " + to_string(adaptive_sampling_.threshold) + "\n";
+    /* BEVEL: P15-A begin */
+    result += "  Threshold: " + to_string(get_effective_adaptive_threshold()) + "\n";
+    /* BEVEL: P15-A end */
   }
 
   result += "\nDenoiser:\n";
@@ -704,6 +942,12 @@ string RenderScheduler::full_report() const
     }
 
     result += "  Passes: " + passes + "\n";
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE begin */
+    const float report_upscale = get_effective_upscale_factor();
+    if (report_upscale > 1.0f) {
+      result += string_printf("  Upscale Factor: %.2fx\n", report_upscale);
+    }
+    /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE end */
   }
 
   if (state_.num_rebalance_requested) {
@@ -801,6 +1045,11 @@ double RenderScheduler::guess_display_update_interval_in_seconds_for_num_samples
   }
 
   if (headless_) {
+    /* BEVEL: BV-MG01 begin */
+    if (bevel_multi_work_steal_ && need_schedule_rebalance_works_ && adaptive_sampling_.use) {
+      return 2.0;
+    }
+    /* BEVEL: BV-MG01 end */
     /* In headless mode do rare updates, so that the device occupancy is high, but there are still
      * progress messages printed to the logs. */
     return 30.0;
@@ -890,6 +1139,58 @@ int RenderScheduler::get_num_samples_to_path_trace() const
    * artists, and allows to gather information for a subsequent path tracing works. Do it in the
    * headless mode as well, to give some estimate of how long samples are taking. */
   if (state_.num_rendered_samples == 0 && state_.last_display_update_sample == -1) {
+    /* BEVEL: BV-P1-3 begin */
+    /* In single-device offline Bevel renders without a time limit, start with a small batch
+     * instead of a 1-sample drain so GPU wavefront occupancy is not starved on sample 0 while
+     * still respecting sample limits and adaptive sampling filter alignment. */
+    if (bevel_sample0_batch_ && (background_ || headless_) && !need_schedule_rebalance_works_ &&
+        time_limit_ == 0.0 && !is_denoiser_interactive())
+    {
+      const int max_num_samples_to_render = get_num_samples() - get_total_rendered_samples();
+      int num_samples_to_render = min(4, max_num_samples_to_render);
+      if (limit_samples_per_update_ > 0) {
+        num_samples_to_render = min(limit_samples_per_update_, num_samples_to_render);
+      }
+      if (!adaptive_sampling_.use) {
+        return num_samples_to_render;
+      }
+      const int path_trace_start_sample = get_start_sample_to_path_trace();
+      return adaptive_sampling_.align_samples(path_trace_start_sample - sample_offset_,
+                                              num_samples_to_render);
+    }
+    /* BEVEL: BV-P1-3 end */
+    /* BEVEL: BV-VP-1 begin */
+    /* In interactive Bevel viewport renders, allow time-bounded Sample-0 batching (<= 50 ms
+     * estimated first-pixel latency) once per-sample timing has been measured, keeping cold-start
+     * and heavy scenes at 1 sample so first-pixel feedback never stalls. */
+    if (bevel_mode_ && bevel_sample0_batch_ && !background_ && !headless_ &&
+        !need_schedule_rebalance_works_ && time_limit_ == 0.0 && !is_denoiser_interactive())
+    {
+      const double sample_time_div1 = (path_trace_time_.get_average() > 0.0) ?
+                                          path_trace_time_.get_average() :
+                                          last_viewport_sample_time_;
+      if (sample_time_div1 > 0.0) {
+        const double est_sample_time = sample_time_div1 / double(pixel_size_ * pixel_size_);
+        static constexpr double kBevelViewportSample0TimeCap = 0.05;
+        const int max_for_time = int(kBevelViewportSample0TimeCap / est_sample_time);
+        if (max_for_time >= 2) {
+          const int max_num_samples_to_render = get_num_samples() - get_total_rendered_samples();
+          int num_samples_to_render = min(min(4, max_for_time), max_num_samples_to_render);
+          if (limit_samples_per_update_ > 0) {
+            num_samples_to_render = min(limit_samples_per_update_, num_samples_to_render);
+          }
+          if (num_samples_to_render > 1) {
+            if (!adaptive_sampling_.use) {
+              return num_samples_to_render;
+            }
+            const int path_trace_start_sample = get_start_sample_to_path_trace();
+            return adaptive_sampling_.align_samples(path_trace_start_sample - sample_offset_,
+                                                    num_samples_to_render);
+          }
+        }
+      }
+    }
+    /* BEVEL: BV-VP-1 end */
     return 1;
   }
 
@@ -910,7 +1211,15 @@ int RenderScheduler::get_num_samples_to_path_trace() const
 
   /* When enough statistics is available and doing an offline rendering prefer to keep device
    * occupied. */
-  if (state_.occupancy_num_samples && (background_ || headless_)) {
+  /* BEVEL: BV-VP-1 begin */
+  /* In Bevel mode, also unlock occupancy compensation in interactive viewport (!background_ &&
+   * !headless_) with a tight frame-time cap (<= 125 ms) so adaptive-sampling pixel convergence
+   * does not starve GPU occupancy while keeping UI interaction responsive. Stock Cycles
+   * (!bevel_mode_) stays strictly offline-only. */
+  const bool allow_viewport_occupancy = bevel_mode_ && !background_ && !headless_ &&
+                                        !is_denoiser_interactive();
+  if (state_.occupancy_num_samples && (background_ || headless_ || allow_viewport_occupancy)) {
+    /* BEVEL: BV-VP-1 end */
     /* Keep occupancy at about 0.5 (this is more of an empirical figure which seems to match scenes
      * with good performance without forcing occupancy to be higher). */
     int num_samples_to_occupy = state_.occupancy_num_samples;
@@ -930,6 +1239,11 @@ int RenderScheduler::get_num_samples_to_path_trace() const
     if (headless_) {
       /* In the headless (command-line) render "over-scheduling" is not as bad, as it ensures the
        * best possible render time. */
+      /* BEVEL: BV-MG01 begin */
+      if (bevel_multi_work_steal_ && need_schedule_rebalance_works_ && adaptive_sampling_.use) {
+        path_tracing_time_limit = 2.0;
+      }
+      /* BEVEL: BV-MG01 end */
     }
     else if (background_) {
       /* For the first few seconds prefer quicker updates, giving it a better chance for artists
@@ -942,12 +1256,20 @@ int RenderScheduler::get_num_samples_to_path_trace() const
       else {
         path_tracing_time_limit = 15.0;
       }
+      /* BEVEL: BV-MG01 begin */
+      if (bevel_multi_work_steal_ && need_schedule_rebalance_works_ && adaptive_sampling_.use) {
+        path_tracing_time_limit = min(path_tracing_time_limit, 2.0);
+      }
+      /* BEVEL: BV-MG01 end */
     }
     else {
       /* Viewport render: prefer faster updates over overall render time reduction. */
-      /* TODO: Look into enabling this entire code-path for the viewport as well, allowing
-       * compensation even in viewport (currently parent scope checks for non-viewport render). */
-      path_tracing_time_limit = guess_display_update_interval_in_seconds();
+      /* BEVEL: BV-VP-1 begin */
+      /* Cap boosted viewport chunks to <= 125 ms so UI orbit/cancel never stutters. */
+      static constexpr double kBevelViewportOccupancyTimeLimit = 0.125;
+      path_tracing_time_limit = min(guess_display_update_interval_in_seconds(),
+                                    kBevelViewportOccupancyTimeLimit);
+      /* BEVEL: BV-VP-1 end */
     }
     if (time_limit_ != 0.0 && state_.start_render_time != 0.0) {
       const double remaining_render_time = max(
@@ -963,8 +1285,11 @@ int RenderScheduler::get_num_samples_to_path_trace() const
       /* Use the per-sample time from the previously rendered batch of samples, so that the
        * correction is applied much quicker. Also use the predicted increase in performance from
        * increased occupancy. */
-      const double predicted_render_time = num_samples_to_occupy *
-                                           path_trace_time_.get_last_sample_time() /
+      const double last_sample_time = (!background_ && !headless_) ?
+                                          (path_trace_time_.get_last_sample_time() /
+                                           double(pixel_size_ * pixel_size_)) :
+                                          path_trace_time_.get_last_sample_time();
+      const double predicted_render_time = num_samples_to_occupy * last_sample_time /
                                            ratio_to_increase_occupancy;
       if (predicted_render_time > path_tracing_time_limit) {
         num_samples_to_occupy = lround(num_samples_to_occupy *
@@ -1025,11 +1350,14 @@ bool RenderScheduler::work_need_adaptive_filter() const
 
 float RenderScheduler::work_adaptive_threshold() const
 {
+  /* BEVEL: P15-A begin */
+  const float effective_threshold = get_effective_adaptive_threshold();
   if (!use_progressive_noise_floor_) {
-    return adaptive_sampling_.threshold;
+    return effective_threshold;
   }
 
-  return max(state_.adaptive_sampling_threshold, adaptive_sampling_.threshold);
+  return max(state_.adaptive_sampling_threshold, effective_threshold);
+  /* BEVEL: P15-A end */
 }
 
 bool RenderScheduler::work_need_denoise(bool &delayed, bool &ready_to_display)
@@ -1090,6 +1418,21 @@ bool RenderScheduler::work_need_denoise(bool &delayed, bool &ready_to_display)
   /* TODO(sergey): Consider making time interval and sample configurable. */
   delayed = (path_trace_time_.get_wall() > 4 && num_samples_finished >= 20 &&
              (time_dt() - state_.last_display_update_time) < 1.0);
+
+  /* BEVEL: BV-VP-1 begin */
+  /* Throttle redundant early-sample denoise passes when full-res samples arrive very quickly
+   * after navigation stops (< 150 ms since the last denoise). Sample 1 / start_sample, the first
+   * post-navigation frame (last_denoise_time == 0.0), navigation frames, and the final sample
+   * always denoise immediately. Stock Cycles (!bevel_mode_) stays unchanged. */
+  if (!delayed && bevel_mode_ && state_.resolution_divider == pixel_size_ &&
+      state_.last_denoise_time > 0.0)
+  {
+    static constexpr double kBevelEarlyDenoiseMinInterval = 0.15;
+    if ((time_dt() - state_.last_denoise_time) < kBevelEarlyDenoiseMinInterval) {
+      delayed = true;
+    }
+  }
+  /* BEVEL: BV-VP-1 end */
 
   return !delayed;
 }
@@ -1159,6 +1502,14 @@ bool RenderScheduler::work_need_rebalance()
     return false;
   }
 
+  /* BEVEL: BV-MG01 begin */
+  if (bevel_multi_work_steal_ && state_.bevel_immediate_rebalance_requested) {
+    state_.bevel_immediate_rebalance_requested = false;
+    state_.need_rebalance_at_next_work = false;
+    return true;
+  }
+  /* BEVEL: BV-MG01 end */
+
   if (state_.need_rebalance_at_next_work) {
     state_.need_rebalance_at_next_work = false;
     return true;
@@ -1175,6 +1526,9 @@ void RenderScheduler::update_start_resolution_divider()
 {
   if (is_denoiser_interactive()) {
     start_resolution_divider_ = 1;
+    /* BEVEL: BV-VP-1 begin */
+    has_measured_resolution_divider_ = false;
+    /* BEVEL: BV-VP-1 end */
     return;
   }
 
@@ -1211,22 +1565,85 @@ void RenderScheduler::update_start_resolution_divider()
   /* Allow some percent of tolerance, so that if the render time is close enough to the higher
    * resolution we prefer to use it instead of going way lower resolution and time way below the
    * desired one. */
+  const double target_time = desired_update_interval_in_seconds * 1.4;
   const int resolution_divider_for_update = calculate_resolution_divider_for_time(
-      desired_update_interval_in_seconds * 1.4, actual_time_per_update);
+      target_time, actual_time_per_update);
 
-  /* TODO(sergey): Need to add hysteresis to avoid resolution divider bouncing around when actual
-   * render time is somewhere on a boundary between two resolutions. */
+  /* BEVEL: BV-VP-1 begin */
+  /* Apply +/-15% hysteresis around resolution-divider boundaries in Bevel mode so minor render-
+   * time jitter during camera orbit does not ping-pong the viewport pixel size. */
+  int next_resolution_divider = resolution_divider_for_update;
+  if (bevel_mode_ && has_measured_resolution_divider_ && start_resolution_divider_ > 0) {
+    static constexpr double kBevelDividerHysteresis = 0.15;
+    const int clamped_prev = min(start_resolution_divider_, max_res_divider_for_desired_size);
+    const int clamped_candidate = min(resolution_divider_for_update,
+                                      max_res_divider_for_desired_size);
+    if (clamped_candidate > clamped_prev) {
+      const int divider_up = calculate_resolution_divider_for_time(
+          target_time * (1.0 + kBevelDividerHysteresis), actual_time_per_update);
+      if (min(divider_up, max_res_divider_for_desired_size) <= clamped_prev) {
+        next_resolution_divider = clamped_prev;
+      }
+    }
+    else if (clamped_candidate < clamped_prev) {
+      const int divider_down = calculate_resolution_divider_for_time(
+          target_time * (1.0 - kBevelDividerHysteresis), actual_time_per_update);
+      if (min(divider_down, max_res_divider_for_desired_size) >= clamped_prev) {
+        next_resolution_divider = clamped_prev;
+      }
+    }
+  }
+  has_measured_resolution_divider_ = true;
+  /* BEVEL: BV-VP-1 end */
 
   /* Don't let resolution drop below the desired one. It's better to be slow than provide an
    * unreadable viewport render. */
-  start_resolution_divider_ = min(resolution_divider_for_update, max_res_divider_for_desired_size);
+  start_resolution_divider_ = min(next_resolution_divider, max_res_divider_for_desired_size);
 
   LOG_DEBUG << "Calculated resolution divider is " << start_resolution_divider_;
 }
 
 double RenderScheduler::guess_viewport_navigation_update_interval_in_seconds() const
 {
-  if (is_denoise_active_during_update()) {
+  const bool denoise_active = is_denoise_active_during_update();
+  const bool gpu_denoise = denoise_active &&
+                           (denoiser_params_.use_gpu || denoiser_params_.type == DENOISER_OPTIX);
+
+  /* BEVEL: BV-VP-CAMFAST begin */
+  /* 60 Hz budgeted viewport navigation target in Bevel interactive mode: once real first-frame
+   * timing has been measured (`first_render_time_.path_trace_per_sample > 0.0`), upgrade the
+   * navigation target to 60 Hz (`1.0 / 60.0` s) when the scene is fast enough to render smoothly
+   * without becoming blocky (`<= 2 * pixel_size_` non-denoised, `<= pixel_size_` with GPU
+   * denoising so 24 Hz full-res scenes never downgrade to half-res). Pre-measurement, CPU-denoised,
+   * heavy, offline, and Stock renders keep exact upstream / BV-VP-1 targets. */
+  if (bevel_mode_ && !background_ && !headless_ && (!denoise_active || gpu_denoise) &&
+      first_render_time_.path_trace_per_sample > 0.0)
+  {
+    const double actual_time_per_update = first_render_time_.path_trace_per_sample +
+                                          first_render_time_.denoise_time +
+                                          first_render_time_.display_update_time;
+    if (actual_time_per_update > 0.0) {
+      static constexpr double kBevelNav60HzInterval = 1.0 / 60.0;
+      const int candidate_60hz = calculate_resolution_divider_for_time(
+          kBevelNav60HzInterval * 1.4, actual_time_per_update);
+      const int max_60hz_divider = denoise_active ? pixel_size_ : (2 * pixel_size_);
+      if (candidate_60hz <= max_60hz_divider) {
+        return kBevelNav60HzInterval;
+      }
+    }
+  }
+  /* BEVEL: BV-VP-CAMFAST end */
+
+  if (denoise_active) {
+    /* BEVEL: BV-VP-1 begin */
+    /* Stock Cycles throttles denoised navigation to 12 FPS assuming CPU OpenImageDenoise. When
+     * Bevel mode is active and denoising runs on GPU (GPU OIDN or hardware OptiX denoiser), raise
+     * the navigation target to 24 FPS for smoother camera orbit. CPU OIDN and Stock Cycles stay
+     * at 12 FPS. */
+    if (bevel_mode_ && gpu_denoise) {
+      return 1.0 / 24.0;
+    }
+    /* BEVEL: BV-VP-1 end */
     /* Use lower value than the non-denoised case to allow having more pixels to reconstruct the
      * image from. With the faster updates and extra compute required the resolution becomes too
      * low to give usable feedback. */
@@ -1261,13 +1678,20 @@ bool RenderScheduler::is_denoise_active_during_update() const
 
 bool RenderScheduler::is_denoiser_interactive() const
 {
-  return denoiser_params_.use && denoiser_params_.type == DENOISER_DLSS;
+  return denoiser_params_.use &&
+         (denoiser_params_.type == DENOISER_DLSS
+          /* BEVEL: BV-DN05 begin */
+          || denoiser_params_.type == DENOISER_METALFX
+          /* BEVEL: BV-DN05 end */
+         );
 }
 
 bool RenderScheduler::work_is_usable_for_first_render_estimation(const RenderWork &render_work)
 {
-  return render_work.resolution_divider == pixel_size_ &&
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  return render_work.denoised_resolution_divider == pixel_size_ &&
          render_work.path_trace.start_sample == sample_offset_;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 }
 
 bool RenderScheduler::work_report_reset_average(const RenderWork &render_work)
@@ -1277,7 +1701,9 @@ bool RenderScheduler::work_report_reset_average(const RenderWork &render_work)
    * incorrect result when trying to estimate time which would have spent on the final resolution.
    *
    * So we only accumulate average for the latest resolution divider which was rendered. */
-  return render_work.resolution_divider != pixel_size_;
+  /* BEVEL: BV-OPTIX-UPSCALE2X begin */
+  return render_work.denoised_resolution_divider != pixel_size_;
+  /* BEVEL: BV-OPTIX-UPSCALE2X end */
 }
 
 void RenderScheduler::check_time_limit_reached()
@@ -1308,7 +1734,7 @@ void RenderScheduler::check_time_limit_reached()
  */
 
 int RenderScheduler::calculate_resolution_divider_for_time(const double desired_time,
-                                                           const double actual_time)
+                                                           const double actual_time) const
 {
   const double ratio_between_times = actual_time / desired_time;
 

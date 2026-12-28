@@ -4,9 +4,12 @@
 
 #include "session/tile.h"
 
+#include <algorithm> /* BEVEL: BV-B5-7 */
 #include <atomic>
+#include <cstring> /* BEVEL: BV-B5-7 */
 
 #include "graph/node.h"
+#include "integrator/bevel_temporal_record.h" /* BEVEL: BV-B5-7 */
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/film.h"
@@ -14,10 +17,12 @@
 #include "scene/scene.h"
 #include "session/session.h"
 
+#include "util/half.h" /* BEVEL: BV-B5-7 */
 #include "util/log.h"
 #include "util/path.h"
 #include "util/string.h"
 #include "util/system.h"
+#include "util/tbb.h" /* BEVEL: BV-B5-7 */
 #include "util/time.h"
 #include "util/types.h"
 
@@ -660,5 +665,186 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
 
   return true;
 }
+
+/* BEVEL: BV-B3-4 begin */
+bool bevel_full_buffer_image_spec(ImageSpec *image_spec,
+                                  const BufferParams &buffer_params,
+                                  const DenoiseParams &denoise_params)
+{
+  return configure_image_spec_from_buffer(image_spec, buffer_params) &&
+         node_to_image_spec_atttributes(image_spec, &denoise_params, ATTR_DENOISE_SOCKET_PREFIX);
+}
+/* BEVEL: BV-B3-4 end */
+
+/* BEVEL: BV-B5-7 begin */
+namespace {
+
+/* The decode threads the last exact read on this thread applied (`bevel_read_image_exact_threads`). */
+thread_local int g_exact_read_threads = 0;
+
+/* A stored half as float. Cycles' `half_to_float` keeps subnormals whatever the float mode, but maps
+ * half Inf and NaN (exponent 0x1f) to finite values (`util/half.h`), so those are built here:
+ * sign, an all-ones exponent and the mantissa. */
+inline float exact_half_to_float(const uint16_t h)
+{
+  if ((h & 0x7c00u) == 0x7c00u) {
+    const uint32_t bits = (uint32_t(h & 0x8000u) << 16) | 0x7f800000u |
+                          (uint32_t(h & 0x03ffu) << 13);
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+  }
+  return half_to_float(half(h));
+}
+
+/* Converts `num_pixels` pixels of native, per-channel data into FLOAT. */
+void convert_native(const uint8_t *native,
+                    const size_t num_pixels,
+                    const size_t native_bytes,
+                    const vector<size_t> &offsets,
+                    const vector<uint8_t> &half_channel,
+                    float *pixels)
+{
+  const int n = int(offsets.size());
+  constexpr size_t block = 4096;
+  parallel_for(size_t(0), (num_pixels + block - 1) / block, [&](const size_t b) {
+    const size_t end = std::min(num_pixels, (b + 1) * block);
+    for (size_t p = b * block; p < end; p++) {
+      const uint8_t *src = native + p * native_bytes;
+      float *dst = pixels + p * n;
+      for (int i = 0; i < n; i++) {
+        if (half_channel[i]) {
+          uint16_t h;
+          memcpy(&h, src + offsets[i], sizeof(h));
+          dst[i] = exact_half_to_float(h);
+        }
+        else {
+          memcpy(dst + i, src + offsets[i], sizeof(float));
+        }
+      }
+    }
+  });
+}
+
+}  // namespace
+
+int bevel_read_image_exact_threads()
+{
+  return g_exact_read_threads;
+}
+
+bool bevel_read_image_exact(ImageInput *in,
+                            const int subimage,
+                            const int chbegin,
+                            const int chend,
+                            float *pixels,
+                            const int decode_threads)
+{
+  /* -1: the calling thread's record decode cap (the overlap worker's, 0 elsewhere). */
+  const int threads = decode_threads < 0 ? bevel_temporal_record_decode_threads() :
+                                           decode_threads;
+  g_exact_read_threads = threads;
+  if (threads > 0) {
+    in->threads(threads);
+  }
+  if (!in->seek_subimage(subimage, 0)) {
+    return false;
+  }
+  const ImageSpec &spec = in->spec();
+  const int n = chend - chbegin;
+  bool any_half = false;
+  for (int c = chbegin; c < chend; c++) {
+    const TypeDesc format = spec.channelformat(c);
+    if (format == TypeDesc::HALF) {
+      any_half = true;
+    }
+    else if (format != TypeDesc::FLOAT) {
+      /* Not a record layout: the stock conversion. */
+      return in->read_image(subimage, 0, chbegin, chend, TypeDesc::FLOAT, pixels);
+    }
+  }
+  if (!any_half) {
+    return in->read_image(subimage, 0, chbegin, chend, TypeDesc::FLOAT, pixels);
+  }
+  /* Every channel as stored (native, per channel), then converted here. */
+  size_t native_bytes = 0;
+  vector<size_t> offsets(n);
+  vector<uint8_t> half_channel(n);
+  for (int i = 0; i < n; i++) {
+    offsets[i] = native_bytes;
+    half_channel[i] = spec.channelformat(chbegin + i) == TypeDesc::HALF;
+    native_bytes += half_channel[i] ? sizeof(uint16_t) : sizeof(float);
+  }
+  const size_t row_pixels = size_t(spec.width);
+  if (spec.tile_width == 0 && spec.depth <= 1) {
+    /* Scanline files (records): strips of rows, so the native copy stays a strip, not a frame.
+     * 256 rows are 16 zip chunks, which OIIO still decompresses in parallel. */
+    constexpr int strip_rows = 256;
+    vector<uint8_t> native(row_pixels * std::min(strip_rows, spec.height) * native_bytes);
+    for (int y = 0; y < spec.height; y += strip_rows) {
+      const int rows = std::min(strip_rows, spec.height - y);
+      if (!in->read_scanlines(subimage,
+                              0,
+                              spec.y + y,
+                              spec.y + y + rows,
+                              0,
+                              chbegin,
+                              chend,
+                              TypeDesc::UNKNOWN,
+                              native.data()))
+      {
+        return false;
+      }
+      convert_native(native.data(),
+                     row_pixels * rows,
+                     native_bytes,
+                     offsets,
+                     half_channel,
+                     pixels + size_t(y) * row_pixels * n);
+    }
+    return true;
+  }
+  const size_t num_pixels = row_pixels * spec.height * std::max(spec.depth, 1);
+  vector<uint8_t> native(num_pixels * native_bytes);
+  if (!in->read_image(subimage, 0, chbegin, chend, TypeDesc::UNKNOWN, native.data())) {
+    return false;
+  }
+  convert_native(native.data(), num_pixels, native_bytes, offsets, half_channel, pixels);
+  return true;
+}
+
+bool bevel_read_full_buffer_from_disk(const string_view filename,
+                                      RenderBuffers *buffers,
+                                      DenoiseParams *denoise_params,
+                                      const int decode_threads)
+{
+  unique_ptr<ImageInput> in(ImageInput::open(filename));
+  if (!in) {
+    LOG_ERROR << "Error opening tile file " << filename;
+    return false;
+  }
+  const ImageSpec &image_spec = in->spec();
+  BufferParams buffer_params;
+  if (!buffer_params_from_image_spec_atttributes(&buffer_params, image_spec)) {
+    return false;
+  }
+  buffers->reset(buffer_params);
+  if (!node_from_image_spec_atttributes(denoise_params, image_spec, ATTR_DENOISE_SOCKET_PREFIX)) {
+    return false;
+  }
+  const int num_channels = image_spec.nchannels;
+  if (!bevel_read_image_exact(
+          in.get(), 0, 0, num_channels, buffers->buffer.data(), decode_threads))
+  {
+    LOG_ERROR << "Error reading pixels from the tile file " << in->geterror();
+    return false;
+  }
+  if (!in->close()) {
+    LOG_ERROR << "Error closing tile file " << in->geterror();
+    return false;
+  }
+  return true;
+}
+/* BEVEL: BV-B5-7 end */
 
 CCL_NAMESPACE_END

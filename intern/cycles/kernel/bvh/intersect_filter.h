@@ -26,6 +26,12 @@
 #include "kernel/integrator/state_util.h"
 #include "kernel/types.h"
 
+/* BEVEL: BV-B10-3 / BV-GLASS-SHADOW begin */
+#if defined(__BEVEL_CUTOUT__) || defined(__BEVEL_GLASS_SHADOW__)
+#  include "kernel/geom/bevel_cutout_state.h"
+#endif
+/* BEVEL: BV-B10-3 / BV-GLASS-SHADOW end */
+
 CCL_NAMESPACE_BEGIN
 
 enum IntersectionTest : uint {
@@ -167,7 +173,14 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
   /* Detect if this surface has a shader with transparent shadows. */
   /* TODO: optimize so primitive visibility flag indicates if the primitive has a transparent
    * shadow shader? */
+#  if defined(__BEVEL_CUTOUT__) || defined(__BEVEL_GLASS_SHADOW__)
+  /* BEVEL: BV-OPTIX-SHADOW-FILTER-FUSE begin */
+  const int shader = intersection_get_shader_from_isect_prim(kg, isect.prim, isect.type);
+  const int shader_flags = kernel_data_fetch(shaders, shader).flags;
+  /* BEVEL: BV-OPTIX-SHADOW-FILTER-FUSE end */
+#  else
   const int shader_flags = intersection_get_shader_flags(kg, isect.prim, isect.type);
+#  endif
   if ((shader_flags & SD_HAS_TRANSPARENT_SHADOW) == 0) {
     /* No transparent shadows for the shader, all light is blocked, and we can stop immediately. */
     payload.throughput = zero_float3();
@@ -199,6 +212,43 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
       }
     }
   }
+#  endif
+
+#  if defined(__BEVEL_CUTOUT__) || defined(__BEVEL_GLASS_SHADOW__)
+  /* BEVEL: BV-OPTIX-SHADOW-FILTER-FUSE begin */
+  /* Fused Architectural Glass Shadow Shortcut (`BV-GLASS-SHADOW`) + Fast Cut-Out Shadows
+   * (`BV-B10-3`): passes the already-fetched `shader` index and reads `bevel_cutout_shader[shader]`
+   * once instead of re-fetching `tri_shader[prim]` and `bevel_cutout_shader[shader]` twice. */
+  if constexpr ((enabled_primitive_types & PRIMITIVE_TRIANGLE) != 0) {
+    if ((kernel_data.kernel_features &
+         (KERNEL_FEATURE_BEVEL_GLASS_SHADOW | KERNEL_FEATURE_BEVEL_CUTOUT)) &&
+        (isect.type & PRIMITIVE_TRIANGLE) != 0)
+    {
+      uint bevel_hits = payload.num_transparent_hits;
+      float3 bevel_throughput = payload.throughput;
+      const int bevel_action = bevel_shadow_filter_resolve(kg,
+                                                           state,
+                                                           shader,
+                                                           isect.object,
+                                                           isect.prim,
+                                                           isect.type,
+                                                           isect.u,
+                                                           isect.v,
+                                                           &bevel_hits,
+                                                           payload.max_transparent_hits,
+                                                           &bevel_throughput);
+      if (bevel_action == BEVEL_SHADOW_FILTER_BLOCK) {
+        payload.throughput = zero_float3();
+        return false;
+      }
+      if (bevel_action == BEVEL_SHADOW_FILTER_SKIP) {
+        payload.num_transparent_hits = bevel_hits;
+        payload.throughput = bevel_throughput;
+        return true;
+      }
+    }
+  }
+  /* BEVEL: BV-OPTIX-SHADOW-FILTER-FUSE end */
 #  endif
 
   /* Only count transparent bounces, volume bounds bounces are counted when shading. */

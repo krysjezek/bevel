@@ -289,6 +289,21 @@ def enum_dlss_denoiser(self, context):
     return []
 
 
+# BEVEL: BV-DN05 begin
+def enum_metalfx_denoiser(self, context):
+    import _cycles
+    if not _cycles.with_metalfx:
+        return []
+    if self is not None and getattr(self, "bevel_mode", 'BEVEL') != 'BEVEL':
+        return []
+    if (not context or bool(
+            context.preferences.addons[__package__].preferences.get_devices_for_type('METAL'))):
+        return [('METALFX', "MetalFX",
+                 n_("Use Apple MetalFX Temporal Denoiser (macOS 26+)"), 16)]
+    return []
+# BEVEL: BV-DN05 end
+
+
 def enum_optix_denoiser(self, context):
     if not context or bool(context.preferences.addons[__package__].preferences.get_devices_for_type('OPTIX')):
         return [('OPTIX', "OptiX", n_(
@@ -300,8 +315,11 @@ def enum_preview_denoiser(self, context):
     optix_items = enum_optix_denoiser(self, context)
     oidn_items = enum_openimagedenoise_denoiser(self, context)
     dlss_items = enum_dlss_denoiser(self, context)
+    # BEVEL: BV-DN05 begin
+    metalfx_items = enum_metalfx_denoiser(self, context)
+    # BEVEL: BV-DN05 end
 
-    if len(optix_items) or len(oidn_items) or len(dlss_items):
+    if len(optix_items) or len(oidn_items) or len(dlss_items) or len(metalfx_items):
         items = [
             ('AUTO',
              "Automatic",
@@ -314,6 +332,9 @@ def enum_preview_denoiser(self, context):
     items += optix_items
     items += oidn_items
     items += dlss_items
+    # BEVEL: BV-DN05 begin
+    items += metalfx_items
+    # BEVEL: BV-DN05 end
     return items
 
 
@@ -414,6 +435,135 @@ def update_world(self, context):
     context.scene.world.update_tag()
 
 
+# BEVEL: F0 begin
+enum_bevel_mode = (
+    ('BEVEL', "Bevel Engine", "Enable Bevel look-neutral rendering improvements", 0),
+    ('STOCK', "Stock Cycles", "Disable all Bevel hooks and fall back to Stock Cycles 5.3", 1),
+)
+
+
+def update_bevel_mode(self, context):
+    if getattr(self, "id_data", None) is not None:
+        self.id_data.update_tag()
+    if context is not None:
+        view_layer = getattr(context, "view_layer", None)
+        if view_layer is not None:
+            view_layer.update_render_passes()
+# BEVEL: F0 end
+
+
+# BEVEL: BV-B3-3 begin
+enum_bevel_temporal_mode = (
+    ('STABLE', "Stable", "Stable — steadier motion, after denoising", 0),
+    ('ACCUMULATE', "Accumulate", "Accumulate — more effective samples, before denoising", 1),
+    # BEVEL: BV-B3-10
+    ('BOTH', "Both", "Both — accumulate then stable (cleanest)", 2),
+)
+# BEVEL: BV-B3-3 end
+
+
+# BEVEL: BV-SMART-UPSCALE begin
+enum_bevel_smart_upscale = (
+    ('OFF', "Off", "Render at full native resolution", 0),
+    (
+        'QUALITY',
+        "Quality (67%)",
+        "Cross-platform 67% OIDN render + Anti-Ringed Lanczos-3 + AMD FidelityFX RCAS sharpening",
+        1,
+    ),
+    (
+        'PERFORMANCE',
+        "Performance (50%)",
+        "Cross-platform 50% OIDN render + Anti-Ringed Lanczos-3 + AMD FidelityFX RCAS sharpening",
+        2,
+    ),
+    (
+        'OPTIX_2X',
+        "OptiX 2x (50%, NVIDIA)",
+        "NVIDIA OptiX AI 2x upscaled render + AMD FidelityFX RCAS sharpening (requires OptiX GPU and even dimensions)",
+        3,
+    ),
+)
+# BEVEL: BV-SMART-UPSCALE end
+
+
+# BEVEL: BV-LOOKDEV-CLAY begin
+enum_bevel_lookdev_override = (
+    ('OFF', "Off", "Render normal scene materials", 0),
+    (
+        'CLAY',
+        "Clay",
+        "Override surfaces with neutral diffuse clay while preserving lights, emissives, world, and pure volumes",
+        1,
+    ),
+    (
+        'CLAY_PRESERVE_GLASS',
+        "Clay (Keep Glass)",
+        "Override surfaces with neutral clay while keeping glass, transparent windows, lights, emissives, world, and pure volumes intact",
+        2,
+    ),
+    (
+        'CLAY_WIREFRAME',
+        "Clay + Wireframe",
+        "Override surfaces with neutral clay and crisp pixel-width wireframe edges while preserving lights, emissives, world, and pure volumes",
+        3,
+    ),
+)
+
+
+def update_bevel_lookdev_override(self, context):
+    """Tag scene update for instant viewport lookdev override without invalidating render passes."""
+    id_data = getattr(self, "id_data", None)
+    if id_data is not None and hasattr(id_data, "update_tag"):
+        id_data.update_tag()
+# BEVEL: BV-LOOKDEV-CLAY end
+
+
+# BEVEL: BV-DISP begin
+def bevel_disp_tag_update(self, context):
+    """Safely tag active material and depsgraph so Persistent Data / viewport re-syncs."""
+    id_data = getattr(self, "id_data", None)
+    if id_data is not None and hasattr(id_data, "update_tag"):
+        id_data.update_tag()
+    if context is not None:
+        mat = getattr(context, "material", None)
+        if mat is not None and mat is not id_data and hasattr(mat, "update_tag"):
+            mat.update_tag()
+        get_dg = getattr(context, "evaluated_depsgraph_get", None)
+        if callable(get_dg):
+            try:
+                dg = get_dg()
+                if dg is not None:
+                    dg.update()
+            except Exception:
+                pass
+# BEVEL: BV-DISP end
+
+
+# BEVEL: BV-CRAFT begin
+def bevel_lt04_tag_update(self, context):
+    """Safely tag light or world datablock so viewport / Persistent Data re-syncs."""
+    id_data = getattr(self, "id_data", None)
+    if id_data is not None and hasattr(id_data, "update_tag"):
+        id_data.update_tag()
+    if context is not None:
+        world = getattr(getattr(context, "scene", None), "world", None)
+        if world is not None and world is id_data:
+            world.update_tag()
+
+
+def bevel_node_tag_update(self, context):
+    """Safely tag shader node tree and active material when a Bevel node option changes."""
+    id_data = getattr(self, "id_data", None)
+    if id_data is not None and hasattr(id_data, "update_tag"):
+        id_data.update_tag()
+    if context is not None:
+        mat = getattr(context, "material", None)
+        if mat is not None and hasattr(mat, "update_tag"):
+            mat.update_tag()
+# BEVEL: BV-CRAFT end
+
+
 def set_transform_preview_pause(self, value, current_value, is_set):
     warnings.warn(
         "'CyclesRenderSettings.preview_pause' has no effect anymore and will "
@@ -426,6 +576,414 @@ def set_transform_preview_pause(self, value, current_value, is_set):
 
 class CyclesRenderSettings(bpy.types.PropertyGroup):
     __slots__ = ()
+
+    # BEVEL: F0 begin
+    bevel_mode: EnumProperty(
+        name="Engine Mode",
+        description="Select between Bevel look-neutral rendering improvements and Stock Cycles 5.3 fallback (all Bevel hooks disabled)",
+        items=enum_bevel_mode,
+        default='BEVEL',
+        update=update_bevel_mode,
+    )
+    # BEVEL: F0 end
+
+    # BEVEL: BV-B1-1 begin
+    bevel_adaptive_budget: BoolProperty(
+        name="Budget-Aware Adaptive Sampling",
+        description=(
+            "Opt-in: for final renders and interactive viewport sessions with an automatic "
+            "adaptive minimum, let converged pixels stop earlier instead of waiting for the full "
+            "threshold-based minimum. Ignored in material previews and in Stock Cycles mode. "
+            "Caution: dark or heavily alpha-mapped scenes (for example foliage) can lose brightness "
+            "at low sample counts; compare against a render with this off before a final render"
+        ),
+        default=False,
+    )
+    # BEVEL: BV-B1-1 end
+
+    # BEVEL: BV-B1-4 begin
+    bevel_path_pool: BoolProperty(
+        name="Larger GPU Path Pool",
+        description=(
+            "On CUDA and OptiX, keep up to 4x more paths in flight on the GPU for final renders "
+            "(capped to 2x on desktop display GPUs and in the interactive viewport), using at most "
+            "half of the free video memory. Faster with the same image, at the cost of more video "
+            "memory. Ignored on other devices and in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B1-4 end
+
+    # BEVEL: BV-B2-1 begin
+    bevel_denoise_bump_normal: BoolProperty(
+        name="Detail-True Denoise Normal",
+        description=(
+            "Keep bump detail on smooth metal when denoising: the denoiser's normal guide takes "
+            "the bumped surface normal instead of the normal of what the metal reflects, while "
+            "the albedo guide still follows reflections. Works in final renders and interactive "
+            "OpenImageDenoise viewport; ignored with other denoisers and in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B2-1 end
+
+    # BEVEL: BV-B5-5 begin
+    bevel_animated_seed: BoolProperty(
+        name="Per-Frame Noise",
+        description=(
+            "Final renders use a different noise pattern on every frame, as Animated Seed does, "
+            "without changing the saved Animated Seed setting. Ignored in the viewport, material "
+            "previews, baking and Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B5-5 end
+
+    # BEVEL: BV-B5-1 begin
+    bevel_balanced_tiles: BoolProperty(
+        name="Balanced Tiles",
+        description=(
+            "Split large frames into even tiles instead of full tiles plus thin slivers, and at "
+            "the default tile size render untiled when the frame fits in video memory. Same "
+            "image. Ignored in the viewport and in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B5-1 end
+
+    # BEVEL: BV-B9-0 begin
+    # VRAM hygiene and image deduplication default on; F12/viewport auto-evict is opt-in.
+    bevel_pipe_vram_hygiene: BoolProperty(
+        name="Persistent Data VRAM Hygiene",
+        description=(
+            "On CUDA and OptiX, when video memory runs short between Persistent Data frames, free "
+            "transient GPU buffers (never the denoiser) and move textures that spilled to system "
+            "memory back to the GPU. The image is unchanged. Ignored on other devices and in "
+            "Stock Cycles mode"
+        ),
+        default=True,
+    )
+    bevel_pipe_auto_evict: BoolProperty(
+        name="F12 / Viewport Auto-Evict",
+        description=(
+            "On CUDA and OptiX, park the GPU memory of an idle Persistent Data final render when "
+            "the rendered viewport starts, and restore it on the next render. The image is "
+            "unchanged. Texture files are read again on restore, so a texture file deleted or "
+            "moved meanwhile renders as missing. Ignored on other devices and in Stock Cycles mode"
+        ),
+        default=False,
+    )
+    bevel_pipe_image_dedupe: BoolProperty(
+        name="Image Dedupe",
+        description=(
+            "Keep one copy in memory of images whose pixels and settings are exactly the same. "
+            "The image is unchanged. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B9-0 end
+
+    # BEVEL: BV-B10-1 begin
+    bevel_omm: BoolProperty(
+        name="Fast Cut-Out Shadows",
+        description=(
+            "Speeds up shadows through leaves and other image alpha cut-outs using texture-space "
+            "conservative block grids. The image does not change. Only materials whose alpha comes "
+            "straight from a UV-mapped image qualify; everything else renders as before. Ignored "
+            "in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B10-1 end
+
+    # BEVEL: BV-P1-4 begin
+    bevel_bounded_vndf: BoolProperty(
+        name="Bounded GGX Sampling",
+        description=(
+            "Optional override: uses bounded visible-normal sampling on glossy reflections to "
+            "reduce grazing-angle noise with no look change. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+    )
+    # BEVEL: BV-P1-4 end
+
+    # BEVEL: BV-LT02 begin
+    bevel_light_mixer_denoise: BoolProperty(
+        name="Light Mixer Per-Group Denoising",
+        description=(
+            "Denoise individual Light Group passes using shared albedo and normal guiding passes "
+            "for clean interactive Light Mixer. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-LT02 end
+
+    # BEVEL: BV-DISP begin
+    bevel_disp_shot_freeze: BoolProperty(
+        name="Shot-Frozen Displacement",
+        description=(
+            "Freeze adaptive displacement dicing across animation frames using a cached union "
+            "camera frustum to prevent shimmer. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+        update=update_bevel_mode,
+    )
+    bevel_disp_vram_budget_mb: IntProperty(
+        name="Displacement VRAM Budget (MB)",
+        description=(
+            "Maximum GPU memory budget in megabytes for adaptive displacement LOD buckets. "
+            "Ignored in Stock Cycles mode"
+        ),
+        default=1024,
+        min=128,
+        max=16384,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-DISP end
+
+    # BEVEL: BV-TRANSPORT begin
+    bevel_glass_shadow: BoolProperty(
+        name="Fast Glass Shadows",
+        description=(
+            "Shortcut shadow rays through architectural glass and constant transparent shaders "
+            "during traversal without running full shadow shader evaluation. Look-neutral. "
+            "Ignored in Stock Cycles mode"
+        ),
+        default=True,
+    )
+    bevel_turbo_transport: BoolProperty(
+        name="Turbo Light Transport",
+        description=(
+            "Opt-in aggressive Russian Roulette for stochastic shadows, bounce-1+ paths, "
+            "and trapped glass internal reflection exit. Unbiased in expectation, but "
+            "increases per-sample variance and can introduce fireflies on deep-bounce or "
+            "subsurface scenes. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+    )
+    bevel_fast_volume_indirect: BoolProperty(
+        name="Fast Volume Indirect",
+        description=(
+            "Opt-in approximate indirect and shadow volume stepping while keeping primary "
+            "camera volume rays at full quality. Slightly darkens dense indirect volumes. "
+            "Ignored in Stock Cycles mode"
+        ),
+        default=False,
+    )
+    # BEVEL: BV-SMART-UPSCALE begin
+    bevel_smart_upscale: EnumProperty(
+        name="Smart Upscale",
+        description=(
+            "Render final frames at reduced resolution and upscale cleanly to full resolution "
+            "(cross-platform OIDN Quality 67% / Performance 50% or NVIDIA OptiX 2x). Non-physical "
+            "speed mode; ignored in viewport, baking, and Stock Cycles mode"
+        ),
+        items=enum_bevel_smart_upscale,
+        default='OFF',
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-SMART-UPSCALE end
+    bevel_optix_upscale2x: BoolProperty(
+        name="OptiX 2x Upscaled Render",
+        description=(
+            "Legacy toggle: render final frames at half resolution and upscale 2x with NVIDIA "
+            "OptiX AI denoiser (requires OptiX denoiser and even dimensions). Superseded by "
+            "Smart Upscale; ignored in viewport, baking, and Stock Cycles mode"
+        ),
+        default=False,
+        options={'HIDDEN'},
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-TRANSPORT end
+
+    # BEVEL: BV-CRAFT begin
+    bevel_lt03_glass_shadows: BoolProperty(
+        name="Energy-True Glass Shadows",
+        description=(
+            "Opt-in look enhancement: smooth Fresnel slab transmittance and Beer-Lambert "
+            "absorption for solid and thin glass shadows without roughness cliffs. "
+            "Brightens sunlit interiors behind solid glass compared to Stock Cycles. "
+            "Ignored in Stock Cycles mode"
+        ),
+        default=False,
+        update=update_bevel_mode,
+    )
+    bevel_mat08_round_edges: BoolProperty(
+        name="Ray-Free Round Edges",
+        description=(
+            "Enable cached zero-raytrace edge rounding and curvature evaluation for Bevel "
+            "shader nodes. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-CRAFT end
+
+    # BEVEL: BV-SHADOW-DIRECT begin
+    bevel_optix_opaque: BoolProperty(
+        name="OptiX Hardware-Opaque Traversal (Legacy)",
+        description="Legacy compatibility property (no-op; retained for older .blend files)",
+        default=False,
+        options={'HIDDEN'},
+        update=update_bevel_mode,
+    )
+    bevel_shadow_direct: BoolProperty(
+        name="Direct Unoccluded Shadow Write",
+        description=(
+            "Write unoccluded shadow ray contributions directly to the render buffer during "
+            "intersection to bypass shadow shading and queue compaction on CUDA/OptiX. "
+            "Look-neutral. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    bevel_perceptual_as: BoolProperty(
+        name="Perceptual Adaptive Sampling",
+        description=(
+            "Use perceptual tone-mapped error estimation with 3x3 firefly rejection and "
+            "denoiser-guide edge awareness for adaptive sampling. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    bevel_optix_upscale2x_sharpen: BoolProperty(
+        name="Smart Upscale RCAS Sharpening",
+        description=(
+            "Apply HDR-safe AMD FidelityFX FSR 1.0 RCAS sharpening after Smart Upscale "
+            "(OIDN Quality/Performance) and OptiX 2x. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-SHADOW-DIRECT end
+
+    # BEVEL: BV-PACKED-MIP begin
+    bevel_packed_mip_streaming: BoolProperty(
+        name="Packed Texture Mip Streaming",
+        description=(
+            "Under VRAM pressure, stream large packed and generated textures on demand as "
+            "64x64 mipmap tiles instead of uploading full-resolution images, reducing texture "
+            "VRAM usage with negligible overhead when VRAM headroom is ample. Ignored in Stock "
+            "Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-PACKED-MIP end
+
+    # BEVEL: BV-MG01 begin
+    bevel_multi_work_steal: BoolProperty(
+        name="Multi-GPU Adaptive Work-Stealing",
+        description=(
+            "Dynamically rebalance multi-device render slices by active-pixel cost density after "
+            "adaptive convergence filtering, eliminating idle GPU starvation on asymmetric scenes. "
+            "Ignored on single-device renders and in Stock Cycles mode"
+        ),
+        default=False,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-MG01 end
+
+    # BEVEL: BV-AUTO-PORTALS begin
+    bevel_auto_portals: BoolProperty(
+        name="Automatic Window Portals",
+        description=(
+            "Automatically place unbiased sky sampling portals on architectural glass window "
+            "panes when an active world sky is present and no manual portals exist, cutting "
+            "interior sky noise without changing the physical look. Ignored in Stock Cycles mode"
+        ),
+        default=True,
+        update=update_bevel_mode,
+    )
+    bevel_smart_clamp: BoolProperty(
+        name="Smart Specular-Preserving Clamp",
+        description=(
+            "Replace hard indirect sample clamping with a C1 smooth soft-knee chromatic firefly "
+            "suppressor that preserves bright pure-specular mirror and glass reflections while "
+            "clamping diffuse fireflies. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+        update=update_bevel_mode,
+    )
+    # BEVEL: BV-AUTO-PORTALS end
+
+    # BEVEL: BV-LOOKDEV-CLAY begin
+    bevel_lookdev_override: EnumProperty(
+        name="Viewport Lookdev Override",
+        description=(
+            "Instant viewport-only clay and wireframe material override without rebuilding the "
+            "scene (preserves lights, emissives, world, and pure volumes; never affects F12 final "
+            "renders or baking). Ignored in Stock Cycles mode"
+        ),
+        items=enum_bevel_lookdev_override,
+        default='OFF',
+        update=update_bevel_lookdev_override,
+    )
+    # BEVEL: BV-LOOKDEV-CLAY end
+
+    # BEVEL: BV-B3-3 begin
+    bevel_temporal: BoolProperty(
+        name="Temporal Denoising (Animation)",
+        description=(
+            "Reduce flicker and noise in animations by blending each frame with its neighbours. "
+            "Runs only through Render Temporal Animation (or its command line); Render Animation, "
+            "still renders, the viewport and Stock Cycles mode are not affected"
+        ),
+        default=False,
+    )
+    bevel_temporal_mode: EnumProperty(
+        name="Temporal Mode",
+        description="How neighbouring frames are combined",
+        items=enum_bevel_temporal_mode,
+        default='BOTH',  # BEVEL: BV-B3-10
+    )
+    bevel_temporal_radius: IntProperty(
+        name="Temporal Radius",
+        description="Neighbouring frames used on each side of a frame (0 = per-frame denoising only)",
+        default=3,
+        min=0,
+        max=4,
+    )
+    bevel_temporal_cache_dir: StringProperty(
+        name="Temporal Cache Folder",
+        description=(
+            "Folder for the frames baked before blending. Empty: a .bevel_temporal folder next to "
+            "the render output"
+        ),
+        default="",
+        subtype='DIR_PATH',
+        options={'PATH_SUPPORTS_BLEND_RELATIVE'},
+    )
+    bevel_temporal_chunk: IntProperty(
+        name="Temporal Chunk",
+        description=(
+            "Frames baked before they are blended, to limit cache size. "
+            "0 = bake the whole range first, required for video"
+        ),
+        default=0,
+        min=0,
+        max=64,
+    )
+    bevel_temporal_keep_cache: BoolProperty(
+        name="Keep Temporal Cache",
+        description="Keep the baked frames after a successful temporal render",
+        default=False,
+    )
+    # BEVEL: BV-B5-7 -- on by default in Bevel mode; acts as off under 48 GB
+    # of system memory (bevel_temporal.overlap_memory_skip).
+    bevel_temporal_overlap: BoolProperty(
+        name="Blend During the Bake",
+        description=(
+            "In Render Temporal Animation, blend and denoise each frame in the background while "
+            "the rest is still rendering, so the final pass only writes the output. Same result; "
+            "uses up to 4 GB more memory for finished frames (about 9 GB more system memory in "
+            "all for a 4K BOTH render). Whole-range runs only. Turns itself off on machines with "
+            "less than 48 GB of installed memory (free memory is not checked)"
+        ),
+        default=True,
+    )
+    # BEVEL: BV-B3-3 end
 
     device: EnumProperty(
         name="Device",
@@ -1186,6 +1744,44 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         min=0,
         default=0)
 
+    # BEVEL: BV-B10-1 begin
+    # Fast Cut-Out Shadows debug and benchmark overrides (read only when bevel_omm is enabled in
+    # Bevel mode; not exposed in the standard render UI).
+    debug_bevel_cutout_mode: IntProperty(
+        name="Cut-Out Debug Mode",
+        description=(
+            "Diagnostic mode for Fast Cut-Out Shadows (0 = normal, 1 = probe opaque, "
+            "2 = probe inverted; probe modes change the rendered image)"
+        ),
+        min=0,
+        max=2,
+        default=0,
+    )
+    debug_bevel_cutout_block_shift: IntProperty(
+        name="Cut-Out Block Shift",
+        description=(
+            "Override texture-space block size shift (0 = default B=4, 1 = B=2, 2 = B=4, 3 = B=8)"
+        ),
+        min=0,
+        max=3,
+        default=0,
+    )
+    debug_bevel_cutout_verify: BoolProperty(
+        name="Verify Cut-Out Bake",
+        description=(
+            "Verify every baked cut-out block against the device's texture lookup and record any "
+            "violations"
+        ),
+        default=False,
+    )
+    debug_bevel_cutout_cap_mb: IntProperty(
+        name="Cut-Out Memory Cap MB",
+        description="Override the resident memory cap for cut-out grids and tables (0 = automatic)",
+        min=0,
+        default=0,
+    )
+    # BEVEL: BV-B10-1 end
+
     @classmethod
     def register(cls):
         bpy.types.Scene.cycles = PointerProperty(
@@ -1253,6 +1849,61 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         min=0.001, max=1000.0, soft_min=0.1, soft_max=10.0, precision=4
     )
 
+    # BEVEL: BV-DISP begin
+    bevel_disp_one_switch: BoolProperty(
+        name="One-Switch Displacement",
+        description=(
+            "Automatically attach adaptive subdivision for crack-free true displacement without "
+            "requiring a trailing Subdivision modifier. Ignored in Stock Cycles mode"
+        ),
+        default=False,
+        update=bevel_disp_tag_update,
+    )
+    bevel_disp_linked: BoolProperty(
+        name="Displace Linked-Only Materials",
+        description=(
+            "Also auto-subdivide materials set to Bump Only when a Displacement node is linked "
+            "(disabled by default to protect legacy libraries)"
+        ),
+        default=False,
+        update=bevel_disp_tag_update,
+    )
+    bevel_disp_max_subdivisions: IntProperty(
+        name="Max Subdivisions",
+        description="Maximum adaptive subdivision level for Bevel One-Switch Displacement",
+        default=10,
+        min=1,
+        max=12,
+        update=bevel_disp_tag_update,
+    )
+    bevel_disp_dicing_rate: FloatProperty(
+        name="Dicing Rate",
+        description="Per-material dicing rate multiplier in pixels for Bevel One-Switch Displacement",
+        default=1.0,
+        min=0.1,
+        max=16.0,
+        update=bevel_disp_tag_update,
+    )
+    bevel_disp_residual_bump: BoolProperty(
+        name="Residual Auto-Bump",
+        description="Apply band-split residual bump mapping for sub-dicing displacement detail",
+        default=True,
+        update=bevel_disp_tag_update,
+    )
+    # BEVEL: BV-DISP end
+
+    # BEVEL: BV-MAT08 begin
+    bevel_round_edges_cache: BoolProperty(
+        name="Ray-Free Round Edges Cache",
+        description=(
+            "Precompute and cache per-corner edge curvature and rounding attributes on meshes "
+            "using this material"
+        ),
+        default=False,
+        update=bevel_disp_tag_update,
+    )
+    # BEVEL: BV-MAT08 end
+
     @classmethod
     def register(cls):
         bpy.types.Material.cycles = PointerProperty(
@@ -1293,6 +1944,58 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
     )
+
+    # BEVEL: BV-LT04 begin
+    bevel_camera_mult: FloatProperty(
+        name="Camera",
+        description="Per-light contribution multiplier for camera rays",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_diffuse_mult: FloatProperty(
+        name="Diffuse",
+        description="Per-light contribution multiplier for diffuse reflection rays",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_glossy_mult: FloatProperty(
+        name="Glossy",
+        description="Per-light contribution multiplier for glossy reflection and sheen rays",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_transmission_mult: FloatProperty(
+        name="Transmission",
+        description="Per-light contribution multiplier for transmission rays",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_volume_mult: FloatProperty(
+        name="Volume",
+        description="Per-light contribution multiplier for volumetric scattering rays",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_shadow_opacity: FloatProperty(
+        name="Shadow Opacity",
+        description="Shadow opacity factor for this light (1.0 = physical shadows, 0.0 = shadowless)",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=bevel_lt04_tag_update,
+    )
+    # BEVEL: BV-LT04 end
 
     @classmethod
     def register(cls):
@@ -1359,6 +2062,58 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
         description="Enable shadow casting from the world",
         default=True,
     )
+
+    # BEVEL: BV-LT04 begin
+    bevel_camera_mult: FloatProperty(
+        name="Camera",
+        description="Per-light contribution multiplier for camera rays from the world environment",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_diffuse_mult: FloatProperty(
+        name="Diffuse",
+        description="Per-light contribution multiplier for diffuse reflection rays from the world environment",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_glossy_mult: FloatProperty(
+        name="Glossy",
+        description="Per-light contribution multiplier for glossy reflection and sheen rays from the world environment",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_transmission_mult: FloatProperty(
+        name="Transmission",
+        description="Per-light contribution multiplier for transmission rays from the world environment",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_volume_mult: FloatProperty(
+        name="Volume",
+        description="Per-light contribution multiplier for volumetric scattering rays from the world environment",
+        default=1.0,
+        min=0.0,
+        soft_max=4.0,
+        update=bevel_lt04_tag_update,
+    )
+    bevel_shadow_opacity: FloatProperty(
+        name="Shadow Opacity",
+        description="Shadow opacity factor for world lighting (1.0 = physical shadows, 0.0 = shadowless)",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=bevel_lt04_tag_update,
+    )
+    # BEVEL: BV-LT04 end
 
     @classmethod
     def register(cls):
@@ -1759,6 +2514,17 @@ class CyclesPreferences(bpy.types.AddonPreferences):
         ),
     )
 
+    # BEVEL: F0 begin
+    bevel_auto_update_check: BoolProperty(
+        name="Check for Bevel Updates",
+        description=(
+            "Check GitHub Releases once every 24 hours for newer Bevel versions when "
+            "Allow Online Access is enabled (read-only request, zero telemetry)"
+        ),
+        default=True,
+    )
+    # BEVEL: F0 end
+
     # Be careful when deciding when to call this function,
     # as Blender can crash with `_cycles.available_devices()` on some drivers.
     def get_device_list(self, compute_device_type):
@@ -1914,6 +2680,28 @@ class CyclesPreferences(bpy.types.AddonPreferences):
                     return True
 
         return False
+
+    # BEVEL: BV-DN05 begin
+    def has_metalfx_gpu_devices(self):
+        compute_device_type = self.get_compute_device_type()
+
+        # We need non-CPU Metal devices, used for rendering and supporting MetalFX.
+        if compute_device_type == 'METAL':
+            for device in self.get_device_list(compute_device_type):
+                device_type = device[1]
+                if device_type == 'CPU':
+                    continue
+
+                # Skip devices that do not meet the driver requirement.
+                if not device[8]:
+                    continue
+
+                has_device_metalfx_support = len(device) > 10 and bool(device[10])
+                if has_device_metalfx_support and self.find_existing_device_entry(device).use:
+                    return True
+
+        return False
+    # BEVEL: BV-DN05 end
 
     def has_optixdenoiser_gpu_devices(self):
         compute_device_type = self.get_compute_device_type()
@@ -2207,8 +2995,32 @@ def register():
         type=CyclesView3DShadingSettings,
     )
 
+    # BEVEL: BV-MAT08 begin
+    bpy.types.ShaderNodeBevel.bevel_ray_free = BoolProperty(
+        name="Ray-Free (Cached)",
+        default=False,
+        description=(
+            "Evaluate edge rounding from precomputed mesh curvature attributes instead of "
+            "tracing secondary rays. Ignored in Stock Cycles mode"
+        ),
+        update=bevel_node_tag_update,
+    )
+    bpy.types.ShaderNodeBevel.bevel_same_object_only = BoolProperty(
+        name="Same Object Only",
+        default=True,
+        description="Limit ray-free edge rounding to edges belonging to the same object",
+        update=bevel_node_tag_update,
+    )
+    # BEVEL: BV-MAT08 end
+
 
 def unregister():
+    # BEVEL: BV-MAT08 begin
+    if hasattr(bpy.types.ShaderNodeBevel, "bevel_ray_free"):
+        del bpy.types.ShaderNodeBevel.bevel_ray_free
+    if hasattr(bpy.types.ShaderNodeBevel, "bevel_same_object_only"):
+        del bpy.types.ShaderNodeBevel.bevel_same_object_only
+    # BEVEL: BV-MAT08 end
     bpy.utils.unregister_class(CyclesRenderSettings)
     bpy.utils.unregister_class(CyclesCustomCameraSettings)
     bpy.utils.unregister_class(CyclesMaterialSettings)

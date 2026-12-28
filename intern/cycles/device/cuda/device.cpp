@@ -15,11 +15,91 @@
 
 #  include "util/string.h"
 #  ifdef _WIN32
+#    include <cstring>
 #    include "util/windows.h"
+#    include <dxgi.h>
 #  endif
 #endif /* WITH_CUDA */
 
 CCL_NAMESPACE_BEGIN
+
+#if defined(WITH_CUDA) && defined(_WIN32)
+namespace {
+
+/* BEVEL: BV-B1-4: Detect whether a Windows WDDM CUDA GPU has an active physical display output
+ * attached via `cuDeviceGetLuid` + DXGI `EnumOutputs`. Modern WDDM 2.x/3.x drivers report
+ * compute preemption (and often `KERNEL_EXEC_TIMEOUT == 0`), so stock `display_device` is false
+ * even on single-GPU desktops driving monitors. Never touches stock `display_device`. */
+bool bevel_cuda_has_active_wddm_display(const CUdevice dev,
+                                        const int tcc_attr,
+                                        const int timeout_attr,
+                                        const int device_count)
+{
+  if (tcc_attr != 0) {
+    /* Tesla Compute Cluster headless driver: never drives a Windows desktop display. */
+    return false;
+  }
+
+  using CuDeviceGetLuidFn = CUresult(CUDAAPI *)(char *, unsigned int *, CUdevice);
+  HMODULE nvcuda = GetModuleHandleA("nvcuda.dll");
+  auto cu_get_luid = (nvcuda != nullptr) ?
+                         reinterpret_cast<CuDeviceGetLuidFn>(
+                             GetProcAddress(nvcuda, "cuDeviceGetLuid")) :
+                         nullptr;
+
+  char luid_bytes[8] = {};
+  unsigned int node_mask = 0;
+  if (cu_get_luid != nullptr && cu_get_luid(luid_bytes, &node_mask, dev) == CUDA_SUCCESS) {
+    HMODULE dxgi = LoadLibraryA("dxgi.dll");
+    if (dxgi != nullptr) {
+      using CreateDXGIFactory1Fn = HRESULT(WINAPI *)(REFIID, void **);
+      auto create_factory = reinterpret_cast<CreateDXGIFactory1Fn>(
+          GetProcAddress(dxgi, "CreateDXGIFactory1"));
+      IDXGIFactory1 *factory = nullptr;
+      if (create_factory != nullptr &&
+          SUCCEEDED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) &&
+          factory != nullptr)
+      {
+        bool matched_adapter = false;
+        bool has_output = false;
+        for (UINT idx = 0;; ++idx) {
+          IDXGIAdapter1 *adapter = nullptr;
+          if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND || adapter == nullptr)
+          {
+            break;
+          }
+          DXGI_ADAPTER_DESC1 desc = {};
+          if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+              std::memcmp(&desc.AdapterLuid, luid_bytes, sizeof(luid_bytes)) == 0)
+          {
+            matched_adapter = true;
+            IDXGIOutput *output = nullptr;
+            if (adapter->EnumOutputs(0, &output) == S_OK && output != nullptr) {
+              has_output = true;
+              output->Release();
+            }
+            adapter->Release();
+            break;
+          }
+          adapter->Release();
+        }
+        factory->Release();
+        FreeLibrary(dxgi);
+        if (matched_adapter) {
+          return has_output;
+        }
+      }
+      else {
+        FreeLibrary(dxgi);
+      }
+    }
+  }
+
+  return (device_count == 1 && timeout_attr != 0);
+}
+
+}  // namespace
+#endif /* defined(WITH_CUDA) && defined(_WIN32) */
 
 bool device_cuda_init()
 {
@@ -223,6 +303,17 @@ void device_cuda_info(vector<DeviceInfo> &devices)
       LOG_INFO << "Assuming device has compute preemption on Windows 10.";
       preempt_attr = 1;
     }
+
+    /* BEVEL: BV-B1-4 begin */
+    int tcc_attr = 0;
+    cuDeviceGetAttribute(&tcc_attr, CU_DEVICE_ATTRIBUTE_TCC_DRIVER, num);
+    info.bevel_wddm_display_device = bevel_cuda_has_active_wddm_display(
+        num, tcc_attr, timeout_attr, count);
+    if (info.bevel_wddm_display_device) {
+      LOG_INFO << "Bevel: CUDA device " << num
+               << " has an active WDDM display output (TDR-safe path pool cap active).";
+    }
+    /* BEVEL: BV-B1-4 end */
 #  endif
 
     if (timeout_attr && !preempt_attr) {
@@ -383,5 +474,26 @@ string device_cuda_capabilities()
   return "";
 #endif /* WITH_CUDA */
 }
+
+/* BEVEL: Phase 5.2 begin */
+int bevel_cuda_driver_version()
+{
+#ifdef WITH_CUDA
+  if (!device_cuda_init()) {
+    return 0;
+  }
+  if (device_cuda_safe_init() != CUDA_SUCCESS) {
+    return 0;
+  }
+  int driver_cuda_version = 0;
+  if (cuDriverGetVersion(&driver_cuda_version) != CUDA_SUCCESS) {
+    return 0;
+  }
+  return driver_cuda_version > 0 ? driver_cuda_version : 0;
+#else
+  return 0;
+#endif
+}
+/* BEVEL: Phase 5.2 end */
 
 CCL_NAMESPACE_END

@@ -47,6 +47,12 @@ class MetalDeviceQueue : public DeviceQueue {
 
   void *native_queue() override;
 
+  /* BEVEL: BV-DN05 begin */
+  /* Close any active compute/blit encoder and ensure an active command buffer exists so an
+   * external encoder (e.g. MTLFXTemporalDenoisedScaler) can encode into this queue's stream. */
+  id<MTLCommandBuffer> bevel_begin_external_command_buffer();
+  /* BEVEL: BV-DN05 end */
+
   unique_ptr<DeviceGraphicsInterop> graphics_interop_create() override;
 
  protected:

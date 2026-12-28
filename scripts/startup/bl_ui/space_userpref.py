@@ -849,6 +849,15 @@ class USERPREF_PT_system_network(SystemPanel, CenterAlignMixIn, Panel):
         layout.row().prop(system, "network_timeout", text="Time Out")
         layout.row().prop(system, "network_connection_limit", text="Connection Limit")
 
+        # BEVEL: F0 begin
+        cycles_addon = prefs.addons.get("cycles")
+        cycles_prefs = getattr(cycles_addon, "preferences", None) if cycles_addon is not None else None
+        if cycles_prefs is not None and hasattr(cycles_prefs, "bevel_auto_update_check"):
+            upd_row = layout.row()
+            upd_row.active = bool(runtime_online_access)
+            upd_row.prop(cycles_prefs, "bevel_auto_update_check", text="Check for Bevel Updates")
+        # BEVEL: F0 end
+
 
 class USERPREF_PT_system_memory(SystemPanel, CenterAlignMixIn, Panel):
     bl_label = "Memory & Limits"

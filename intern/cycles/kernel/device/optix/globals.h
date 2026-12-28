@@ -37,14 +37,56 @@ struct KernelParamsOptiX {
 
   /* Global scene data and textures */
   KernelData data;
-#define KERNEL_DATA_ARRAY(type, name) const type *name;
+#if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: P15-B4 begin */
+/* Read-only global cache (`ld.global.nc`) and alias-free hoisting for immutable scene arrays in
+ * Bevel OptiX PTX; host C++ and stock OptiX PTX stay unchanged. */
+#  define KERNEL_DATA_ARRAY(type, name) const type *__restrict__ name;
+/* BEVEL: P15-B4 end */
+#else
+#  define KERNEL_DATA_ARRAY(type, name) const type *name;
+#endif
 #define KERNEL_DATA_ARRAY_WRITABLE(type, name) type *name;
+/* BEVEL: BV-B10-3 begin */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 
   /* Integrator state */
   IntegratorStateGPU integrator_state;
 
   void *osl_colorsystem;
+  /* BEVEL: BV-B10-3 begin */
+  /* Bevel arrays last, and only in the Bevel variant module (plus host code addressing by
+   * offset): the stock module's `kernel_params` stays bit-for-bit identical to stock. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+/* BEVEL: P15-B4 begin */
+#    define KERNEL_DATA_ARRAY(type, name) const type *__restrict__ name;
+/* BEVEL: P15-B4 end */
+#  else
+#    define KERNEL_DATA_ARRAY(type, name) const type *name;
+#  endif
+#  define KERNEL_DATA_ARRAY_WRITABLE(type, name) type *name;
+#  include "kernel/bevel_data_arrays.h"
+#  undef KERNEL_DATA_ARRAY
+#  undef KERNEL_DATA_ARRAY_WRITABLE
+  /* BEVEL: BV-OPTIX-HW-TRACE begin */
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: P15-B4 begin */
+  const uint64_t *__restrict__ bevel_object_blas_handle;
+  /* BEVEL: P15-B4 end */
+#  else
+  const uint64_t *bevel_object_blas_handle;
+#  endif
+  uint32_t bevel_optix_flags;
+  uint32_t bevel_optix_pad;
+  /* BEVEL: BV-OPTIX-HW-TRACE end */
+#endif
+  /* BEVEL: BV-B10-3 end */
 };
 
 #ifdef __NVCC__

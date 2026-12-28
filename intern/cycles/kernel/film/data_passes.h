@@ -24,13 +24,27 @@ ccl_device_inline size_t film_write_cryptomatte_pass(ccl_global float *ccl_restr
   return depth * 4;
 }
 
+#if defined(__PASSES__) && defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && \
+    defined(__KERNEL_BEVEL_VARIANT__) && defined(BEVEL_SPEC_SLOT) && (BEVEL_SPEC_SLOT == 1)
+/* BEVEL: Phase 13 begin */
+#  define BEVEL_SPEC_DATA_PASSES_SPLIT
+ccl_device_noinline void bevel_film_write_data_passes_slow(
+    KernelGlobals kg,
+    IntegratorState state,
+    const uint32_t path_flag,
+    const int flag,
+    const ccl_private ShaderData *sd,
+    ccl_global float *ccl_restrict render_buffer)
+{
+/* BEVEL: Phase 13 end */
+#else
 ccl_device_inline void film_write_data_passes(KernelGlobals kg,
                                               IntegratorState state,
                                               const uint32_t path_flag,
                                               const ccl_private ShaderData *sd,
                                               ccl_global float *ccl_restrict render_buffer)
 {
-#ifdef __PASSES__
+#  ifdef __PASSES__
   if (!(path_flag & PATH_RAY_TRANSPARENT_BACKGROUND)) {
     return;
   }
@@ -46,7 +60,9 @@ ccl_device_inline void film_write_data_passes(KernelGlobals kg,
   if (!(flag & PASS_ANY) && kernel_data.film.pass_denoising_backward_motion == PASS_UNUSED) {
     return;
   }
-
+#  endif
+#endif
+#ifdef __PASSES__
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
 
   if (!(path_flag & PATH_RAY_SINGLE_PASS_DONE)) {
@@ -170,6 +186,36 @@ ccl_device_inline void film_write_data_passes(KernelGlobals kg,
   }
 #endif
 }
+
+#ifdef BEVEL_SPEC_DATA_PASSES_SPLIT
+/* BEVEL: Phase 13 begin */
+ccl_device_inline void film_write_data_passes(KernelGlobals kg,
+                                              IntegratorState state,
+                                              const uint32_t path_flag,
+                                              const ccl_private ShaderData *sd,
+                                              ccl_global float *ccl_restrict render_buffer)
+{
+  if (!(path_flag & PATH_RAY_TRANSPARENT_BACKGROUND)) {
+    return;
+  }
+
+  /* Don't write data passes for paths that were split off for shadow catchers
+   * to avoid double-counting. */
+  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
+    return;
+  }
+
+  const int flag = kernel_data.film.pass_flag;
+
+  if (!(flag & PASS_ANY) && kernel_data.film.pass_denoising_backward_motion == PASS_UNUSED) {
+    return;
+  }
+
+  bevel_film_write_data_passes_slow(kg, state, path_flag, flag, sd, render_buffer);
+}
+#  undef BEVEL_SPEC_DATA_PASSES_SPLIT
+/* BEVEL: Phase 13 end */
+#endif
 
 ccl_device_inline void film_write_data_passes_background(KernelGlobals kg,
                                                          IntegratorState state,

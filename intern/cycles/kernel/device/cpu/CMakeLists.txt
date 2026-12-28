@@ -14,6 +14,10 @@ set(SRC_KERNEL_DEVICE_CPU
   globals.cpp
   kernel.cpp
   kernel_avx2.cpp
+  # BEVEL: BV-CPU-BEVEL-KERNEL begin
+  bevel_kernel.cpp
+  bevel_kernel_avx2.cpp
+  # BEVEL: BV-CPU-BEVEL-KERNEL end
 )
 
 set(SRC_KERNEL_DEVICE_CPU_HEADERS
@@ -37,10 +41,16 @@ include_directories(SYSTEM ${INC_SYS})
 
 if(DEFINED CYCLES_KERNEL_FLAGS)
   set_source_files_properties(kernel.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
+  # BEVEL: BV-CPU-BEVEL-KERNEL begin
+  set_source_files_properties(bevel_kernel.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
+  # BEVEL: BV-CPU-BEVEL-KERNEL end
 endif()
 
 if(CXX_HAS_AVX2 AND CXX_HAS_F16C)
   set_source_files_properties(kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
+  # BEVEL: BV-CPU-BEVEL-KERNEL begin
+  set_source_files_properties(bevel_kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
+  # BEVEL: BV-CPU-BEVEL-KERNEL end
 endif()
 
 # Warnings to avoid using doubles in the kernel.

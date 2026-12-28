@@ -512,7 +512,13 @@ ccl_device_inline void volume_shader_eval(KernelGlobals kg,
     max_closures = 0;
   }
   else {
+#  if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+    /* BEVEL: BV-VOL-FAST begin */
+    max_closures = min(int(kernel_data.max_closures), MAX_VOLUME_CLOSURE);
+    /* BEVEL: BV-VOL-FAST end */
+#  else
     max_closures = kernel_data.max_closures;
+#  endif
   }
 
   /* reset closures once at the start, we will be accumulating the closures

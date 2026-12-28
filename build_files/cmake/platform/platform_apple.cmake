@@ -165,6 +165,14 @@ set(PLATFORM_LINKFLAGS "\
 -framework QuartzCore"
 )
 
+# BEVEL: BV-DN05 begin
+if(WITH_CYCLES_DEVICE_METAL)
+  # Weak-link MetalFX so macOS builds compile cleanly across SDKs and runtime-probe
+  # MTLFXTemporalDenoisedScaler on macOS 26+.
+  string(APPEND PLATFORM_LINKFLAGS " -weak_framework MetalFX")
+endif()
+# BEVEL: BV-DN05 end
+
 if(WITH_CODEC_FFMPEG)
   set(FFMPEG_ROOT_DIR ${LIBDIR}/ffmpeg)
   set(FFMPEG_FIND_COMPONENTS
@@ -507,9 +515,23 @@ if(PLATFORM_BUNDLED_LIBRARIES)
   list(JOIN PLATFORM_BUNDLED_LIBRARY_DIRS ":" _library_paths)
   # Intentionally double "$$" which expands into "$" when instantiated.
   set(PLATFORM_ENV_BUILD "DYLD_LIBRARY_PATH=\"${_library_paths}:$$DYLD_LIBRARY_PATH\"")
-  set(PLATFORM_ENV_INSTALL "DYLD_LIBRARY_PATH=${CMAKE_INSTALL_PREFIX_WITH_CONFIG}/Blender.app/Contents/Resources/lib/:$$DYLD_LIBRARY_PATH")
+  # BEVEL: F0 begin
+  if(WITH_BEVEL_BRANDING)
+    set(_BEVEL_OSX_APP_NAME "Bevel")
+  else()
+    set(_BEVEL_OSX_APP_NAME "Blender")
+  endif()
+  set(PLATFORM_ENV_INSTALL "DYLD_LIBRARY_PATH=${CMAKE_INSTALL_PREFIX_WITH_CONFIG}/${_BEVEL_OSX_APP_NAME}.app/Contents/Resources/lib/:$$DYLD_LIBRARY_PATH")
+  unset(_BEVEL_OSX_APP_NAME)
+  # BEVEL: F0 end
   unset(_library_paths)
 endif()
 
 # Same as `CFBundleIdentifier` in Info.plist.
-set(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.blenderfoundation.blender")
+# BEVEL: F0 begin
+if(WITH_BEVEL_BRANDING)
+  set(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.usebevel.bevel")
+else()
+  set(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.blenderfoundation.blender")
+endif()
+# BEVEL: F0 end

@@ -8,6 +8,12 @@
 
 #include "device/device.h"
 
+/* BEVEL: BV-B10-1 begin */
+#include "scene/bevel_cutout.h"
+/* BEVEL: BV-B10-1 end */
+/* BEVEL: BV-SYNC-OVERLAP begin */
+#include "scene/bevel_displacement.h"
+/* BEVEL: BV-SYNC-OVERLAP end */
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/camera.h"
@@ -68,6 +74,9 @@ Scene ::Scene(const SceneParams &params_, Device *device)
   bake_manager = make_unique<BakeManager>();
   procedural_manager = make_unique<ProceduralManager>();
   volume_manager = make_unique<VolumeManager>();
+  /* BEVEL: BV-B10-1 begin */
+  bevel_cutout = make_unique<BevelCutoutManager>();
+  /* BEVEL: BV-B10-1 end */
 
   /* Create nodes after managers, since create_node() can tag the managers. */
   camera = create_node<Camera>();
@@ -117,6 +126,17 @@ void Scene::free_memory(bool final)
   }
 
   if (final) {
+    /* BEVEL: BV-DISP begin */
+    /* Preserve shot-freeze cache across per-frame Scene recreation during animation renders
+     * (Persistent Data OFF) while shot-freeze is active; clear stale entries when tearing down
+     * a scene with shot-freeze or Bevel disabled. */
+    if (!integrator || !integrator->get_bevel_enabled() ||
+        !integrator->get_bevel_disp_shot_freeze())
+    {
+      bevel_disp_clear_shot_freeze_cache();
+    }
+    /* BEVEL: BV-DISP end */
+
     cameras.clear();
     integrators.clear();
     scene_attributes.clear();
@@ -146,6 +166,11 @@ void Scene::free_memory(bool final)
     particle_system_manager->device_free(device, &dscene);
     bake_manager->device_free(device, &dscene);
     volume_manager->device_free(&dscene);
+    /* BEVEL: BV-B10-3 begin */
+    if (bevel_cutout) {
+      bevel_cutout->park_free(device, &dscene);
+    }
+    /* BEVEL: BV-B10-3 end */
 
     if (final) {
       image_manager->device_free(this);
@@ -170,8 +195,112 @@ void Scene::free_memory(bool final)
     update_stats.reset();
     procedural_manager.reset();
     volume_manager.reset();
+    /* BEVEL: BV-B10-1 begin */
+    bevel_cutout.reset();
+    /* BEVEL: BV-B10-1 end */
   }
 }
+
+/* BEVEL: BV-VP-CAMFAST begin */
+bool Scene::bevel_can_use_camera_only_device_update() const
+{
+  if (!integrator || !integrator->get_bevel_enabled()) {
+    return false;
+  }
+  if (device == nullptr || !kernels_loaded) {
+    return false;
+  }
+  if (need_data_update()) {
+    return false;
+  }
+  if (osl_manager && osl_manager->need_update()) {
+    return false;
+  }
+  if (camera == nullptr || !camera->is_modified()) {
+    return false;
+  }
+  if (camera->camera_type_is_modified() || camera->motion_is_modified()) {
+    return false;
+  }
+  if (camera->get_camera_type() == CAMERA_CUSTOM || !camera->script_name.empty()) {
+    return false;
+  }
+  if (need_motion() == MOTION_BLUR) {
+    return false;
+  }
+
+  /* `BlenderSync::sync_view()` unconditionally copies `*scene->dicing_camera = *scene->camera`,
+   * so `dicing_camera->is_modified()` is always true during viewport orbit. Only bail when at
+   * least one mesh uses adaptive subdivision (which depends on `dicing_camera`). */
+  for (const Geometry *geom : geometry) {
+    if (geom && geom->is_mesh()) {
+      const Mesh *mesh = static_cast<const Mesh *>(geom);
+      if (mesh->get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+bool Scene::bevel_try_camera_only_device_update(Progress &progress)
+{
+  if (!bevel_can_use_camera_only_device_update()) {
+    return false;
+  }
+  if (progress.get_cancel() || device->have_error()) {
+    return true;
+  }
+
+  if (update_stats) {
+    update_stats->clear();
+  }
+  const scoped_callback_timer timer([this](double time) {
+    if (update_stats) {
+      update_stats->scene.times.add_entry({"device_update", time});
+    }
+  });
+
+  progress.set_status("Updating Camera");
+  camera->device_update(device, &dscene, this);
+
+  if (progress.get_cancel() || device->have_error()) {
+    return true;
+  }
+
+  if (has_volume()) {
+    progress.set_status("Updating Camera Volume");
+    camera->device_update_volume(device, &dscene, this);
+  }
+  else {
+    camera->kernel_camera.is_inside_volume = 0;
+    dscene.data.cam.is_inside_volume = 0;
+    camera->need_device_update = false;
+    camera->need_flags_update = false;
+  }
+
+  if (progress.get_cancel() || device->have_error()) {
+    return true;
+  }
+
+  progress.set_status("Updating Device", "Writing constant memory");
+  device->const_copy_to("data", &dscene.data, sizeof(dscene.data));
+
+  if (need_motion() == MOTION_PASS_INTERACTIVE) {
+    camera->update_interactive_motion();
+  }
+
+  /* Intentionally leave `dicing_camera->is_modified()` intact: nothing in `Scene::need_update()`
+   * or `Scene::need_data_update()` reads it, and keeping it set ensures a later enablement of
+   * adaptive subdivision without another camera move still recomputes `dicing_camera` matrices. */
+
+  ++bevel_camera_only_updates_;
+  LOG_DEBUG << "Bevel VP-CamFast: camera-only device_update (#" << bevel_camera_only_updates_
+            << ")";
+  return true;
+}
+/* BEVEL: BV-VP-CAMFAST end */
 
 void Scene::device_update(Device *device_, Progress &progress)
 {
@@ -179,7 +308,45 @@ void Scene::device_update(Device *device_, Progress &progress)
     device = device_;
   }
 
+  /* BEVEL: BV-VP-CAMFAST begin */
+  if (bevel_try_camera_only_device_update(progress)) {
+    return;
+  }
+  /* BEVEL: BV-VP-CAMFAST end */
+
   const bool print_stats = need_data_update();
+  /* BEVEL: Phase 5B #2C begin */
+  /* Capture cutout/glass-shadow scene dirtiness BEFORE managers clear their modified flags so
+   * camera-only persistent-data frames skip redundant per-frame `bevel_cutout` rescans. */
+  const bool cutout_scene_dirty =
+      geometry_manager->need_update() || shader_manager->need_update() ||
+      object_manager->need_update() || image_manager->need_update() ||
+      procedural_manager->need_update() || bake_manager->need_update() ||
+      integrator->bevel_enabled_is_modified() || integrator->bevel_cutout_switch_is_modified() ||
+      integrator->bevel_cutout_baking_is_modified() ||
+      integrator->bevel_cutout_cap_mb_is_modified() ||
+      integrator->bevel_cutout_debug_block_shift_is_modified() ||
+      integrator->bevel_cutout_debug_mode_is_modified() ||
+      integrator->bevel_cutout_verify_is_modified() ||
+      integrator->bevel_glass_shadow_is_modified() ||
+      integrator->bevel_lt03_glass_shadows_is_modified();
+  struct BevelCutoutSceneUpdateGuard {
+    BevelCutoutManager *mgr = nullptr;
+    BevelCutoutSceneUpdateGuard(BevelCutoutManager *m, const bool dirty) : mgr(m)
+    {
+      if (mgr != nullptr) {
+        mgr->begin_scene_update(dirty);
+      }
+    }
+    ~BevelCutoutSceneUpdateGuard()
+    {
+      if (mgr != nullptr) {
+        mgr->end_scene_update();
+      }
+    }
+  };
+  BevelCutoutSceneUpdateGuard bevel_cutout_update_guard(bevel_cutout.get(), cutout_scene_dirty);
+  /* BEVEL: Phase 5B #2C end */
   bool kernels_reloaded = false;
 
   while (true) {
@@ -208,6 +375,15 @@ void Scene::device_update(Device *device_, Progress &progress)
     if (film->exposure_is_modified()) {
       integrator->tag_modified();
     }
+
+    /* BEVEL: BV-SVM-OPT-P2 begin */
+    /* Switching to/from a custom OSL camera switches OptiX between Bevel and stock pipelines, so
+     * recompile SVM shaders to drop/restore Bevel-only ops (`CLOSURE_BSDF_PRINCIPLED_SIMPLE_ID`,
+     * `NODE_BEVEL_ROUND_EDGES`). */
+    if (camera && camera->camera_type_is_modified() && shader_manager) {
+      shader_manager->tag_update(this, ShaderManager::UPDATE_ALL);
+    }
+    /* BEVEL: BV-SVM-OPT-P2 end */
 
     /* Compile shaders and get information about features they used. */
     progress.set_status("Updating Shaders");
@@ -248,6 +424,11 @@ void Scene::device_update(Device *device_, Progress &progress)
     if (!scene_updated_while_loading_kernels) {
       break;
     }
+    /* BEVEL: Phase 5B #2C begin */
+    if (bevel_cutout) {
+      bevel_cutout->mark_scene_dirty();
+    }
+    /* BEVEL: Phase 5B #2C end */
   }
 
   /* Upload shaders to GPU and compile OSL kernels, after kernels have been loaded. */
@@ -257,6 +438,44 @@ void Scene::device_update(Device *device_, Progress &progress)
   if (progress.get_cancel() || device->have_error()) {
     return;
   }
+
+  /* BEVEL: BV-SPEC-PREFETCH begin */
+  /* Overlap warm `.bvcs` disk read + CRC + `cuModuleLoadData` on a background thread with
+   * object/geometry/image/light updates once shader SVM/closure/lobe/stack masks are
+   * finalized. RAII guard guarantees cancellation/join on every early exit and disarms right
+   * before `device->optimize_for_scene(this)` adopts (or discards on key mismatch) the slots. */
+  struct BevelSpecPrefetchGuard {
+    Device *device_ = nullptr;
+    BevelSpecPrefetchGuard(Device *dev, Scene *scene)
+    {
+      if (dev != nullptr && scene != nullptr && scene->integrator != nullptr &&
+          scene->integrator->get_bevel_enabled())
+      {
+        device_ = dev;
+        device_->bevel_prefetch_spec_modules(scene);
+      }
+    }
+    ~BevelSpecPrefetchGuard()
+    {
+      cancel();
+    }
+    BevelSpecPrefetchGuard(const BevelSpecPrefetchGuard &) = delete;
+    BevelSpecPrefetchGuard &operator=(const BevelSpecPrefetchGuard &) = delete;
+    void disarm()
+    {
+      device_ = nullptr;
+    }
+    void cancel()
+    {
+      if (device_ != nullptr) {
+        Device *dev = device_;
+        device_ = nullptr;
+        dev->bevel_cancel_spec_prefetch();
+      }
+    }
+  };
+  BevelSpecPrefetchGuard bevel_spec_prefetch_guard(device, this);
+  /* BEVEL: BV-SPEC-PREFETCH end */
 
   procedural_manager->update(this, progress);
 
@@ -290,6 +509,41 @@ void Scene::device_update(Device *device_, Progress &progress)
   if (progress.get_cancel() || device->have_error()) {
     return;
   }
+
+  /* BEVEL: BV-SYNC-OVERLAP begin */
+  /* Overlap CPU disk-image decode/conform/dedupe with object & geometry updates when Bevel is
+   * active and neither true displacement nor hair shadow transparency can trigger a concurrent
+   * `image_manager->device_load_images()` inside `geometry_manager->device_update()`.
+   * RAII guard guarantees `bevel_finish_async_load()` joins on EVERY exit path. */
+  BevelAsyncImageLoadGuard bevel_async_image_guard;
+  if (integrator && integrator->get_bevel_enabled() && image_manager &&
+      image_manager->need_update() && !progress.get_cancel() && !device->have_error())
+  {
+    bool scene_has_true_displacement = false;
+    bool scene_has_hair_shadow_transparency = false;
+    for (const Geometry *geom : geometry) {
+      if (geom == nullptr) {
+        continue;
+      }
+      if (geom->is_mesh() || geom->is_volume()) {
+        if (bevel_disp_geometry_has_true_displacement(geom, true)) {
+          scene_has_true_displacement = true;
+          break;
+        }
+      }
+      else if (geom->is_hair()) {
+        const Hair *hair = static_cast<const Hair *>(geom);
+        if (hair->need_shadow_transparency()) {
+          scene_has_hair_shadow_transparency = true;
+          break;
+        }
+      }
+    }
+    if (!scene_has_true_displacement && !scene_has_hair_shadow_transparency) {
+      bevel_async_image_guard.start(image_manager.get(), this, progress);
+    }
+  }
+  /* BEVEL: BV-SYNC-OVERLAP end */
 
   /* Update objects after geometry preprocessing. */
   progress.set_status("Updating Objects");
@@ -330,6 +584,11 @@ void Scene::device_update(Device *device_, Progress &progress)
     return;
   }
 
+  /* BEVEL: BV-SYNC-OVERLAP begin */
+  /* Join any overlapped background disk-image decode before finishing image uploads. */
+  bevel_async_image_guard.finish();
+  /* BEVEL: BV-SYNC-OVERLAP end */
+
   /* Images last, as they should be more likely to use host memory fallback than geometry.
    * Some images may have been uploaded early for displacement already at this point. */
   progress.set_status("Updating Images");
@@ -338,6 +597,17 @@ void Scene::device_update(Device *device_, Progress &progress)
   if (progress.get_cancel() || device->have_error()) {
     return;
   }
+
+  /* BEVEL: BV-B10-3 begin */
+  /* Fast Cut-Out Shadows: bake texture-space grids and upload lookup tables after images,
+   * shaders, meshes, and object primitive offsets are ready (freed when the feature bit is off). */
+  if (bevel_cutout) {
+    bevel_cutout->device_update(device, &dscene, this, progress);
+    if (progress.get_cancel() || device->have_error()) {
+      return;
+    }
+  }
+  /* BEVEL: BV-B10-3 end */
 
   /* Evaluate volume shader to build volume octrees. */
   progress.set_status("Updating Volume");
@@ -405,6 +675,15 @@ void Scene::device_update(Device *device_, Progress &progress)
     device->const_copy_to("data", &dscene.data, sizeof(dscene.data));
   }
 
+  /* BEVEL: BV-SPEC-PREFETCH begin */
+  if (progress.get_cancel() || device->have_error()) {
+    bevel_spec_prefetch_guard.cancel();
+  }
+  else {
+    bevel_spec_prefetch_guard.disarm();
+  }
+  /* BEVEL: BV-SPEC-PREFETCH end */
+
   device->optimize_for_scene(this);
 
   if (need_motion() == MOTION_PASS_INTERACTIVE) {
@@ -452,6 +731,14 @@ float Scene::motion_shutter_time()
   return camera->get_shuttertime();
 }
 
+/* BEVEL: BV-MB-TEMPORAL begin */
+bool Scene::bevel_need_motion_pass_with_blur() const
+{
+  return bevel_temporal_motion_pass && integrator && integrator->get_bevel_enabled() &&
+         integrator->get_motion_blur() && params.background;
+}
+/* BEVEL: BV-MB-TEMPORAL end */
+
 bool Scene::need_global_attribute(AttributeStandard std) const
 {
   if (std == ATTR_STD_UV) {
@@ -484,7 +771,7 @@ bool Scene::need_update()
   return (need_reset() || film->is_modified());
 }
 
-bool Scene::need_data_update()
+bool Scene::need_data_update() const
 {
   return (
       background->is_modified() || image_manager->need_update() || object_manager->need_update() ||
@@ -630,6 +917,188 @@ void Scene::update_kernel_features()
   kernel_features |= integrator->get_kernel_features();
   kernel_features |= camera->get_kernel_features();
 
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  if (!LightManager::bevel_should_use_light_tree(this, kernel_features)) {
+    kernel_features &= ~KERNEL_FEATURE_LIGHT_TREE;
+  }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+
+  /* BEVEL: BV-B10-1 begin */
+  /* Fast Cut-Out Shadows: evaluate policy after every other kernel feature is known. */
+  kernel_features |= bevel_cutout_update_kernel_features(this, kernel_features);
+  /* BEVEL: BV-B10-1 end */
+
+  /* BEVEL: BV-P1-4 / Phase 2B begin */
+  /* Bevel kernel features: enable in Bevel mode when neither OSL nor baking is active (OptiX does
+   * not build an OSL+Bevel kernel variant and baking stays stock). */
+  if (integrator->get_bevel_enabled() &&
+      (kernel_features &
+       (KERNEL_FEATURE_OSL_SHADING | KERNEL_FEATURE_OSL_CAMERA | KERNEL_FEATURE_BAKING)) == 0)
+  {
+    if (integrator->get_bevel_bounded_vndf()) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_BOUNDED_VNDF;
+    }
+    /* BV-P2B-1: Per-kernel L2b_clean launch bounds and pinned wavefront queue counters only on
+     * backends that build the Bevel GPU variant (CUDA / OptiX), so HIP/Metal/oneAPI never
+     * request a nonexistent variant. */
+    bool has_bevel_gpu_variant = false;
+    bool all_bevel_gpu_variant = true;
+    bool bevel_devices_supported = true;
+    if (device) {
+      bool has_any_device = false;
+      device->foreach_device([&](Device *sub) {
+        has_any_device = true;
+        const DeviceType type = sub->info.type;
+        if (type == DEVICE_CUDA || type == DEVICE_OPTIX) {
+          has_bevel_gpu_variant = true;
+        }
+        else {
+          all_bevel_gpu_variant = false;
+        }
+        if (type != DEVICE_CPU && type != DEVICE_CUDA && type != DEVICE_OPTIX) {
+          bevel_devices_supported = false;
+        }
+      });
+      if (!has_any_device) {
+        all_bevel_gpu_variant = false;
+      }
+      if (has_bevel_gpu_variant) {
+        kernel_features |= KERNEL_FEATURE_BEVEL_LAUNCH_BOUNDS;
+      }
+    }
+    else {
+      all_bevel_gpu_variant = false;
+    }
+    if (integrator->get_bevel_turbo_transport()) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT;
+    }
+    if (integrator->get_bevel_fast_volume_indirect()) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT;
+    }
+    /* BEVEL: Phase 4A begin */
+    if (has_bevel_gpu_variant && integrator->get_bevel_shadow_direct()) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_SHADOW_DIRECT;
+    }
+    if (bevel_devices_supported && integrator->get_bevel_perceptual_as() &&
+        integrator->get_use_adaptive_sampling())
+    {
+      kernel_features |= KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS;
+    }
+    /* BEVEL: Phase 4A end */
+    /* BEVEL: Phase 5A begin */
+    if (bevel_devices_supported && integrator->get_bevel_smart_clamp() &&
+        (integrator->get_sample_clamp_direct() > 0.0f ||
+         integrator->get_sample_clamp_indirect() > 0.0f))
+    {
+      kernel_features |= KERNEL_FEATURE_BEVEL_SMART_CLAMP;
+    }
+    /* BEVEL: Phase 5A end */
+    /* BEVEL: Phase 5B begin */
+    /* BV-WAVEFRONT-SLIM (bit 41): zero-stall GPU compaction, warp-shuffle shader sort, and
+     * feature-gated `shadow_isect` SoA compaction on CUDA/OptiX Bevel GPU variant. */
+    if (has_bevel_gpu_variant) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_COMPACT_ASYNC;
+    }
+    /* BV-GEOM-COMPACT (bit 42): octahedral tangents+sign & UNORM16 corner UVs packed into
+     * `dscene.attributes_normal`. Strictly require ALL active devices to be CUDA/OptiX Bevel GPU
+     * variant (never mixed GPU+CPU pools, since CPU shares `attributes_normal` without
+     * `__BEVEL_GEOM_COMPACT__`). */
+    if (all_bevel_gpu_variant) {
+      kernel_features |= KERNEL_FEATURE_BEVEL_GEOM_COMPACT;
+    }
+    /* BEVEL: Phase 5B end */
+  }
+  /* BEVEL: BV-P1-4 / Phase 2B end */
+
+  /* BEVEL: Phase 2C begin */
+  {
+    const bool has_osl = (kernel_features &
+                          (KERNEL_FEATURE_OSL_SHADING | KERNEL_FEATURE_OSL_CAMERA)) != 0ULL;
+    const bool is_baking = (kernel_features & KERNEL_FEATURE_BAKING) != 0ULL;
+    bool bevel_devices_supported = true;
+    bool bevel_cpu_only = true;
+    if (device) {
+      bool has_any = false;
+      device->foreach_device([&](Device *sub) {
+        has_any = true;
+        const DeviceType type = sub->info.type;
+        if (type != DEVICE_CPU && type != DEVICE_CUDA && type != DEVICE_OPTIX) {
+          bevel_devices_supported = false;
+        }
+        if (type != DEVICE_CPU) {
+          bevel_cpu_only = false;
+        }
+      });
+      if (!has_any) {
+        bevel_cpu_only = false;
+      }
+    }
+
+    const bool bevel_active_2c = integrator->get_bevel_enabled() && !is_baking &&
+                                 bevel_devices_supported;
+
+    /* BV-LT03: Clean Glass Shadows & behind-glass Emission visibility.
+     * Supports OSL on CPU (`osl_parity`); excluded with OSL on GPU (OptiX has no OSL+Bevel
+     * variant).
+     * Phase 5B #1B: Gate on whether any referenced shader actually has glass so glass-free
+     * scenes (e.g. `monster`) do not inflate `kernel_features` with `KERNEL_FEATURE_BEVEL_LT03`.
+     */
+    if (bevel_active_2c && integrator->get_bevel_lt03_glass_shadows() &&
+        (!has_osl || bevel_cpu_only))
+    {
+      bool has_lt03_glass = has_osl;
+      if (!has_lt03_glass) {
+        for (const Shader *s : shaders) {
+          if (s && s->reference_count() && (s->bevel_is_arch_glass || s->bevel_has_glass)) {
+            has_lt03_glass = true;
+            break;
+          }
+        }
+      }
+      if (has_lt03_glass) {
+        kernel_features |= KERNEL_FEATURE_BEVEL_LT03;
+      }
+    }
+
+    /* BV-MAT08: Ray-Free Round Edges (SVM-only, masked off unless active & supported). */
+    if (!(bevel_active_2c && integrator->get_bevel_mat08_round_edges() && !has_osl)) {
+      kernel_features &= ~KERNEL_FEATURE_BEVEL_MAT08;
+    }
+
+    /* BV-LT04: Native Per-Light Contribution Multipliers & Linear Shadow Opacity.
+     * Active only when at least one light/world has non-neutral multipliers or shadow opacity. */
+    if (bevel_active_2c && (!has_osl || bevel_cpu_only)) {
+      bool has_lt04_contrib = false;
+      bool has_lt04_shadow = false;
+      for (const Object *object : objects) {
+        const Geometry *geom = object->get_geometry();
+        if (!geom || !geom->is_light()) {
+          continue;
+        }
+        const Light *light = static_cast<const Light *>(geom);
+        if (light->is_portal_light()) {
+          continue;
+        }
+        if (!light->get_is_enabled() && !light->is_background_light()) {
+          continue;
+        }
+        if (light->bevel_lt04_has_contrib_mult()) {
+          has_lt04_contrib = true;
+        }
+        if (light->bevel_lt04_has_shadow_opacity()) {
+          has_lt04_shadow = true;
+        }
+      }
+      if (has_lt04_contrib) {
+        kernel_features |= (KERNEL_FEATURE_BEVEL_LT04 | KERNEL_FEATURE_LIGHT_PASSES);
+      }
+      if (has_lt04_shadow) {
+        kernel_features |= KERNEL_FEATURE_BEVEL_LT04_SHADOW;
+      }
+    }
+  }
+  /* BEVEL: Phase 2C end */
+
   dscene.data.kernel_features = kernel_features;
 
   /* Currently viewport render is faster with higher max_closures, needs
@@ -709,6 +1178,44 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Light Linking " << string_from_bool(features & KERNEL_FEATURE_LIGHT_LINKING);
   LOG_INFO << "Use Shadow Linking " << string_from_bool(features & KERNEL_FEATURE_SHADOW_LINKING);
   LOG_INFO << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
+  /* BEVEL: BV-P1-4 / Phase 2B begin */
+  LOG_INFO << "Use Bevel Bounded VNDF "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_BOUNDED_VNDF);
+  LOG_INFO << "Use Bevel Launch Bounds "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_LAUNCH_BOUNDS);
+  LOG_INFO << "Use Bevel Glass Shadow "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_GLASS_SHADOW);
+  LOG_INFO << "Use Bevel Turbo Transport "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_TURBO_TRANSPORT);
+  LOG_INFO << "Use Bevel Fast Volume Indirect "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_FAST_VOLUME_INDIRECT);
+  /* BEVEL: BV-P1-4 / Phase 2B end */
+  /* BEVEL: Phase 2C begin */
+  LOG_INFO << "Use Bevel LT03 Glass Shadows "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_LT03);
+  LOG_INFO << "Use Bevel MAT08 Round Edges "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_MAT08);
+  LOG_INFO << "Use Bevel LT04 Light Multipliers "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_LT04);
+  LOG_INFO << "Use Bevel LT04 Shadow Opacity "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_LT04_SHADOW);
+  /* BEVEL: Phase 2C end */
+  /* BEVEL: Phase 4A begin */
+  LOG_INFO << "Use Bevel Shadow Direct "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_SHADOW_DIRECT);
+  LOG_INFO << "Use Bevel Perceptual AS "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_PERCEPTUAL_AS);
+  /* BEVEL: Phase 4A end */
+  /* BEVEL: Phase 5A begin */
+  LOG_INFO << "Use Bevel Smart Clamp "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_SMART_CLAMP);
+  /* BEVEL: Phase 5A end */
+  /* BEVEL: Phase 5B begin */
+  LOG_INFO << "Use Bevel Compact Async "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_COMPACT_ASYNC);
+  LOG_INFO << "Use Bevel Geom Compact "
+           << string_from_bool(features & KERNEL_FEATURE_BEVEL_GEOM_COMPACT);
+  /* BEVEL: Phase 5B end */
 }
 
 bool Scene::load_kernels(Progress &progress)

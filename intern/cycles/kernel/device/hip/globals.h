@@ -28,7 +28,13 @@ struct KernelParamsHIP {
   KernelData data;
 #define KERNEL_DATA_ARRAY(type, name) const type *name;
 #define KERNEL_DATA_ARRAY_WRITABLE(type, name) type *name;
+/* BEVEL: BV-B10-3 begin */
+#define KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 #include "kernel/data_arrays.h"
+/* BEVEL: BV-B10-3 begin */
+#undef KERNEL_DATA_ARRAYS_EXCLUDE_BEVEL
+/* BEVEL: BV-B10-3 end */
 
   /* Integrator state */
   IntegratorStateGPU integrator_state;

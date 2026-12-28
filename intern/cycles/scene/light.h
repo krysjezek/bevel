@@ -8,6 +8,7 @@
 
 #include "graph/node.h"
 
+#include "scene/bevel_auto_portals.h"
 #include "scene/geometry.h"
 
 #include "util/ies.h"
@@ -24,6 +25,9 @@ class Object;
 class Progress;
 class Scene;
 class Shader;
+/* BEVEL: BV-EMISSIVE-PRUNE begin */
+struct BevelEmissivePruneData;
+/* BEVEL: BV-EMISSIVE-PRUNE end */
 
 class Light : public Geometry {
  public:
@@ -44,6 +48,19 @@ class Light : public Geometry {
 
   /* Normalize power by the surface area of the light. */
   NODE_SOCKET_API(bool, normalize)
+
+  /* BEVEL: BV-LT04 begin */
+  NODE_SOCKET_API(float, bevel_camera_mult)
+  NODE_SOCKET_API(float, bevel_diffuse_mult)
+  NODE_SOCKET_API(float, bevel_glossy_mult)
+  NODE_SOCKET_API(float, bevel_transmission_mult)
+  NODE_SOCKET_API(float, bevel_volume_mult)
+  NODE_SOCKET_API(float, bevel_shadow_opacity)
+
+  bool bevel_lt04_has_contrib_mult() const;
+  bool bevel_lt04_has_non_neutral() const;
+  bool bevel_lt04_has_shadow_opacity() const;
+  /* BEVEL: BV-LT04 end */
 
   void tag_update(Scene *scene);
 
@@ -221,12 +238,37 @@ class LightManager {
   /* Check whether there is a background light. */
   bool has_background_light(Scene *scene);
 
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  struct BevelPackedLightEntry {
+    const Object *object;
+    const Light *light;
+    int light_index;
+  };
+
+  /* Build the ordered list of enabled non-portal lights mapped to `dscene->lights[]` indices.
+   * When `packed_three_bucket` is false (Stock mode), emits lights in exact upstream
+   * `scene->objects` order. When true (Bevel mode), emits contiguous buckets:
+   *   Bucket 0: [0 .. num_distant - num_background) = LIGHT_SUN
+   *   Bucket 1: [num_distant - num_background .. num_distant) = LIGHT_BACKGROUND
+   *   Bucket 2: [num_distant .. num_lights) = Local lights (POINT/SPOT/AREA)
+   * preserving relative order within each bucket. Used across `device_update_lights`,
+   * `device_update_distribution`, and `LightTree::LightTree` so all 3 sites stay 1:1 synced. */
+  static vector<BevelPackedLightEntry> bevel_build_packed_light_order(
+      const Scene *scene, const bool packed_three_bucket);
+
+  /* Return false to auto-bypass Light Tree (clearing KERNEL_FEATURE_LIGHT_TREE) in Bevel mode
+   * when Light Linking is inactive and total active emitters (enabled non-portal lights plus
+   * emissive mesh triangles) is <= 2. Always returns `scene->integrator->get_use_light_tree()` in
+   * Stock mode. */
+  static bool bevel_should_use_light_tree(const Scene *scene, const uint64_t kernel_features);
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
+
  protected:
   /* Optimization: disable light which is either unsupported or
    * which doesn't contribute to the scene or which is only used for MIS
    * and scene doesn't need MIS.
    */
-  void test_enabled_lights(Scene *scene);
+  void test_enabled_lights(Scene *scene, const DeviceScene *dscene = nullptr);
   /* Count lights in the scene. */
   void count_lights(KernelIntegrator *kintegrator, const Scene *scene);
 
@@ -234,8 +276,19 @@ class LightManager {
   void device_update_distribution(Device *device,
                                   DeviceScene *dscene,
                                   Scene *scene,
-                                  Progress &progress);
-  void device_update_tree(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
+                                  Progress &progress,
+                                  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+                                  const BevelEmissivePruneData *emissive_prune = nullptr
+                                  /* BEVEL: BV-EMISSIVE-PRUNE end */
+  );
+  void device_update_tree(Device *device,
+                          DeviceScene *dscene,
+                          Scene *scene,
+                          Progress &progress,
+                          /* BEVEL: BV-EMISSIVE-PRUNE begin */
+                          const BevelEmissivePruneData *emissive_prune = nullptr
+                          /* BEVEL: BV-EMISSIVE-PRUNE end */
+  );
   void device_update_background(Device *device,
                                 DeviceScene *dscene,
                                 Scene *scene,
@@ -255,6 +308,15 @@ class LightManager {
   int last_background_resolution;
 
   uint32_t update_flags;
+
+  /* BEVEL: BV-AUTO-PORTALS begin */
+  struct BevelAutoPortalsCache {
+    bool valid = false;
+    vector<BevelAutoPortalRect> portals;
+    size_t num_glass_objects = 0;
+  };
+  BevelAutoPortalsCache bevel_auto_portals_cache_;
+  /* BEVEL: BV-AUTO-PORTALS end */
 };
 
 CCL_NAMESPACE_END

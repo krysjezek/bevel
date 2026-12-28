@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
@@ -18,6 +20,17 @@ struct WorkBalanceInfo {
   /* Normalized weight, which is ready to be used for work balancing (like calculating fraction of
    * the big tile which is to be rendered on the device). */
   double weight = 1.0;
+
+  /* BEVEL: BV-MG01 begin */
+  /* Per-device adaptive active pixel counts and smoothed relative throughput rate for Bevel
+   * Multi-GPU Adaptive Work-Stealing. Ignored in Stock Cycles mode (`work_balance_do_rebalance`).
+   */
+  uint64_t active_pixels = 0;
+  uint64_t prev_active_pixels = 0;
+  uint64_t total_pixels = 0;
+  bool has_active_pixels = false;
+  double ema_rate = 0.0;
+  /* BEVEL: BV-MG01 end */
 };
 
 /* Balance work for an initial render integration, before any statistics is known. */

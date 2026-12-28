@@ -2,12 +2,26 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+/* BEVEL: BV-PERCEPTUAL-AS-V3 begin */
+#include <cstdlib>
+#include <cstring>
+/* BEVEL: BV-PERCEPTUAL-AS-V3 end */
+
 #include "device/device.h"
+
+/* BEVEL: P15-A begin */
+#include "integrator/render_scheduler.h"
+/* BEVEL: P15-A end */
 
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/camera.h"
 #include "scene/film.h"
+/* BEVEL: BV-DISP begin */
+#include "scene/bevel_displacement.h"
+#include "scene/geometry.h"
+/* BEVEL: BV-DISP end */
+#include "scene/image.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/object.h"
@@ -25,6 +39,14 @@
 #include "util/time.h"
 
 CCL_NAMESPACE_BEGIN
+
+/* BEVEL: BV-PERCEPTUAL-AS-V3 begin */
+static bool bevel_as_v3_min_samples_disabled()
+{
+  const char *val = std::getenv("BEVEL_DISABLE_AS_V3");
+  return val != nullptr && val[0] != '\0' && std::strcmp(val, "0") != 0;
+}
+/* BEVEL: BV-PERCEPTUAL-AS-V3 end */
 
 /* Halton sequence generator using only integer numbers.
  * See https://doi.org/10.1016/0010-4655(91)90064-R for details. */
@@ -167,6 +189,9 @@ NODE_DEFINE(Integrator)
   denoiser_type_enum.insert("optix", DENOISER_OPTIX);
   denoiser_type_enum.insert("openimagedenoise", DENOISER_OPENIMAGEDENOISE);
   denoiser_type_enum.insert("dlss", DENOISER_DLSS);
+  /* BEVEL: BV-DN05 begin */
+  denoiser_type_enum.insert("metalfx", DENOISER_METALFX);
+  /* BEVEL: BV-DN05 end */
 
   static NodeEnum denoiser_prefilter_enum;
   denoiser_prefilter_enum.insert("none", DENOISER_PREFILTER_NONE);
@@ -193,6 +218,66 @@ NODE_DEFINE(Integrator)
   SOCKET_ENUM(denoiser_quality, "Denoiser Quality", denoiser_quality_enum, DENOISER_QUALITY_HIGH);
   SOCKET_FLOAT(denoiser_upscale_factor, "Denoiser Upscale Factor", 1.0f);
 
+  /* BEVEL: F0 begin */
+  SOCKET_BOOLEAN(bevel_enabled, "Bevel Enabled", true);
+  /* BEVEL: F0 end */
+
+  /* BEVEL: BV-B1-1 begin */
+  SOCKET_BOOLEAN(bevel_adaptive_budget, "Bevel Adaptive Budget", false);
+  /* BEVEL: BV-B1-1 end */
+
+  /* BEVEL: BV-B1-4 begin */
+  SOCKET_INT(bevel_path_pool_factor, "Bevel Path Pool Factor", 1);
+  /* BEVEL: BV-B1-4 end */
+
+  /* BEVEL: BV-B10-1 begin */
+  SOCKET_BOOLEAN(bevel_cutout_switch, "Bevel Cut-Out Switch", false);
+  SOCKET_BOOLEAN(bevel_cutout_baking, "Bevel Cut-Out Baking", false);
+  SOCKET_INT(bevel_cutout_debug_mode, "Bevel Cut-Out Debug Mode", 0);
+  SOCKET_INT(bevel_cutout_debug_block_shift, "Bevel Cut-Out Debug Block Shift", 0);
+  SOCKET_BOOLEAN(bevel_cutout_verify, "Bevel Cut-Out Verify", false);
+  SOCKET_INT(bevel_cutout_cap_mb, "Bevel Cut-Out Cap MB", 0);
+  /* BEVEL: BV-B10-1 end */
+
+  /* BEVEL: BV-P1-4 begin */
+  SOCKET_BOOLEAN(bevel_bounded_vndf, "Bevel Bounded VNDF", false);
+  /* BEVEL: BV-P1-4 end */
+
+  /* BEVEL: BV-LT02 begin */
+  SOCKET_BOOLEAN(bevel_light_mixer_denoise, "Bevel Light Mixer Denoise", false);
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-DISP begin */
+  SOCKET_BOOLEAN(bevel_disp_shot_freeze, "Bevel Displacement Shot Freeze", false);
+  SOCKET_INT(bevel_disp_vram_budget_mb, "Bevel Displacement VRAM Budget MB", 1024);
+  /* BEVEL: BV-DISP end */
+
+  /* BEVEL: Phase 2B begin */
+  SOCKET_BOOLEAN(bevel_glass_shadow, "Bevel Glass Shadow", false);
+  SOCKET_BOOLEAN(bevel_turbo_transport, "Bevel Turbo Transport", false);
+  SOCKET_BOOLEAN(bevel_fast_volume_indirect, "Bevel Fast Volume Indirect", false);
+  /* BEVEL: Phase 2B end */
+
+  /* BEVEL: Phase 2C begin */
+  SOCKET_BOOLEAN(bevel_lt03_glass_shadows, "Bevel Glass Shadows", false);
+  SOCKET_BOOLEAN(bevel_mat08_round_edges, "Bevel Ray-Free Round Edges", false);
+  /* BEVEL: Phase 2C end */
+
+  /* BEVEL: Phase 4A begin */
+  SOCKET_BOOLEAN(bevel_shadow_direct, "Bevel Shadow Direct", false);
+  SOCKET_BOOLEAN(bevel_perceptual_as, "Bevel Perceptual Adaptive Sampling", false);
+  SOCKET_BOOLEAN(bevel_optix_upscale2x_sharpen, "Bevel OptiX Upscale 2x Sharpen", true);
+  /* BEVEL: Phase 4A end */
+
+  /* BEVEL: BV-MG01 begin */
+  SOCKET_BOOLEAN(bevel_multi_work_steal, "Bevel Multi-GPU Work Stealing", false);
+  /* BEVEL: BV-MG01 end */
+
+  /* BEVEL: Phase 5A begin */
+  SOCKET_BOOLEAN(bevel_auto_portals, "Bevel Auto Portals", false);
+  SOCKET_BOOLEAN(bevel_smart_clamp, "Bevel Smart Clamp", false);
+  /* BEVEL: Phase 5A end */
+
   return type;
 }
 
@@ -212,7 +297,13 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     }
   });
 
-  if (use_denoise && denoiser_type == DENOISER_DLSS) {
+  if (use_denoise &&
+      (denoiser_type == DENOISER_DLSS
+       /* BEVEL: BV-DN05 begin */
+       || (bevel_enabled && denoiser_type == DENOISER_METALFX)
+       /* BEVEL: BV-DN05 end */
+       ))
+  {
     use_pixel_jitter = true;
   }
 
@@ -259,6 +350,10 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     }
     /* keep this in sync with SD_HAS_TRANSPARENT_SHADOW in shader.cpp */
     if ((shader->has_surface_transparent && shader->get_use_transparent_shadow()) ||
+        /* BEVEL: BV-LT03 begin */
+        (bevel_enabled && bevel_lt03_glass_shadows && shader->bevel_is_arch_glass &&
+         shader->get_use_transparent_shadow()) ||
+        /* BEVEL: BV-LT03 end */
         shader->has_volume)
     {
       kintegrator->transparent_shadows = true;
@@ -337,6 +432,18 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   }
   if (kintegrator->sampling_pattern == SAMPLING_PATTERN_BLUE_NOISE_FIRST) {
     kintegrator->blue_noise_sequence_length -= 1;
+    /* BEVEL: BV-VP-BN-BLOCK begin */
+    /* Clamp interactive viewport blue-noise sequence length to a progressive power-of-2 block
+     * (32) so samples 1..31 retain crisp spatial anti-correlation instead of only sample 0.
+     * Strictly disabled in F12 final renders (`!bevel_viewport_mode_`) and Stock mode. */
+    if (bevel_enabled && bevel_viewport_mode_) {
+      if (kintegrator->blue_noise_sequence_length <= 0 ||
+          kintegrator->blue_noise_sequence_length > BEVEL_VP_BLUE_NOISE_BLOCK_LEN)
+      {
+        kintegrator->blue_noise_sequence_length = BEVEL_VP_BLUE_NOISE_BLOCK_LEN;
+      }
+    }
+    /* BEVEL: BV-VP-BN-BLOCK end */
   }
 
   /* Randomize the seed every frame when applying pixel jitter. */
@@ -362,6 +469,15 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   /* NOTE: The kintegrator->use_light_tree is assigned to the efficient value in the light manager,
    * and the synchronization code is expected to tag the light manager for update when the
    * `use_light_tree` is changed. */
+  /* BEVEL: BV-TURBO-TRANSPORT begin */
+  if (bevel_enabled && bevel_turbo_transport) {
+    const float bevel_rr_threshold = (light_sampling_threshold > 0.0f) ?
+                                         min(light_sampling_threshold, 0.005f) :
+                                         0.005f;
+    kintegrator->light_inv_rr_threshold = scene->film->get_exposure() / bevel_rr_threshold;
+  }
+  else
+  /* BEVEL: BV-TURBO-TRANSPORT end */
   if (light_sampling_threshold > 0.0f && !kintegrator->use_light_tree) {
     kintegrator->light_inv_rr_threshold = scene->film->get_exposure() / light_sampling_threshold;
   }
@@ -396,6 +512,26 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
   scene_has_shadow_catcher_ = scene->has_shadow_catcher();
   kintegrator->has_shadow_catcher = scene_has_shadow_catcher_;
+
+  /* BEVEL: BV-VP-FOCUS-AS / BV-VP-BLUENOISE begin */
+  /* Viewport-only flags stored in unused `KernelIntegrator::pad1` (zero `KernelData` ABI change;
+   * strictly 0 in F12 final renders and Stock mode):
+   * - Bit 0 (`BEVEL_INTEGRATOR_FLAG_VP_FOCUS_AS`): radial focus-priority adaptive sampling.
+   * - Bit 1 (`BEVEL_INTEGRATOR_FLAG_VP_BLUENOISE`): 2D Hilbert-curve blue-noise pixel indexing. */
+  int bevel_vp_flags = 0;
+  if (bevel_enabled && bevel_viewport_mode_) {
+    if (bevel_perceptual_as && use_adaptive_sampling) {
+      bevel_vp_flags |= BEVEL_INTEGRATOR_FLAG_VP_FOCUS_AS;
+    }
+    const char *env_disable_vp_bn = std::getenv("BEVEL_DISABLE_VP_BLUENOISE");
+    const bool vp_bn_disabled = (env_disable_vp_bn != nullptr && env_disable_vp_bn[0] != '\0' &&
+                                 std::strcmp(env_disable_vp_bn, "0") != 0);
+    if (!vp_bn_disabled) {
+      bevel_vp_flags |= BEVEL_INTEGRATOR_FLAG_VP_BLUENOISE;
+    }
+  }
+  kintegrator->pad1 = bevel_vp_flags;
+  /* BEVEL: BV-VP-FOCUS-AS / BV-VP-BLUENOISE end */
 
   if (use_pixel_jitter) {
     if (use_custom_pixel_jitter_sample) {
@@ -446,6 +582,16 @@ void Integrator::tag_update(Scene *scene, const uint32_t flag)
 
   if (flag & OBJECT_MANAGER) {
     shadow_catcher_needs_recalc_ = true;
+    /* BEVEL: BV-SMART-UPSCALE begin */
+    if (scene != nullptr) {
+      scene_has_shadow_catcher_ = scene->has_shadow_catcher();
+    }
+    /* BEVEL: BV-SMART-UPSCALE end */
+  }
+  else if (flag == UPDATE_ALL && scene != nullptr) {
+    /* BEVEL: BV-SMART-UPSCALE begin */
+    scene_has_shadow_catcher_ = scene->has_shadow_catcher();
+    /* BEVEL: BV-SMART-UPSCALE end */
   }
 
   if (motion_blur_is_modified()) {
@@ -457,6 +603,83 @@ void Integrator::tag_update(Scene *scene, const uint32_t flag)
     scene->volume_manager->tag_update_algorithm();
     scene->geometry_manager->tag_update(scene, GeometryManager::VOLUME_MODIFIED);
   }
+
+  /* BEVEL: F0 begin */
+  if (bevel_enabled_is_modified()
+      /* BEVEL: BV-LT02 begin */
+      || bevel_light_mixer_denoise_is_modified()
+      /* BEVEL: BV-LT02 end */
+      /* BEVEL: BV-DISP begin */
+      || bevel_disp_shot_freeze_is_modified() || bevel_disp_vram_budget_mb_is_modified()
+      /* BEVEL: BV-DISP end */
+      /* BEVEL: Phase 2B begin */
+      || bevel_glass_shadow_is_modified() || bevel_turbo_transport_is_modified() ||
+      bevel_fast_volume_indirect_is_modified()
+      /* BEVEL: Phase 2B end */
+      /* BEVEL: Phase 2C begin */
+      || bevel_lt03_glass_shadows_is_modified() || bevel_mat08_round_edges_is_modified()
+      /* BEVEL: Phase 2C end */
+  )
+  {
+    if (scene->shader_manager) {
+      scene->shader_manager->tag_update(
+          scene,
+          (bevel_enabled_is_modified() || bevel_lt03_glass_shadows_is_modified() ||
+           bevel_mat08_round_edges_is_modified()) ?
+              ShaderManager::UPDATE_ALL :
+              ShaderManager::SHADER_MODIFIED);
+    }
+    if (scene->film) {
+      scene->film->tag_modified();
+    }
+    /* BEVEL: Phase 2C begin */
+    if ((bevel_enabled_is_modified() || bevel_lt03_glass_shadows_is_modified()) &&
+        scene->object_manager)
+    {
+      scene->object_manager->need_flags_update = true;
+    }
+    if (bevel_enabled_is_modified() && scene->light_manager) {
+      scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+    }
+    if (bevel_mat08_round_edges_is_modified()) {
+      for (Shader *shader : scene->shaders) {
+        shader->need_update_attribute = true;
+        shader->tag_modified();
+      }
+    }
+    /* BEVEL: Phase 2C end */
+    /* BEVEL: BV-DISP begin */
+    if ((bevel_disp_shot_freeze_is_modified() && !bevel_disp_shot_freeze) ||
+        (bevel_enabled_is_modified() && !bevel_enabled))
+    {
+      bevel_disp_clear_shot_freeze_cache();
+    }
+    if ((bevel_enabled_is_modified() || bevel_disp_shot_freeze_is_modified() ||
+         bevel_disp_vram_budget_mb_is_modified() || bevel_mat08_round_edges_is_modified()) &&
+        scene->geometry_manager)
+    {
+      for (Geometry *geom : scene->geometry) {
+        if (geom->is_mesh()) {
+          geom->tag_update(scene, true);
+          geom->tag_modified();
+        }
+      }
+      scene->geometry_manager->need_flags_update = true;
+      scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
+    }
+    /* BEVEL: BV-DISP end */
+    /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming begin */
+    if (bevel_enabled_is_modified() && !bevel_enabled && scene->image_manager) {
+      scene->image_manager->bevel_revert_packed_tiled(scene);
+    }
+    /* BEVEL: Phase 3C Packed-Image Mip/Tile Streaming end */
+  }
+  /* BEVEL: Phase 4A begin */
+  if (bevel_perceptual_as_is_modified() && scene->film) {
+    scene->film->tag_modified();
+  }
+  /* BEVEL: Phase 4A end */
+  /* BEVEL: F0 end */
 }
 
 uint64_t Integrator::get_kernel_features() const
@@ -480,10 +703,16 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
 
   adaptive_sampling.use = use_adaptive_sampling;
 
-  /* Disable sample count pass with upscaling. */
-  if (use_denoise && (denoiser_upscale_factor != 1.0f || denoiser_type == DENOISER_DLSS)) {
+  /* Disable sample count pass with upscaling (except Bevel spatial upscalers). */
+  /* BEVEL: P15-A begin */
+  const float effective_upscale_factor = scene_has_shadow_catcher_ ? 1.0f :
+                                                                     denoiser_upscale_factor;
+  if (!bevel_upscale_allows_adaptive_sampling(
+          bevel_enabled, use_denoise, denoiser_type, effective_upscale_factor))
+  {
     adaptive_sampling.use = false;
   }
+  /* BEVEL: P15-A end */
 
   if (!adaptive_sampling.use) {
     return adaptive_sampling;
@@ -515,6 +744,51 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
     const int min_samples = (int)ceilf(16.0f / powf(adaptive_sampling.threshold, 0.3f));
     adaptive_sampling.min_samples = max(4, min_samples);
     LOG_INFO << "Adaptive sampling: automatic min samples = " << adaptive_sampling.min_samples;
+
+    /* BEVEL: BV-B1-1 / BV-VP-1 / BV-PERCEPTUAL-AS-V3 begin */
+    /* Budget-aware automatic minimum:
+     * - Final renders (!bevel_viewport_mode_):
+     *   - For a mid-size budget (`64 <= budget <= 128`, the samples actually rendered, i.e. the
+     *     subset length when a subset is used), let pixels stop after 16 samples instead of the
+     *     threshold-based guess.
+     *   - With denoised perceptual adaptive sampling (`bevel_perceptual_as && use_denoise`) and
+     *     `128 < budget <= 512`, lower automatic `min_samples` to 30 so the first adaptive filter
+     *     runs at exact 32 spp (`(30 + 1) | 15 = 31`) instead of 64/80 spp.
+     * - Interactive viewport (bevel_viewport_mode_): lower automatic min_samples to 14 so the
+     *   first adaptive filter runs at 16 spp (`(14 + 1) | 15 = 15`) instead of 48/80 spp, with a
+     *   safe clamp keeping low viewport sample caps (< 32 spp) at the stock minimum.
+     * Never raises the stock minimum; only the automatic minimum is affected (a user-set minimum
+     * wins); threshold and step stay stock. */
+    if (bevel_enabled && bevel_adaptive_budget) {
+      int budget = clamped_aa_samples;
+      if (use_sample_subset && clamped_aa_samples > 0) {
+        budget = max(min(sample_subset_offset + sample_subset_length, clamped_aa_samples) -
+                         sample_subset_offset,
+                     0);
+      }
+      if (bevel_viewport_mode_) {
+        if (budget == 0 || budget >= 32) {
+          adaptive_sampling.min_samples = min(adaptive_sampling.min_samples, 14);
+          LOG_INFO << "Adaptive sampling: Bevel viewport min samples = "
+                   << adaptive_sampling.min_samples << " (budget " << budget << ")";
+        }
+      }
+      else if (budget >= 64 && budget <= 128) {
+        adaptive_sampling.min_samples = min(adaptive_sampling.min_samples, 16);
+        LOG_INFO << "Adaptive sampling: Bevel budget-aware min samples = "
+                 << adaptive_sampling.min_samples << " (budget " << budget << ")";
+      }
+      else if (bevel_perceptual_as && use_denoise && budget > 128 && budget <= 512 &&
+               !bevel_as_v3_min_samples_disabled())
+      {
+        /* min_samples = 30 -> AdaptiveSampling::align_samples: first_filter_sample = (30 + 1) | 15
+         * = 31 (exact 32 spp instead of 64 spp). Note 31 or 32 would align to 48 spp! */
+        adaptive_sampling.min_samples = min(adaptive_sampling.min_samples, 30);
+        LOG_INFO << "Adaptive sampling: Bevel denoised perceptual min samples = "
+                 << adaptive_sampling.min_samples << " (budget " << budget << ")";
+      }
+    }
+    /* BEVEL: BV-B1-1 / BV-VP-1 / BV-PERCEPTUAL-AS-V3 end */
   }
   else {
     adaptive_sampling.min_samples = max(4, adaptive_min_samples);
@@ -549,6 +823,24 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.prefilter = denoiser_prefilter;
   denoise_params.quality = denoiser_quality;
   denoise_params.upscale_factor = denoiser_upscale_factor;
+
+  /* BEVEL: BV-LT02 begin */
+  denoise_params.bevel_light_mixer_denoise = (bevel_enabled && !bevel_viewport_mode_ &&
+                                              use_denoise && bevel_light_mixer_denoise);
+  /* BEVEL: BV-LT02 end */
+
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-DN05 begin */
+  if (!bevel_enabled &&
+      (denoiser_type == DENOISER_OPTIX || denoiser_type == DENOISER_OPENIMAGEDENOISE ||
+       denoiser_type == DENOISER_METALFX))
+  {
+    denoise_params.upscale_factor = 1.0f;
+    if (denoiser_type == DENOISER_METALFX) {
+      denoise_params.use = false;
+      denoise_params.type = DENOISER_NONE;
+    }
+  }
+  /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-DN05 end */
 
   if (scene_has_shadow_catcher_) {
     /* Disable upscaling with shadow catcher, since not all passes required for shadow catcher

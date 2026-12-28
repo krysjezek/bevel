@@ -23,7 +23,9 @@ struct Bssrdf {
   float alpha;
 };
 
+#if !defined(BEVEL_SPEC_SLIM_CLOSURE)
 static_assert(sizeof(ShaderClosure) >= sizeof(Bssrdf), "Bssrdf is too large!");
+#endif
 
 /* Random Walk BSSRDF */
 

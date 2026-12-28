@@ -2,6 +2,13 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <cfloat>
+#include <cstring>
+
+/* BEVEL: BV-EMISSIVE-PRUNE begin */
+#include "scene/bevel_emissive_prune.h"
+/* BEVEL: BV-EMISSIVE-PRUNE end */
+#include "scene/integrator.h"
 #include "scene/light_tree.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -268,10 +275,31 @@ bool LightTree::triangle_usable_as_light(Mesh *mesh, const int prim_id)
 
 void LightTree::add_mesh(Scene *scene, Mesh *mesh, const int object_id)
 {
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  const BevelEmissiveMeshPrune *mesh_prune = (emissive_prune_ != nullptr) ?
+                                                 emissive_prune_->for_object(object_id) :
+                                                 nullptr;
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
   const size_t mesh_num_triangles = mesh->num_triangles();
   for (size_t i = 0; i < mesh_num_triangles; i++) {
     if (triangle_usable_as_light(mesh, i)) {
+      /* BEVEL: BV-EMISSIVE-PRUNE begin */
+      if (mesh_prune != nullptr && i < mesh_prune->tri_active.size() &&
+          mesh_prune->tri_active[i] == 0)
+      {
+        continue;
+      }
+      /* BEVEL: BV-EMISSIVE-PRUNE end */
       emitters_.emplace_back(scene, i, object_id);
+      /* BEVEL: BV-EMISSIVE-PRUNE begin */
+      if (mesh_prune != nullptr && i < mesh_prune->tri_energy_scale.size()) {
+        const float base_energy = emitters_.back().measure.energy;
+        if (base_energy > 0.0f) {
+          const float scaled = base_energy * mesh_prune->tri_energy_scale[i];
+          emitters_.back().measure.energy = (scaled > 0.0f) ? scaled : FLT_MIN;
+        }
+      }
+      /* BEVEL: BV-EMISSIVE-PRUNE end */
     }
   }
 }
@@ -279,8 +307,9 @@ void LightTree::add_mesh(Scene *scene, Mesh *mesh, const int object_id)
 LightTree::LightTree(Scene *scene,
                      DeviceScene *dscene,
                      Progress &progress,
-                     const uint max_lights_in_leaf)
-    : progress_(progress), max_lights_in_leaf_(max_lights_in_leaf)
+                     const uint max_lights_in_leaf,
+                     const BevelEmissivePruneData *emissive_prune)
+    : progress_(progress), max_lights_in_leaf_(max_lights_in_leaf), emissive_prune_(emissive_prune)
 {
   KernelIntegrator *kintegrator = &dscene->data.integrator;
 
@@ -290,45 +319,61 @@ LightTree::LightTree(Scene *scene,
   /* When we keep track of the light index, only contributing lights will be added to the device.
    * Therefore, we want to keep track of the light's index on the device.
    * However, we also need the light's index in the scene when we're constructing the tree. */
-  int device_light_index = 0;
+  /* BEVEL: BV-LIGHT-RAY-FAST begin */
+  const bool packed_three_bucket = scene->integrator->get_bevel_enabled();
+  const vector<LightManager::BevelPackedLightEntry> packed_lights =
+      LightManager::bevel_build_packed_light_order(scene, packed_three_bucket);
+  for (const LightManager::BevelPackedLightEntry &entry : packed_lights) {
+    if (progress_.get_cancel()) {
+      return;
+    }
+
+    if (entry.light->is_distant_light()) {
+      distant_lights_.emplace_back(scene, ~entry.light_index, entry.object->index);
+    }
+    else {
+      local_lights_.emplace_back(scene, ~entry.light_index, entry.object->index);
+    }
+  }
+
   for (Object *object : scene->objects) {
     if (progress_.get_cancel()) {
       return;
     }
 
     if (object->get_geometry()->is_light()) {
-      /* Regular lights. */
-      Light *light = static_cast<Light *>(object->get_geometry());
-      if (light->is_enabled) {
-        if (light->is_distant_light()) {
-          distant_lights_.emplace_back(scene, ~device_light_index, object->index);
-        }
-        else {
-          local_lights_.emplace_back(scene, ~device_light_index, object->index);
-        }
-
-        device_light_index++;
-      }
+      continue;
     }
-    else {
-      /* Emissive triangles. */
-      light_link_receiver_used |= (uint64_t(1) << object->get_receiver_light_set());
 
-      if (!object->usable_as_light()) {
+    /* Emissive triangles. */
+    light_link_receiver_used |= (uint64_t(1) << object->get_receiver_light_set());
+
+    if (!object->usable_as_light()) {
+      continue;
+    }
+
+    /* BEVEL: BV-EMISSIVE-PRUNE begin */
+    if (emissive_prune_ != nullptr) {
+      const BevelEmissiveMeshPrune *mesh_prune = emissive_prune_->for_object(object->index);
+      if (mesh_prune != nullptr && mesh_prune->surviving_tris == 0) {
+        /* Non-sentinel mesh where 0 emissive triangles survive: omit cleanly so
+         * `light_tree_specialize_nodes_flatten` never hits an empty leaf. */
         continue;
       }
+    }
+    /* BEVEL: BV-EMISSIVE-PRUNE end */
 
-      mesh_lights_.emplace_back(object, object->index);
+    mesh_lights_.emplace_back(object, object->index);
 
-      /* Only count unique meshes. */
-      Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
-      auto map_it = offset_map_.find(mesh);
-      if (map_it == offset_map_.end()) {
-        offset_map_[mesh] = num_triangles;
-        num_triangles += mesh->num_triangles();
-      }
+    /* Only count unique meshes. */
+    Mesh *mesh = static_cast<Mesh *>(object->get_geometry());
+    auto map_it = offset_map_.find(mesh);
+    if (map_it == offset_map_.end()) {
+      offset_map_[mesh] = num_triangles;
+      num_triangles += mesh->num_triangles();
     }
   }
+  /* BEVEL: BV-LIGHT-RAY-FAST end */
 }
 
 LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
@@ -344,6 +389,11 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
   /* Create a node for each mesh light, and keep track of unique mesh lights. */
   std::unordered_map<Mesh *, std::tuple<LightTreeNode *, int, int>> unique_mesh;
   uint *object_offsets = dscene->object_lookup_offset.alloc(scene->objects.size());
+  /* BEVEL: BV-EMISSIVE-PRUNE begin */
+  if (!scene->objects.empty()) {
+    memset(object_offsets, 0, scene->objects.size() * sizeof(uint));
+  }
+  /* BEVEL: BV-EMISSIVE-PRUNE end */
   emitters_.reserve(num_triangles + num_local_lights + num_distant_lights);
   for (LightTreeEmitter &emitter : mesh_lights_) {
     Object *object = scene->objects[emitter.object_id];
@@ -392,10 +442,32 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
      * can be an overestimation. */
     if (!mesh->transform_applied && !emitter.measure.transform(object->get_tfm())) {
       emitter.measure.reset();
+      /* BEVEL: BV-EMISSIVE-PRUNE begin */
+      const BevelEmissiveMeshPrune *mesh_prune = (emissive_prune_ != nullptr) ?
+                                                     emissive_prune_->for_object(
+                                                         emitter.object_id) :
+                                                     nullptr;
+      /* BEVEL: BV-EMISSIVE-PRUNE end */
       size_t const mesh_num_triangles = mesh->num_triangles();
       for (size_t i = 0; i < mesh_num_triangles; i++) {
         if (triangle_usable_as_light(mesh, i)) {
-          emitter.measure.add(LightTreeEmitter(scene, i, emitter.object_id, true).measure);
+          /* BEVEL: BV-EMISSIVE-PRUNE begin */
+          if (mesh_prune != nullptr && i < mesh_prune->tri_active.size() &&
+              mesh_prune->tri_active[i] == 0)
+          {
+            continue;
+          }
+          LightTreeMeasure tri_measure =
+              LightTreeEmitter(scene, i, emitter.object_id, true).measure;
+          if (mesh_prune != nullptr && i < mesh_prune->tri_energy_scale.size()) {
+            const float base_energy = tri_measure.energy;
+            if (base_energy > 0.0f) {
+              const float scaled = base_energy * mesh_prune->tri_energy_scale[i];
+              tri_measure.energy = (scaled > 0.0f) ? scaled : FLT_MIN;
+            }
+          }
+          emitter.measure.add(tri_measure);
+          /* BEVEL: BV-EMISSIVE-PRUNE end */
         }
       }
     }

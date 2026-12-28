@@ -4,7 +4,18 @@
 
 #include "bvh/bvh.h"
 
+/* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+#include <atomic>
+#include <cstring>
+#include <type_traits>
+/* BEVEL: BV-OPTIX-ASYNC-BVH end */
+
 #include "device/device.h"
+
+/* BEVEL: Phase 5B begin */
+#include "kernel/features.h"
+#include "kernel/geom/bevel_geom_compact.h"
+/* BEVEL: Phase 5B end */
 
 #include "scene/attribute.h"
 #include "scene/camera.h"
@@ -18,9 +29,12 @@
 #include "scene/shader.h"
 #include "scene/shader_nodes.h"
 
+#include "util/log.h"
 #include "util/map.h"
 #include "util/progress.h"
 #include "util/set.h"
+#include "util/string.h"
+#include "util/task.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -273,6 +287,63 @@ void GeometryManager::update_svm_attributes(Device * /*unused*/,
   dscene->attributes_map.copy_to_device();
 }
 
+/* BEVEL: BV-PREP-FAST begin */
+static constexpr size_t kBevelGeomCompactParallelThreshold = 16384;
+static constexpr size_t kBevelGeomCompactEncodeGrainSize = 4096;
+
+bool bevel_geom_compact_uv_eligible_parallel(const float2 *uvs, const size_t count)
+{
+  if (uvs == nullptr || count == 0) {
+    return false;
+  }
+  if (count < kBevelGeomCompactParallelThreshold) {
+    return bevel_geom_compact_uv_eligible(uvs, count);
+  }
+
+  std::atomic<bool> ok{true};
+  parallel_for(blocked_range<size_t>(0, count, kBevelGeomCompactParallelThreshold),
+               [&](const blocked_range<size_t> &r) {
+                 const size_t begin = r.begin();
+                 const size_t len = r.end() - begin;
+                 if (len == 0 || !ok.load(std::memory_order_relaxed)) {
+                   return;
+                 }
+                 if (!bevel_geom_compact_uv_eligible(uvs + begin, len)) {
+                   ok.store(false, std::memory_order_relaxed);
+                 }
+               });
+  return ok.load(std::memory_order_relaxed);
+}
+
+bool bevel_geom_compact_tangent_pair_eligible_parallel(const packed_float3 *tangents,
+                                                       const float *signs,
+                                                       const size_t count)
+{
+  if (tangents == nullptr || signs == nullptr || count == 0) {
+    return false;
+  }
+  if (count < kBevelGeomCompactParallelThreshold) {
+    return bevel_geom_compact_tangent_pair_eligible(tangents, signs, count);
+  }
+
+  std::atomic<bool> ok{true};
+  parallel_for(blocked_range<size_t>(0, count, kBevelGeomCompactParallelThreshold),
+               [&](const blocked_range<size_t> &r) {
+                 const size_t begin = r.begin();
+                 const size_t len = r.end() - begin;
+                 if (len == 0 || !ok.load(std::memory_order_relaxed)) {
+                   return;
+                 }
+                 if (!bevel_geom_compact_tangent_pair_eligible(
+                         tangents + begin, signs + begin, len))
+                 {
+                   ok.store(false, std::memory_order_relaxed);
+                 }
+               });
+  return ok.load(std::memory_order_relaxed);
+}
+/* BEVEL: BV-PREP-FAST end */
+
 template<typename T> struct AttributeTableEntry {
   device_vector<T> &data;
   size_t offset;
@@ -289,9 +360,18 @@ template<typename T> struct AttributeTableEntry {
     assert(data.size() >= offset + attr_size);
     size_t start_offset = offset;
     if (modified) {
-      for (size_t k = 0; k < attr_size; k++) {
-        data[offset + k] = attr_data[k];
+      /* BEVEL: BV-OPTIX-ASYNC-BVH begin */
+      if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
+        if (attr_size > 0) {
+          std::memcpy(&data[offset], attr_data, attr_size * sizeof(T));
+        }
       }
+      else {
+        for (size_t k = 0; k < attr_size; k++) {
+          data[offset + k] = attr_data[k];
+        }
+      }
+      /* BEVEL: BV-OPTIX-ASYNC-BVH end */
       data.tag_modified();
     }
     offset += attr_size;
@@ -302,11 +382,132 @@ template<typename T> struct AttributeTableEntry {
   {
     data.alloc(size);
   }
+
+  /* BEVEL: Phase 5B begin */
+  template<typename Fn>
+  size_t add_encoded(const size_t attr_size, const bool modified, Fn &&encode_fn)
+  {
+    assert(data.size() >= offset + attr_size);
+    const size_t start_offset = offset;
+    if (modified && attr_size > 0) {
+      T *dst = &data[offset];
+      if (attr_size >= kBevelGeomCompactParallelThreshold) {
+        parallel_for(blocked_range<size_t>(0, attr_size, kBevelGeomCompactEncodeGrainSize),
+                     [dst, &encode_fn](const blocked_range<size_t> &r) {
+                       for (size_t k = r.begin(); k < r.end(); k++) {
+                         dst[k] = encode_fn(k);
+                       }
+                     });
+      }
+      else {
+        for (size_t k = 0; k < attr_size; k++) {
+          dst[k] = encode_fn(k);
+        }
+      }
+      data.tag_modified();
+    }
+    offset += attr_size;
+    return start_offset;
+  }
+  /* BEVEL: Phase 5B end */
 };
+
+/* BEVEL: Phase 5B begin */
+static bool bevel_ends_with(const string &str, const char *suffix, const size_t suffix_len)
+{
+  return str.size() > suffix_len &&
+         str.compare(str.size() - suffix_len, suffix_len, suffix, suffix_len) == 0;
+}
+
+/* Locate a matching corner tangent + tangent_sign pair on `geom` for either member of the pair.
+ * Supports standard UV tangents, undisplaced tangents, and named `<uv>.tangent` /
+ * `<uv>.undisplaced_tangent` pairs. */
+static bool bevel_find_tangent_pair(Geometry *geom,
+                                    Attribute *attr,
+                                    Attribute *&r_tangent,
+                                    Attribute *&r_sign)
+{
+  r_tangent = nullptr;
+  r_sign = nullptr;
+
+  if (geom == nullptr || attr == nullptr || !geom->is_mesh() ||
+      attr->element != ATTR_ELEMENT_CORNER)
+  {
+    return false;
+  }
+
+  switch (attr->std) {
+    case ATTR_STD_UV_TANGENT:
+      r_tangent = attr;
+      r_sign = geom->attributes.find(ATTR_STD_UV_TANGENT_SIGN);
+      break;
+    case ATTR_STD_UV_TANGENT_SIGN:
+      r_sign = attr;
+      r_tangent = geom->attributes.find(ATTR_STD_UV_TANGENT);
+      break;
+    case ATTR_STD_UV_TANGENT_UNDISPLACED:
+      r_tangent = attr;
+      r_sign = geom->attributes.find(ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED);
+      break;
+    case ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED:
+      r_sign = attr;
+      r_tangent = geom->attributes.find(ATTR_STD_UV_TANGENT_UNDISPLACED);
+      break;
+    default: {
+      if (attr->name.empty()) {
+        return false;
+      }
+      const string name = attr->name.string();
+      static constexpr char kTan[] = ".tangent";
+      static constexpr char kSign[] = ".tangent_sign";
+      static constexpr char kUndispTan[] = ".undisplaced_tangent";
+      static constexpr char kUndispSign[] = ".undisplaced_tangent_sign";
+
+      if (bevel_ends_with(name, kSign, sizeof(kSign) - 1)) {
+        r_sign = attr;
+        const string partner = name.substr(0, name.size() - (sizeof(kSign) - 1)) + kTan;
+        r_tangent = geom->attributes.find(ustring(partner));
+      }
+      else if (bevel_ends_with(name, kTan, sizeof(kTan) - 1)) {
+        r_tangent = attr;
+        const string partner = name.substr(0, name.size() - (sizeof(kTan) - 1)) + kSign;
+        r_sign = geom->attributes.find(ustring(partner));
+      }
+      else if (bevel_ends_with(name, kUndispSign, sizeof(kUndispSign) - 1)) {
+        r_sign = attr;
+        const string partner = name.substr(0, name.size() - (sizeof(kUndispSign) - 1)) +
+                               kUndispTan;
+        r_tangent = geom->attributes.find(ustring(partner));
+      }
+      else if (bevel_ends_with(name, kUndispTan, sizeof(kUndispTan) - 1)) {
+        r_tangent = attr;
+        const string partner = name.substr(0, name.size() - (sizeof(kUndispTan) - 1)) +
+                               kUndispSign;
+        r_sign = geom->attributes.find(ustring(partner));
+      }
+      else {
+        return false;
+      }
+      break;
+    }
+  }
+
+  if (r_tangent == nullptr || r_sign == nullptr || r_tangent == r_sign) {
+    return false;
+  }
+  if (r_tangent->element != ATTR_ELEMENT_CORNER || r_sign->element != ATTR_ELEMENT_CORNER ||
+      r_tangent->type != TypeVector || r_sign->type != TypeFloat || r_tangent->has_motion() ||
+      r_sign->has_motion())
+  {
+    return false;
+  }
+  return true;
+}
+/* BEVEL: Phase 5B end */
 
 class AttributeTableBuilder {
  public:
-  AttributeTableBuilder(DeviceScene *dscene)
+  AttributeTableBuilder(DeviceScene *dscene, const bool geom_compact_active_ = false)
       : attr_float{dscene->attributes_float, 0, 0},
         attr_float2{dscene->attributes_float2, 0, 0},
         attr_float3{dscene->attributes_float3, 0, 0},
@@ -317,7 +518,8 @@ class AttributeTableBuilder {
         attr_spherical_harmonics_rest{dscene->attributes_spherical_harmonics_rest, 0, 0},
         tri_verts{dscene->tri_verts, 0, 0},
         curve_keys{dscene->curve_keys, 0, 0},
-        points{dscene->points, 0, 0}
+        points{dscene->points, 0, 0},
+        geom_compact_active(geom_compact_active_)
   {
   }
 
@@ -334,6 +536,33 @@ class AttributeTableBuilder {
   AttributeTableEntry<packed_float3> tri_verts;
   AttributeTableEntry<float4> curve_keys;
   AttributeTableEntry<float4> points;
+
+  /* BEVEL: Phase 5B begin */
+  struct CompactTangentPair {
+    Attribute *tangent = nullptr;
+    Attribute *sign = nullptr;
+  };
+
+  bool geom_compact_active = false;
+  /* Per-attribute packing decisions evaluated once during `reserve()` and consumed in `add()`. */
+  unordered_map<const Attribute *, CompactTangentPair> compact_tangent_map;
+  unordered_set<const Attribute *> compact_tangent_reserved;
+  unordered_set<const Attribute *> compact_tangent_rejected;
+  unordered_map<const Attribute *, int> compact_tangent_offsets;
+  unordered_set<const Attribute *> compact_uv_set;
+
+  size_t compact_tangent_pairs = 0;
+  size_t compact_uv_attrs = 0;
+  size_t compact_uncompressed_bytes = 0;
+  size_t compact_packed_bytes = 0;
+
+  size_t compact_saved_bytes() const
+  {
+    return (compact_uncompressed_bytes > compact_packed_bytes) ?
+               (compact_uncompressed_bytes - compact_packed_bytes) :
+               0;
+  }
+  /* BEVEL: Phase 5B end */
 
   void add(Geometry *geom,
            Attribute *mattr,
@@ -358,6 +587,58 @@ class AttributeTableBuilder {
       desc.offset = 0;
       return;
     }
+
+    /* BEVEL: Phase 5B begin */
+    if (geom_compact_active && geom->is_mesh() && prim == ATTR_PRIM_GEOMETRY) {
+      const auto tan_it = compact_tangent_map.find(mattr);
+      if (tan_it != compact_tangent_map.end()) {
+        const CompactTangentPair &pair = tan_it->second;
+        desc.element = ATTR_ELEMENT_CORNER_OCT_TANGENT;
+        type = mattr->type;
+
+        const auto off_it = compact_tangent_offsets.find(pair.tangent);
+        if (off_it != compact_tangent_offsets.end()) {
+          desc.offset = off_it->second;
+          return;
+        }
+
+        const size_t per_step = Attribute::element_size(geom, ATTR_ELEMENT_CORNER, prim);
+        const packed_float3 *tangents = pair.tangent->data<packed_float3>();
+        const float *signs = pair.sign->data<float>();
+        const bool pair_modified = pair.tangent->modified || pair.sign->modified ||
+                                   attr_normal.data.need_realloc();
+        int offset = int(attr_normal.add_encoded(per_step, pair_modified, [&](const size_t k) {
+          packed_normal pn;
+          pn.value = bevel_geom_compact_encode_tangent(float3(tangents[k]), signs[k]);
+          return pn;
+        }));
+        Mesh *mesh = static_cast<Mesh *>(geom);
+        offset -= 3 * mesh->prim_offset;
+
+        compact_tangent_offsets[pair.tangent] = offset;
+        desc.offset = offset;
+        return;
+      }
+
+      if (compact_uv_set.find(mattr) != compact_uv_set.end()) {
+        const size_t per_step = Attribute::element_size(geom, ATTR_ELEMENT_CORNER, prim);
+        const float2 *uvs = mattr->data<float2>();
+        const bool uv_modified = mattr->modified || attr_normal.data.need_realloc();
+        int offset = int(attr_normal.add_encoded(per_step, uv_modified, [&](const size_t k) {
+          packed_normal pn;
+          pn.value = bevel_geom_compact_encode_uv_unorm16(uvs[k]);
+          return pn;
+        }));
+        Mesh *mesh = static_cast<Mesh *>(geom);
+        offset -= 3 * mesh->prim_offset;
+
+        desc.element = ATTR_ELEMENT_CORNER_UNORM16;
+        desc.offset = offset;
+        type = mattr->type;
+        return;
+      }
+    }
+    /* BEVEL: Phase 5B end */
 
     /* Store element and type. */
     desc.element = mattr->element;
@@ -465,6 +746,64 @@ class AttributeTableBuilder {
     if (mattr == nullptr) {
       return;
     }
+
+    /* BEVEL: Phase 5B begin */
+    if (geom_compact_active && geom->is_mesh() && prim == ATTR_PRIM_GEOMETRY &&
+        mattr->element == ATTR_ELEMENT_CORNER && !mattr->has_motion())
+    {
+      const size_t per_step = Attribute::element_size(geom, mattr->element, prim);
+      if (per_step > 0) {
+        /* 1. Paired corner tangent + sign -> 32-bit octahedral tangent+sign in `attr_normal`. */
+        Attribute *pair_tangent = nullptr;
+        Attribute *pair_sign = nullptr;
+        if (bevel_find_tangent_pair(geom, mattr, pair_tangent, pair_sign)) {
+          const auto existing_it = compact_tangent_map.find(pair_tangent);
+          if (existing_it != compact_tangent_map.end()) {
+            compact_tangent_map[mattr] = existing_it->second;
+            compact_uncompressed_bytes += per_step * ((mattr == pair_tangent) ?
+                                                          sizeof(packed_float3) :
+                                                          sizeof(float));
+            return;
+          }
+          if (compact_tangent_rejected.find(pair_tangent) == compact_tangent_rejected.end()) {
+            if (pair_tangent->size == int(per_step) && pair_sign->size == int(per_step) &&
+                pair_tangent->data() != nullptr && pair_sign->data() != nullptr &&
+                bevel_geom_compact_tangent_pair_eligible_parallel(
+                    pair_tangent->data<packed_float3>(), pair_sign->data<float>(), per_step))
+            {
+              const CompactTangentPair pair = {pair_tangent, pair_sign};
+              compact_tangent_map[pair_tangent] = pair;
+              compact_tangent_map[pair_sign] = pair;
+              compact_uncompressed_bytes += per_step * ((mattr == pair_tangent) ?
+                                                            sizeof(packed_float3) :
+                                                            sizeof(float));
+              if (compact_tangent_reserved.insert(pair_tangent).second) {
+                attr_normal.reserve(per_step);
+                compact_packed_bytes += per_step * sizeof(packed_normal);
+                compact_tangent_pairs++;
+              }
+              return;
+            }
+            compact_tangent_rejected.insert(pair_tangent);
+          }
+        }
+
+        /* 2. Corner UV (`TypeFloat2`) in `[0, 1]^2` -> UNORM16 in `attr_normal`.
+         * Exclude `ATTR_STD_PTEX_UV` which `primitive_ptex()` fetches as `float3`. */
+        if (mattr->type == TypeFloat2 && mattr->std != ATTR_STD_PTEX_UV &&
+            mattr->size == int(per_step) && mattr->data() != nullptr &&
+            bevel_geom_compact_uv_eligible_parallel(mattr->data<float2>(), per_step))
+        {
+          compact_uv_set.insert(mattr);
+          attr_normal.reserve(per_step);
+          compact_uncompressed_bytes += per_step * sizeof(float2);
+          compact_packed_bytes += per_step * sizeof(packed_normal);
+          compact_uv_attrs++;
+          return;
+        }
+      }
+    }
+    /* BEVEL: Phase 5B end */
 
     /* Must match the number of steps written by add(), which is derived from
      * the attribute's own stored motion steps rather than geom->get_motion_steps(). */
@@ -582,7 +921,8 @@ class AttributeTableBuilder {
 void GeometryManager::device_update_attributes(Device *device,
                                                DeviceScene *dscene,
                                                Scene *scene,
-                                               Progress &progress)
+                                               Progress &progress,
+                                               const bool allow_geom_compact)
 {
   progress.set_status("Updating Mesh", "Computing attributes");
 
@@ -672,7 +1012,12 @@ void GeometryManager::device_update_attributes(Device *device,
   /* Pre-allocate attributes to avoid arrays re-allocation which would
    * take 2x of overall attribute memory usage.
    */
-  AttributeTableBuilder builder(dscene);
+  /* BEVEL: Phase 5B begin */
+  const bool geom_compact_active =
+      allow_geom_compact &&
+      (dscene->data.kernel_features & KERNEL_FEATURE_BEVEL_GEOM_COMPACT) != 0ULL;
+  AttributeTableBuilder builder(dscene, geom_compact_active);
+  /* BEVEL: Phase 5B end */
 
   for (size_t i = 0; i < scene->geometry.size(); i++) {
     Geometry *geom = scene->geometry[i];
@@ -705,6 +1050,22 @@ void GeometryManager::device_update_attributes(Device *device,
       builder.reserve(object->geometry, &attr, ATTR_PRIM_GEOMETRY);
     }
   }
+
+  /* BEVEL: Phase 5B begin */
+  if (geom_compact_active || bevel_geom_compact_last_) {
+    if (builder.attr_normal.size != dscene->attributes_normal.size() ||
+        builder.attr_float.size != dscene->attributes_float.size() ||
+        builder.attr_float2.size != dscene->attributes_float2.size() ||
+        builder.attr_float3.size != dscene->attributes_float3.size())
+    {
+      dscene->attributes_map.tag_realloc();
+      dscene->attributes_normal.tag_realloc();
+      dscene->attributes_float.tag_realloc();
+      dscene->attributes_float2.tag_realloc();
+      dscene->attributes_float3.tag_realloc();
+    }
+  }
+  /* BEVEL: Phase 5B end */
 
   builder.alloc();
 
@@ -742,6 +1103,11 @@ void GeometryManager::device_update_attributes(Device *device,
 
         /* force a copy if we need to reallocate all the data */
         attr->modified |= attributes_need_realloc[int(Attribute::kernel_type(*attr))];
+        /* BEVEL: Phase 5B begin */
+        if (geom_compact_active) {
+          attr->modified |= attributes_need_realloc[int(AttrKernelDataType::NORMAL)];
+        }
+        /* BEVEL: Phase 5B end */
       }
 
       builder.add(geom, attr, ATTR_PRIM_GEOMETRY, req.type, req.desc);
@@ -802,6 +1168,18 @@ void GeometryManager::device_update_attributes(Device *device,
   if (progress.get_cancel()) {
     return;
   }
+
+  /* BEVEL: Phase 5B begin */
+  if (geom_compact_active && builder.compact_saved_bytes() > 0) {
+    LOG_INFO << "Bevel Geom-Compact: packed " << builder.compact_tangent_pairs
+             << " tangent+sign pair(s) and " << builder.compact_uv_attrs
+             << " corner UV map(s) ("
+             << string_human_readable_size(builder.compact_uncompressed_bytes) << " -> "
+             << string_human_readable_size(builder.compact_packed_bytes) << ", saved "
+             << string_human_readable_size(builder.compact_saved_bytes()) << ").";
+  }
+  bevel_geom_compact_last_ = geom_compact_active;
+  /* BEVEL: Phase 5B end */
 
   /* After mesh attributes and patch tables have been copied to device memory,
    * we need to update offsets in the objects. */

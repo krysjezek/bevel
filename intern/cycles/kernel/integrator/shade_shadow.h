@@ -8,6 +8,11 @@
 #include "kernel/integrator/shade_volume.h"
 #include "kernel/integrator/surface_shader.h"
 #include "kernel/integrator/volume_stack.h"
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+#  include "kernel/light/bevel_lt04.h"
+/* BEVEL: BV-LT04 end */
+#endif
 
 #include "kernel/geom/shader_data.h"
 
@@ -160,6 +165,29 @@ integrate_transparent_volume_shadow(KernelGlobals kg,
 {
   PROFILING_INIT(kg, PROFILING_SHADE_SHADOW_VOLUME);
 
+#    if defined(__KERNEL_GPU__) && defined(__KERNEL_BEVEL_VARIANT__)
+  /* BEVEL: BV-VOL-FAST begin */
+  {
+    float3 const_sigma_t;
+    if (bevel_volume_shadow_eval_const_extinction(kg, state, &const_sigma_t)) {
+      const float tmin = (hit == 0) ? INTEGRATOR_STATE(state, shadow_ray, tmin) :
+                                      INTEGRATOR_STATE_ARRAY(state, shadow_isect, hit - 1, t);
+      const float tmax = (hit < num_recorded_hits) ?
+                             INTEGRATOR_STATE_ARRAY(state, shadow_isect, hit, t) :
+                             INTEGRATOR_STATE(state, shadow_ray, tmax);
+      const Spectrum extinction = rgb_to_spectrum(const_sigma_t);
+      if (!is_zero(extinction)) {
+        *throughput *= volume_color_transmittance(extinction, tmax - tmin);
+      }
+      if (is_zero(*throughput)) {
+        return TRANSPARENT_SHADOW_EVAL_OPAQUE;
+      }
+      return TRANSPARENT_SHADOW_EVAL_CONTINUE;
+    }
+  }
+  /* BEVEL: BV-VOL-FAST end */
+#    endif
+
   /* TODO: deduplicate with surface, or does it not matter for memory usage? */
   ShaderDataTinyStorage shadow_sd_storage;
   ccl_private ShaderData *shadow_sd = AS_SHADER_DATA(&shadow_sd_storage);
@@ -260,12 +288,93 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_shadow(
 }
 #endif /* __TRANSPARENT_SHADOWS__ */
 
+#ifdef __BEVEL_LT04__
+/* BEVEL: BV-LT04 begin */
+BEVEL_LT04_COLD void bevel_lt04_shade_shadow_cold(KernelGlobals kg,
+                                                  IntegratorShadowState state,
+                                                  ccl_global float *ccl_restrict render_buffer,
+                                                  const uint packed_num_hits,
+                                                  ccl_private bool *ccl_restrict r_handled)
+{
+  /* Reuse `shadow_path.unshadowed_throughput` ONLY on direct-light shadow rays so it never
+   * conflicts with `KERNEL_FEATURE_AO_ADDITIVE` (`PATH_RAY_SHADOW_FOR_AO`). */
+  if ((INTEGRATOR_STATE(state, shadow_path, flag) & PATH_RAY_SHADOW_FOR_AO) != 0U) {
+    *r_handled = false;
+    return;
+  }
+
+  Ray shadow_ray ccl_optional_struct_init;
+  integrator_state_read_shadow_ray(state, &shadow_ray);
+  integrator_state_read_shadow_ray_self(state, &shadow_ray);
+  const float shadow_opacity = bevel_lt04_shadow_opacity(kg, &shadow_ray);
+  if (shadow_opacity >= 1.0f) {
+    *r_handled = false;
+    return;
+  }
+
+  *r_handled = true;
+
+  if (shadow_opacity > 0.0f && shadow_ray.tmin < shadow_ray.tmax) {
+#  ifdef __TRANSPARENT_SHADOWS__
+    /* Accumulate raw transmittance via stock loop (preserving exact SR_CACHE_MISS resume
+     * state and volume stack transitions), then resolve shadow_opacity ONCE on termination. */
+    const TransparentShadowEvalResult lt04_result = integrate_transparent_shadow(
+        kg, state, packed_num_hits);
+    if (lt04_result == TRANSPARENT_SHADOW_EVAL_CACHE_MISS) {
+      integrator_shadow_path_cache_miss(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+      return;
+    }
+    if (lt04_result == TRANSPARENT_SHADOW_EVAL_OPAQUE) {
+      const Spectrum unshadowed = INTEGRATOR_STATE(state, shadow_path, unshadowed_throughput);
+      INTEGRATOR_STATE_WRITE(state, shadow_path, throughput) =
+          bevel_lt04_resolve_shadow_throughput(unshadowed, zero_spectrum(), shadow_opacity);
+    }
+    else if (shadow_intersections_has_remaining(packed_num_hits) &&
+             INTEGRATOR_STATE(state, shadow_ray, tmin) < shadow_ray.tmax)
+    {
+      integrator_shadow_path_next(
+          state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+      return;
+    }
+    else {
+      const Spectrum unshadowed = INTEGRATOR_STATE(state, shadow_path, unshadowed_throughput);
+      const Spectrum raw_throughput = INTEGRATOR_STATE(state, shadow_path, throughput);
+      INTEGRATOR_STATE_WRITE(state, shadow_path, throughput) =
+          bevel_lt04_resolve_shadow_throughput(unshadowed, raw_throughput, shadow_opacity);
+    }
+#  else
+    const Spectrum unshadowed = INTEGRATOR_STATE(state, shadow_path, unshadowed_throughput);
+    const Spectrum raw_throughput = INTEGRATOR_STATE(state, shadow_path, throughput);
+    INTEGRATOR_STATE_WRITE(state, shadow_path, throughput) = bevel_lt04_resolve_shadow_throughput(
+        unshadowed, raw_throughput, shadow_opacity);
+#  endif
+  }
+
+  guiding_record_direct_light(kg, state);
+  film_write_direct_light(kg, state, render_buffer);
+  integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+}
+/* BEVEL: BV-LT04 end */
+#endif
+
 ccl_device void integrator_shade_shadow(KernelGlobals kg,
                                         IntegratorShadowState state,
                                         ccl_global float *ccl_restrict render_buffer)
 {
   PROFILING_INIT(kg, PROFILING_SHADE_SHADOW_SETUP);
   const uint packed_num_hits = INTEGRATOR_STATE(state, shadow_path, packed_num_hits);
+
+#ifdef __BEVEL_LT04__
+  /* BEVEL: BV-LT04 begin */
+  if (UNLIKELY((kernel_data.kernel_features & KERNEL_FEATURE_BEVEL_LT04_SHADOW) != 0ULL)) {
+    bool bevel_handled = false;
+    bevel_lt04_shade_shadow_cold(kg, state, render_buffer, packed_num_hits, &bevel_handled);
+    if (bevel_handled) {
+      return;
+    }
+  }
+  /* BEVEL: BV-LT04 end */
+#endif
 
 #ifdef __TRANSPARENT_SHADOWS__
   /* Evaluate transparent shadows. */

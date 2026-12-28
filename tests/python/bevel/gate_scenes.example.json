@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "scenes": {
+    "interior_a": {
+      "blend": "C:/path/to/scenes/interior_a.blend",
+      "pct": 50,
+      "spp": 64,
+      "ref_spp": 2048,
+      "machines": ["main", "render"]
+    },
+    "interior_b": {
+      "blend": "C:/path/to/scenes/interior_b.blend",
+      "pct": 50,
+      "spp": 64,
+      "ref_spp": 2048,
+      "machines": ["render"]
+    },
+    "interior_c": {
+      "blend": "C:/path/to/scenes/interior_c.blend",
+      "pct": 50,
+      "spp": 64,
+      "ref_spp": 2048,
+      "machines": ["main"]
+    }
+  },
+  "shots": {
+    "interior_moving": {
+      "scene": "interior_a",
+      "frames": [10, 33],
+      "halo": 3,
+      "camera": "scene",
+      "res": [3840, 2160],
+      "pct": 50,
+      "border": [0.25, 0.2, 0.75, 0.8],
+      "spp": 32,
+      "ref_spp": 1024,
+      "machines": ["render"]
+    },
+    "interior_static": {
+      "scene": "interior_a",
+      "frames": [10, 33],
+      "halo": 3,
+      "camera": "lock:22",
+      "res": [3840, 2160],
+      "pct": 50,
+      "border": [0.25, 0.2, 0.75, 0.8],
+      "spp": 32,
+      "ref_spp": 1024,
+      "machines": ["render"]
+    },
+    "seq_a": {
+      "scene": "interior_a",
+      "frames": [10, 24],
+      "halo": 0,
+      "camera": "scene",
+      "res": [3840, 2160],
+      "pct": 50,
+      "spp": 32,
+      "machines": ["main", "render"]
+    },
+    "seq_b": {
+      "scene": "interior_b",
+      "frames": [1, 15],
+      "halo": 0,
+      "camera": "scene",
+      "res": [3840, 2160],
+      "pct": 50,
+      "spp": 32,
+      "machines": ["render"]
+    }
+  }
+}

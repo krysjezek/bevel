@@ -109,8 +109,14 @@ SHADER_NODE_TYPE(NODE_MIX_VECTOR_NON_UNIFORM)
 SHADER_NODE_TYPE(NODE_SCENE_TIME)
 SHADER_NODE_TYPE(NODE_NONE)
 
-/* Padding for struct alignment. */
+/* Padding for struct alignment (repurposed by BV-MAT08 on CPU and Bevel GPU variants). */
+/* BEVEL: BV-MAT08 begin */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_BEVEL_VARIANT__)
+SHADER_NODE_TYPE(NODE_BEVEL_ROUND_EDGES)
+#else
 SHADER_NODE_TYPE(NODE_PAD1)
+#endif
+/* BEVEL: BV-MAT08 end */
 
 #undef SHADER_NODE_TYPE
 #undef SHADER_NODE_TYPE_DERIVATIVE
