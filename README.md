@@ -18,7 +18,7 @@
 
 > **Independent fork:** Bevel is based on upstream **Blender 5.3.1** (`v5.3.1`, `6dba84d904e6`, plus 7 upstream Cycles fixes) and is not affiliated with or endorsed by the Blender Foundation. Report issues on [GitHub](https://github.com/usebevel/bevel/issues) rather than `projects.blender.org`.
 >
-> **Platform scope:** Prebuilt **0.1.0** binaries target **Windows x64 (NVIDIA CUDA/OptiX and CPU)** only — AMD HIP, Intel oneAPI GPU kernels, and NVIDIA DLSS are not included. Linux and macOS (Apple Silicon) can be built from source. Windows builds are currently unsigned (SmartScreen may warn on first launch); verify downloads against `SHA256SUMS.txt`.
+> **Platform scope:** Prebuilt **0.1.0** binaries target **Windows x64** and **Linux x64** (`glibc 2.28+`, **NVIDIA CUDA/OptiX and CPU**) — AMD HIP, Intel oneAPI GPU kernels, and NVIDIA DLSS are not included. macOS (Apple Silicon) can be built from source. Windows builds are currently unsigned (SmartScreen may warn on first launch); verify downloads against `SHA256SUMS.txt`.
 
 ## Same Pixels, Fraction of the Wait
 
@@ -114,8 +114,10 @@ Intentionally omits post-5.3.1 OpenPBR sheen layering change `055f4821a62` for 1
 
 ## Quick Start
 
-### Windows x64 Binary
-Download the latest archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/usebevel/bevel/releases), extract, and run `bevel.exe`.
+### Prebuilt Binaries (Windows x64 & Linux x64)
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/usebevel/bevel/releases):
+- **Windows x64:** Extract `.zip` and run `bevel.exe`.
+- **Linux x64 (`glibc 2.28+`):** Extract `.tar.xz` (`tar -xf bevel-*.tar.xz`) and run `./bevel`.
 
 **Optional NVRTC specialization:** Bevel ships pure FOSS binaries with zero NVIDIA DLLs bundled. To unlock runtime `.bvcs` shader specialization (`+30–49.5%`), install the official NVIDIA **CUDA Toolkit** matching (or older than) your driver and restart Bevel (verify in **Render Properties → Bevel → Scene Check**).
 
