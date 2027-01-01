@@ -4,7 +4,7 @@
 
 If you find a security issue in Bevel, please report it privately rather than opening a public GitHub Issue:
 
-- **Channel:** [GitHub Security Advisories](https://github.com/usebevel/bevel/security/advisories/new)
+- **Channel:** [GitHub Security Advisories](https://github.com/krysjezek/bevel/security/advisories/new)
 - **Helpful details:**
   - Bevel version or commit SHA and platform (Windows / Linux / macOS, CPU / CUDA / OptiX / Metal).
   - Minimal reproduction steps or a small synthetic `.blend` / Python script.
@@ -21,7 +21,7 @@ For vulnerabilities in unmodified upstream Blender 5.3.1 code, please also repor
 
 ## Network Behavior
 
-Bevel includes zero telemetry. The only network call Bevel adds is an optional, read-only update check against `https://api.github.com/repos/usebevel/bevel/releases/latest` (cached locally for 24 hours, sending only `User-Agent: Bevel/<version>`). It strictly respects **Allow Online Access**, can be turned off independently under **Preferences → System → Network → Check for Bevel Updates**, and can be disabled via `BEVEL_DISABLE_UPDATE_CHECK=1`.
+Bevel includes zero telemetry. The only network call Bevel adds is an optional, read-only update check against `https://api.github.com/repos/krysjezek/bevel/releases/latest` (cached locally for 24 hours, sending only `User-Agent: Bevel/<version>`). It strictly respects **Allow Online Access**, can be turned off independently under **Preferences → System → Network → Check for Bevel Updates**, and can be disabled via `BEVEL_DISABLE_UPDATE_CHECK=1`.
 
 ## Verifying Releases
 

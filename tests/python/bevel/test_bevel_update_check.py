@@ -45,7 +45,7 @@ class BevelUpdateCheckTest(unittest.TestCase):
     def test_release_payload_validation(self):
         valid = {
             "tag_name": "v1.1.0",
-            "html_url": "https://github.com/usebevel/bevel/releases/tag/v1.1.0",
+            "html_url": "https://github.com/krysjezek/bevel/releases/tag/v1.1.0",
             "draft": False,
             "prerelease": False,
         }
@@ -68,7 +68,7 @@ class BevelUpdateCheckTest(unittest.TestCase):
         )
         self.assertIsNone(
             bevel_update_check.parse_release_payload(
-                {**valid, "html_url": "http://github.com/usebevel/bevel/releases/tag/v1.1.0"}
+                {**valid, "html_url": "http://github.com/krysjezek/bevel/releases/tag/v1.1.0"}
             )
         )
         # Reject lookalike hosts that only share a prefix.
@@ -94,7 +94,7 @@ class BevelUpdateCheckTest(unittest.TestCase):
                 "tag": "v1.1.0",
                 "version": "1.1",
                 "version_full": "1.1.0",
-                "url": "https://github.com/usebevel/bevel/releases/tag/v1.1.0",
+                "url": "https://github.com/krysjezek/bevel/releases/tag/v1.1.0",
             }
             now = 1_800_000_000.0
             bevel_update_check._write_cache(release, cache_path=cache_file, now=now)
@@ -165,7 +165,7 @@ class BevelUpdateCheckTest(unittest.TestCase):
 
             newer_payload = {
                 "tag_name": "v1.1.0",
-                "html_url": "https://github.com/usebevel/bevel/releases/tag/v1.1.0",
+                "html_url": "https://github.com/krysjezek/bevel/releases/tag/v1.1.0",
                 "draft": False,
                 "prerelease": False,
             }
@@ -188,7 +188,7 @@ class BevelUpdateCheckTest(unittest.TestCase):
             # Same version should report up_to_date and clear available update.
             same_payload = {
                 "tag_name": "v0.1.0",
-                "html_url": "https://github.com/usebevel/bevel/releases/tag/v0.1.0",
+                "html_url": "https://github.com/krysjezek/bevel/releases/tag/v0.1.0",
                 "draft": False,
                 "prerelease": False,
             }

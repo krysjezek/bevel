@@ -28,8 +28,8 @@ import urllib.request  # bevel-security-ok: GitHub Releases update check (respec
 import bpy
 
 
-DEFAULT_RELEASES_API_URL = "https://api.github.com/repos/usebevel/bevel/releases/latest"
-ALLOWED_GITHUB_PATH_PREFIX = "/usebevel/bevel/"
+DEFAULT_RELEASES_API_URL = "https://api.github.com/repos/krysjezek/bevel/releases/latest"
+ALLOWED_GITHUB_PATH_PREFIX = "/krysjezek/bevel/"
 ALLOWED_DIRECT_HOSTS: frozenset[str] = frozenset({
     "bevel3d.dev",
     "www.bevel3d.dev",

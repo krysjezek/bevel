@@ -1108,15 +1108,15 @@ class WM_OT_url_open_preset(Operator):
     # BEVEL: F0 begin
     @staticmethod
     def _url_from_bug():
-        return "https://github.com/usebevel/bevel/issues"
+        return "https://github.com/krysjezek/bevel/issues"
 
     @staticmethod
     def _url_from_release_notes():
-        return "https://github.com/usebevel/bevel/releases"
+        return "https://github.com/krysjezek/bevel/releases"
 
     @staticmethod
     def _url_from_manual():
-        return "https://github.com/usebevel/bevel"
+        return "https://github.com/krysjezek/bevel"
     # BEVEL: F0 end
 
     @staticmethod
@@ -1144,13 +1144,13 @@ class WM_OT_url_open_preset(Operator):
         # Static URL's.
         (('FUND', iface_("Bevel Repository"),
           tip_("Bevel open-source repository on GitHub")),
-         "https://github.com/usebevel/bevel"),
+         "https://github.com/krysjezek/bevel"),
         (('BLENDER', "Bevel on GitHub",
           tip_("Bevel's open-source repository")),
-         "https://github.com/usebevel/bevel"),
+         "https://github.com/krysjezek/bevel"),
         (('CREDITS', iface_("Credits"),
           tip_("Bevel contributors and upstream Blender credits")),
-         "https://github.com/usebevel/bevel"),
+         "https://github.com/krysjezek/bevel"),
         (('EXTENSIONS', iface_("Extensions Platform"),
           tip_("Online directory of free and open source extensions")),
          "https://extensions.blender.org/"),
@@ -3717,7 +3717,7 @@ class WM_MT_splash(Menu):
             # BEVEL: F0 begin
             col2.operator("wm.url_open_preset", text="Documentation", icon='URL').type = 'MANUAL'
             col2.operator("wm.url_open", text="Support & Issues", icon='URL').url = (
-                "https://github.com/usebevel/bevel/issues"
+                "https://github.com/krysjezek/bevel/issues"
             )
             col2.operator("wm.url_open_preset", text="Bevel on GitHub", icon='URL').type = 'BLENDER'
             col2.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
@@ -3807,7 +3807,7 @@ class WM_MT_splash_about(Menu):
         col.operator("wm.url_open_preset", text="What's New", icon='URL').type = 'RELEASE_NOTES'
         col.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
         col.separator(factor=2.0)
-        col.operator("wm.url_open", text="License", icon='URL').url = "https://github.com/usebevel/bevel/blob/main/NOTICE"
+        col.operator("wm.url_open", text="License", icon='URL').url = "https://github.com/krysjezek/bevel/blob/main/NOTICE"
         col.operator("wm.url_open_preset", text="Bevel on GitHub", icon='URL').type = 'BLENDER'
         # BEVEL: F0 end
 

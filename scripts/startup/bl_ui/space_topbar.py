@@ -721,8 +721,8 @@ class TOPBAR_MT_help(Menu):
 
         # BEVEL: F0 begin
         layout.operator("wm.url_open_preset", text="Documentation", icon='URL').type = 'MANUAL'
-        layout.operator("wm.url_open", text="Support & Issues").url = "https://github.com/usebevel/bevel/issues"
-        layout.operator("wm.url_open", text="Bevel on GitHub").url = "https://github.com/usebevel/bevel"
+        layout.operator("wm.url_open", text="Support & Issues").url = "https://github.com/krysjezek/bevel/issues"
+        layout.operator("wm.url_open", text="Bevel on GitHub").url = "https://github.com/krysjezek/bevel"
         layout.operator("wm.url_open_preset", text="Release Notes").type = 'RELEASE_NOTES'
 
         layout.separator()
@@ -732,7 +732,7 @@ class TOPBAR_MT_help(Menu):
                 "wm.url_open",
                 text="Bevel Source Repository",
                 icon='URL',
-            ).url = "https://github.com/usebevel/bevel"
+            ).url = "https://github.com/krysjezek/bevel"
             layout.operator("wm.url_open_preset", text="Python API Reference").type = 'API'
             layout.operator("wm.operator_cheat_sheet", icon='TEXT')
         # BEVEL: F0 end

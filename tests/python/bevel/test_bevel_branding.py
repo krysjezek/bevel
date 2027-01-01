@@ -61,7 +61,7 @@ class TestBevelBranding(unittest.TestCase):
         bug_url = preset_cls.lookup_url_from_type("BUG")
         self.assertIsNotNone(bug_url)
         self.assertTrue(
-            bug_url.startswith("https://github.com/usebevel/bevel/issues"),
+            bug_url.startswith("https://github.com/krysjezek/bevel/issues"),
             f"Help -> Report a Bug must target Bevel GitHub Issues, got {bug_url!r}",
         )
 
@@ -69,7 +69,7 @@ class TestBevelBranding(unittest.TestCase):
             url = preset_cls.lookup_url_from_type(preset_id)
             self.assertIsNotNone(url, f"Preset {preset_id!r} resolved to None")
             self.assertTrue(
-                url.startswith("https://github.com/usebevel/bevel"),
+                url.startswith("https://github.com/krysjezek/bevel"),
                 f"Preset {preset_id!r} must target Bevel repository, got {url!r}",
             )
             self.assertNotIn("projects.blender.org", url)
@@ -81,7 +81,7 @@ class TestBevelBranding(unittest.TestCase):
         from _bpy_internal.system_info import url_prefill_startup
 
         url = url_prefill_startup.url_from_blender()
-        self.assertTrue(url.startswith("https://github.com/usebevel/bevel/issues/new?"))
+        self.assertTrue(url.startswith("https://github.com/krysjezek/bevel/issues/new?"))
         self.assertIn("0.1.0", url)
 
 

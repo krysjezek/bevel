@@ -28,7 +28,7 @@ In accordance with Section 6(d) of the GNU General Public License v3, complete
 corresponding source code for every Bevel release (including build scripts,
 configuration files, and patches) is publicly available at no charge at:
 
-  https://github.com/usebevel/bevel
+  https://github.com/krysjezek/bevel
 
 4. Optional Runtime Detection of User-Installed NVIDIA CUDA Toolkit (NVRTC)
 ---------------------------------------------------------------------------

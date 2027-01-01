@@ -4,7 +4,7 @@
   <p><strong>Drop-in Cycles fork of Blender 5.3.1.</strong><br/>Same UI. Same <code>.blend</code> files. Faster renders.</p>
   <p>
     <a href="https://bevel3d.dev">Website</a> &nbsp;·&nbsp;
-    <a href="https://github.com/usebevel/bevel/releases">Download</a> &nbsp;·&nbsp;
+    <a href="https://github.com/krysjezek/bevel/releases">Download</a> &nbsp;·&nbsp;
     <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
     <a href="#building-from-source">Build from Source</a> &nbsp;·&nbsp;
     <a href="ROADMAP.md">Roadmap</a> &nbsp;·&nbsp;
@@ -16,7 +16,7 @@
   <img src="doc/bevel/bevel_ui.webp" alt="Bevel 0.1 Rendering workspace showing the Bevel panel inside Render Properties" width="100%" />
 </p>
 
-> **Independent fork:** Bevel is based on upstream **Blender 5.3.1** (`v5.3.1`, `6dba84d904e6`, plus 7 upstream Cycles fixes) and is not affiliated with or endorsed by the Blender Foundation. Report issues on [GitHub](https://github.com/usebevel/bevel/issues) rather than `projects.blender.org`.
+> **Independent fork:** Bevel is based on upstream **Blender 5.3.1** (`v5.3.1`, `6dba84d904e6`, plus 7 upstream Cycles fixes) and is not affiliated with or endorsed by the Blender Foundation. Report issues on [GitHub](https://github.com/krysjezek/bevel/issues) rather than `projects.blender.org`.
 >
 > **Platform scope:** Prebuilt **0.1.0** binaries target **Windows x64** and **Linux x64** (`glibc 2.28+`, **NVIDIA CUDA/OptiX and CPU**) — AMD HIP, Intel oneAPI GPU kernels, and NVIDIA DLSS are not included. macOS (Apple Silicon) can be built from source. Windows builds are currently unsigned (SmartScreen may warn on first launch); verify downloads against `SHA256SUMS.txt`.
 
@@ -115,7 +115,7 @@ Intentionally omits post-5.3.1 OpenPBR sheen layering change `055f4821a62` for 1
 ## Quick Start
 
 ### Prebuilt Binaries (Windows x64 & Linux x64)
-Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/usebevel/bevel/releases):
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/krysjezek/bevel/releases):
 - **Windows x64:** Extract `.zip` and run `bevel.exe`.
 - **Linux x64 (`glibc 2.28+`):** Extract `.tar.xz` (`tar -xf bevel-*.tar.xz`) and run `./bevel`.
 
@@ -126,7 +126,7 @@ Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Release
 Skip GitHub LFS smudge on clone so `make update` fetches upstream Blender's LFS assets and platform libraries directly from `projects.blender.org`:
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/usebevel/bevel.git
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/krysjezek/bevel.git
 cd bevel
 make update
 make   # or make.bat on Windows
@@ -136,7 +136,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md) for developm
 
 ## Update Check & Privacy
 
-Bevel sends **no telemetry**. When Blender's **Allow Online Access** is enabled, Bevel performs a single read-only HTTPS GET to `https://api.github.com/repos/usebevel/bevel/releases/latest` at most once every 24 hours (cached locally), sending only `User-Agent: Bevel/0.1.0`. Disable it in **Preferences → System → Network → Check for Bevel Updates**, via **Allow Online Access**, or with `BEVEL_DISABLE_UPDATE_CHECK=1`.
+Bevel sends **no telemetry**. When Blender's **Allow Online Access** is enabled, Bevel performs a single read-only HTTPS GET to `https://api.github.com/repos/krysjezek/bevel/releases/latest` at most once every 24 hours (cached locally), sending only `User-Agent: Bevel/0.1.0`. Disable it in **Preferences → System → Network → Check for Bevel Updates**, via **Allow Online Access**, or with `BEVEL_DISABLE_UPDATE_CHECK=1`.
 
 ## License
 

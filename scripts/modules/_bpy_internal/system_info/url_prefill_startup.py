@@ -118,7 +118,7 @@ def url_from_blender() -> str:
             "- **GPU:** (Use Render Properties -> Bevel -> Copy System Info)\n\n"
             "## Description\n"
         )
-        return "https://github.com/usebevel/bevel/issues/new?{:s}".format(
+        return "https://github.com/krysjezek/bevel/issues/new?{:s}".format(
             urllib.parse.urlencode({"body": body}),
         )
     # BEVEL: F0 end

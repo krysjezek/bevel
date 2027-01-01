@@ -699,7 +699,7 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
             "- **GPU:** " + gpu + "\n\n"
             "## Steps to Reproduce\n";
         std::wstring link =
-            L"https://github.com/usebevel/bevel/issues/new?body=" + url_encode_wstring(body);
+            L"https://github.com/krysjezek/bevel/issues/new?body=" + url_encode_wstring(body);
 #else
         std::wstring link =
             L"https://redirect.blender.org/"

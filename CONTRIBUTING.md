@@ -13,7 +13,7 @@ General Blender or Cycles bug fixes should be written cleanly so they can also b
 Clone without GitHub LFS smudge so upstream Blender's binary LFS data is pulled directly from `projects.blender.org`:
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/usebevel/bevel.git
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/krysjezek/bevel.git
 cd bevel
 make update
 ```
