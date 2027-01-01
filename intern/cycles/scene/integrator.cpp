@@ -511,6 +511,10 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   }
 
   scene_has_shadow_catcher_ = scene->has_shadow_catcher();
+  /* BEVEL: BV-SMART-UPSCALE begin */
+  shadow_catcher_scene_ = scene;
+  shadow_catcher_cache_dirty_ = false;
+  /* BEVEL: BV-SMART-UPSCALE end */
   kintegrator->has_shadow_catcher = scene_has_shadow_catcher_;
 
   /* BEVEL: BV-VP-FOCUS-AS / BV-VP-BLUENOISE begin */
@@ -584,13 +588,15 @@ void Integrator::tag_update(Scene *scene, const uint32_t flag)
     shadow_catcher_needs_recalc_ = true;
     /* BEVEL: BV-SMART-UPSCALE begin */
     if (scene != nullptr) {
-      scene_has_shadow_catcher_ = scene->has_shadow_catcher();
+      shadow_catcher_scene_ = scene;
+      shadow_catcher_cache_dirty_ = true;
     }
     /* BEVEL: BV-SMART-UPSCALE end */
   }
   else if (flag == UPDATE_ALL && scene != nullptr) {
     /* BEVEL: BV-SMART-UPSCALE begin */
-    scene_has_shadow_catcher_ = scene->has_shadow_catcher();
+    shadow_catcher_scene_ = scene;
+    shadow_catcher_cache_dirty_ = true;
     /* BEVEL: BV-SMART-UPSCALE end */
   }
 
@@ -697,6 +703,17 @@ uint64_t Integrator::get_kernel_features() const
   return kernel_features;
 }
 
+/* BEVEL: BV-SMART-UPSCALE begin */
+bool Integrator::resolve_scene_has_shadow_catcher() const
+{
+  if (shadow_catcher_cache_dirty_ && shadow_catcher_scene_ != nullptr) {
+    scene_has_shadow_catcher_ = shadow_catcher_scene_->has_shadow_catcher();
+    shadow_catcher_cache_dirty_ = false;
+  }
+  return scene_has_shadow_catcher_;
+}
+/* BEVEL: BV-SMART-UPSCALE end */
+
 AdaptiveSampling Integrator::get_adaptive_sampling() const
 {
   AdaptiveSampling adaptive_sampling;
@@ -705,8 +722,9 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
 
   /* Disable sample count pass with upscaling (except Bevel spatial upscalers). */
   /* BEVEL: P15-A begin */
-  const float effective_upscale_factor = scene_has_shadow_catcher_ ? 1.0f :
-                                                                     denoiser_upscale_factor;
+  const float effective_upscale_factor = resolve_scene_has_shadow_catcher() ?
+                                             1.0f :
+                                             denoiser_upscale_factor;
   if (!bevel_upscale_allows_adaptive_sampling(
           bevel_enabled, use_denoise, denoiser_type, effective_upscale_factor))
   {
@@ -842,7 +860,7 @@ DenoiseParams Integrator::get_denoise_params() const
   }
   /* BEVEL: BV-OPTIX-UPSCALE2X / BV-SMART-UPSCALE / BV-DN05 end */
 
-  if (scene_has_shadow_catcher_) {
+  if (resolve_scene_has_shadow_catcher()) {
     /* Disable upscaling with shadow catcher, since not all passes required for shadow catcher
      * compositing can be upscaled currently. */
     denoise_params.upscale_factor = 1.0f;

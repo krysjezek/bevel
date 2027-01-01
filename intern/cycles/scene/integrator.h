@@ -218,7 +218,15 @@ class Integrator : public Node {
   };
 
   bool shadow_catcher_needs_recalc_ = true;
-  bool scene_has_shadow_catcher_ = false;
+  mutable bool scene_has_shadow_catcher_ = false;
+  /* BEVEL: BV-SMART-UPSCALE begin */
+  /* Defer `Scene::has_shadow_catcher()` evaluation out of `Integrator::tag_update()` so adding
+   * N objects during sync stays O(N) instead of O(N^2), while still resolving before
+   * `device_update()` when `get_denoise_params()` / `get_adaptive_sampling()` are queried. */
+  Scene *shadow_catcher_scene_ = nullptr;
+  mutable bool shadow_catcher_cache_dirty_ = false;
+  bool resolve_scene_has_shadow_catcher() const;
+  /* BEVEL: BV-SMART-UPSCALE end */
 
   /* BEVEL: BV-VP-1 / BV-VP-FOCUS-AS / BV-VP-BN-BLOCK / BV-VP-BLUENOISE begin */
   /* Bit 0 of unused `KernelIntegrator::pad1`: enables viewport-only radial focus-priority

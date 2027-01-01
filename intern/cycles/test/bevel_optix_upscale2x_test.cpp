@@ -761,6 +761,52 @@ TEST(bevel_optix_upscale2x, shadow_catcher_disables_smart_upscale_before_device_
   EXPECT_FLOAT_EQ(scene->integrator->get_denoise_params().upscale_factor, 1.5f);
 }
 
+TEST(bevel_optix_upscale2x, shadow_catcher_tag_update_defers_object_scan)
+{
+  ColorSpaceManager::init_fallback_config();
+  Stats stats;
+  Profiler profiler;
+  DeviceInfo info;
+  unique_ptr<Device> dev(Device::create(info, stats, profiler, true));
+  SceneParams scene_params;
+  scene_params.background = true;
+  unique_ptr<Scene> scene = make_unique<Scene>(scene_params, dev.get());
+
+  scene->integrator->set_bevel_enabled(true);
+  scene->integrator->set_use_denoise(true);
+  scene->integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
+  scene->integrator->set_denoiser_upscale_factor(1.5f);
+  scene->integrator->set_use_adaptive_sampling(true);
+
+  /* Simulate syncing thousands of scattered instances: each added object tags the scene's
+   * shadow-catcher flag and calls `Integrator::tag_update(OBJECT_MANAGER)`. This must stay O(1)
+   * per object (deferred) rather than re-scanning `scene->objects` quadratically. */
+  Mesh *mesh = scene->create_node<Mesh>();
+  constexpr int kNumInstances = 4000;
+  Object *last_obj = nullptr;
+  for (int i = 0; i < kNumInstances; ++i) {
+    Object *obj = scene->create_node<Object>();
+    obj->set_geometry(mesh);
+    scene->tag_shadow_catcher_modified();
+    scene->integrator->tag_update(scene.get(), Integrator::OBJECT_MANAGER);
+    last_obj = obj;
+  }
+
+  /* Deferred: the dirty flag stays set until `get_denoise_params()` / `get_adaptive_sampling()`
+   * or `device_update()` actually needs the answer. */
+  EXPECT_TRUE(scene->integrator->shadow_catcher_cache_dirty_);
+  EXPECT_FLOAT_EQ(scene->integrator->get_denoise_params().upscale_factor, 1.5f);
+  EXPECT_FALSE(scene->integrator->shadow_catcher_cache_dirty_);
+
+  /* Marking an object as shadow catcher invalidates the cache and disables upscaling lazily. */
+  last_obj->set_is_shadow_catcher(true);
+  scene->tag_shadow_catcher_modified();
+  scene->integrator->tag_update(scene.get(), Integrator::OBJECT_MANAGER);
+  EXPECT_TRUE(scene->integrator->shadow_catcher_cache_dirty_);
+  EXPECT_FLOAT_EQ(scene->integrator->get_denoise_params().upscale_factor, 1.0f);
+  EXPECT_FALSE(scene->integrator->shadow_catcher_cache_dirty_);
+}
+
 TEST(bevel_optix_upscale2x, dof_adaptive_depth_disabled_during_smart_upscale)
 {
   ColorSpaceManager::init_fallback_config();
